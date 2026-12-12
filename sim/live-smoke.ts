@@ -118,5 +118,30 @@ await call('PUT', `/api/v2/management/catalog/institutions/${code}/cycles`, lead
 const cat = (await call('GET', '/api/v2/catalog/institutions')).body.institutions.find((i: any) => i.code === code);
 check('catalog lists programs and the sourced cycle', cat?.programs?.length === 1 && cat?.admission_cycles?.[0]?.label === 'Spring 2027', cat);
 
+// --- redesign: daily goal, Today, instant practice feedback, spaced review, coupons (through the gateway)
+console.log('goal, today, review, coupons');
+const L3 = randomUUID(); const t3 = await token(L3);
+check('goal saved through the gateway', (await call('PUT', '/api/v2/me/goal', t3, { dailyMinutes: 25, reminderAt: '20:00' })).body?.goal?.dailyMinutes === 25);
+const ps = await call('POST', '/api/v2/practice/sessions', t3, { mode: 'topic', topicId: topic, size: 2 });
+check('practice session started', ps.status === 201, ps.body);
+const pick = await call('PUT', `/api/v2/practice/sessions/${ps.body.sessionId}/items/1`, t3, { chosen: 1, ms: 3000 });
+check('one answer checked at once', typeof pick.body?.correct === 'boolean' && pick.body?.correctOption === 2, pick.body);   // every seeded key is option 2
+await call('POST', `/api/v2/practice/sessions/${ps.body.sessionId}/submit`, t3, { answers: [1, 1], answerMs: [3000, 3000] });
+const card = await until(() => Promise.resolve(Number(sql(`SELECT count(*) FROM progress.fsrs_cards WHERE user_id = '${L3}'`))), (n) => n === 2);
+check('both misses became review cards over the bus', card === 2, card);
+const today = await call('GET', '/api/v2/me/today', t3);
+check('today: goal, streak and a next step from the misses', today.body?.goal?.dailyMinutes === 25 && today.body?.nextStep?.mode === 'vault' && today.body?.streak?.activeToday === true, today.body);
+sql(`UPDATE progress.fsrs_cards SET due_at = now() - interval '1 minute' WHERE user_id = '${L3}'`);
+const due = await call('GET', '/api/v2/me/review/due', t3);
+check('review cards due', due.body?.total === 2, due.body);
+const rc = await call('GET', `/api/v2/questions/review-cards?ids=${due.body.cards.map((c: any) => c.questionId).join(',')}`, t3);
+check('card text and answer from assessment', rc.body?.cards?.every((c: any) => c.status === 'ok' && c.correctOption === 2), rc.body);
+check('rating schedules the next review', (await call('POST', `/api/v2/me/review/${due.body.cards[0].questionId}`, t3, { rating: 'good' })).body?.changed === true);
+sql(`INSERT INTO billing.plans VALUES ('pro_season', 'Pro Season', 99900, 120, '{ai_tutor}', true) ON CONFLICT DO NOTHING`);
+const fin = await token(randomUUID(), 'finance'); const cc = `LS${tag.slice(-6).toUpperCase()}`;
+check('finance creates a coupon', (await call('POST', '/api/v2/management/coupons', fin, { code: cc, kind: 'percent', value: 20, endsAt: new Date(Date.now() + 86_400_000).toISOString() })).status === 201);
+check('coupon checked: 20% off', (await call('POST', '/api/v2/billing/coupons/check', t3, { code: cc.toLowerCase(), planCode: 'pro_season' })).body?.coupon?.amountPaisa === 79920);
+check('checkout charges the discounted price', (await call('POST', '/api/v2/billing/checkout', t3, { planCode: 'pro_season', provider: 'manual', wallet: 'bkash', couponCode: cc })).body?.amountPaisa === 79920);
+
 console.log(`\n${passed} passed, ${failed} failed`);
 process.exit(failed ? 1 : 0);

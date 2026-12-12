@@ -12,6 +12,25 @@ CREATE TABLE plans (
   is_active    boolean NOT NULL DEFAULT true
 );
 
+-- coupons: a code takes a percentage or a fixed amount off a plan's price. Codes are stored upper-case. A code is
+-- never deleted or re-used for a different discount: change the discount by making a new code.
+CREATE TABLE coupons (
+  id                uuid NOT NULL UNIQUE DEFAULT gen_random_uuid(),   -- for the audit history
+  code              text PRIMARY KEY CHECK (code ~ '^[A-Z0-9]{4,20}$'),
+  kind              text NOT NULL CHECK (kind IN ('percent', 'fixed')),
+  value             bigint NOT NULL CHECK (value > 0),                  -- percent: 1..billing.coupon_max_percent; fixed: paisa off
+  plan_codes        text[],                                             -- null = every paid plan
+  starts_at         timestamptz NOT NULL DEFAULT now(),
+  ends_at           timestamptz NOT NULL,
+  max_redemptions   integer CHECK (max_redemptions > 0),                -- null = no overall cap
+  per_user          integer NOT NULL DEFAULT 1 CHECK (per_user > 0),
+  is_active         boolean NOT NULL DEFAULT true,
+  created_by        uuid NOT NULL,
+  created_at        timestamptz NOT NULL DEFAULT now(),
+  CHECK (kind <> 'percent' OR value <= 99),            -- hard ceiling; the business cap is billing.coupon_max_percent
+  CHECK (ends_at > starts_at)
+);
+
 CREATE TABLE payments (
   id               uuid PRIMARY KEY DEFAULT gen_random_uuid(),
   user_id          uuid NOT NULL,
@@ -19,17 +38,24 @@ CREATE TABLE payments (
   provider         text NOT NULL CHECK (provider IN ('bkash', 'nagad', 'sslcommerz', 'manual')),
   wallet           text CHECK (wallet IN ('bkash', 'nagad')),        -- manual payments: which wallet
   provider_txn_id  text,
-  amount_paisa     bigint NOT NULL CHECK (amount_paisa > 0),
+  amount_paisa     bigint NOT NULL CHECK (amount_paisa > 0),               -- what the learner pays: list price minus discount
+  list_price_paisa bigint NOT NULL CHECK (list_price_paisa > 0),
+  coupon_code      text REFERENCES coupons(code),
+  discount_paisa   bigint NOT NULL DEFAULT 0 CHECK (discount_paisa >= 0),
   status           text NOT NULL DEFAULT 'pending' CHECK (status IN ('pending', 'succeeded', 'failed', 'refunded', 'under_review')),
   review_reason    text,
   verified_by      uuid,                                  -- staff id for manual payments
   created_at       timestamptz NOT NULL DEFAULT now(),
   settled_at       timestamptz,
   UNIQUE (provider, provider_txn_id),
-  CHECK (provider <> 'manual' OR wallet IS NOT NULL)
+  CHECK (provider <> 'manual' OR wallet IS NOT NULL),
+  CHECK (amount_paisa = list_price_paisa - discount_paisa),
+  CHECK ((coupon_code IS NULL) = (discount_paisa = 0))
 );
 CREATE INDEX payments_user ON payments (user_id, created_at DESC);
 CREATE INDEX payments_plan ON payments (plan_code);
+-- a payment holds its coupon while it can still succeed; failed ones give the use back
+CREATE INDEX payments_coupon_live ON payments (coupon_code, user_id) WHERE coupon_code IS NOT NULL AND status IN ('pending', 'under_review', 'succeeded');
 CREATE INDEX payments_review ON payments (created_at) WHERE status = 'under_review';
 CREATE INDEX payments_pending_gateway ON payments (user_id, created_at) WHERE status = 'pending' AND provider = 'sslcommerz';
 
@@ -99,7 +125,7 @@ CREATE INDEX sms_inbox_unmatched ON sms_inbox (wallet, trx_id) WHERE matched_pay
 -- ---------- audit history ----------
 CREATE TABLE payment_events (
   id           bigint GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
-  entity       text NOT NULL CHECK (entity IN ('payment', 'subscription', 'sms')),
+  entity       text NOT NULL CHECK (entity IN ('payment', 'subscription', 'sms', 'coupon')),
   entity_id    uuid NOT NULL,
   user_id      uuid,
   op           text NOT NULL CHECK (op IN ('insert', 'update')),
@@ -134,7 +160,7 @@ BEGIN
   END LOOP;
   IF diff <> '{}' AND TG_TABLE_NAME <> 'webhook_events' THEN   -- webhook rows are themselves the raw record
     INSERT INTO payment_events (entity, entity_id, user_id, op, changes, actor_id)
-    VALUES (CASE TG_TABLE_NAME WHEN 'payments' THEN 'payment' WHEN 'subscriptions' THEN 'subscription' ELSE 'sms' END,
+    VALUES (CASE TG_TABLE_NAME WHEN 'payments' THEN 'payment' WHEN 'subscriptions' THEN 'subscription' WHEN 'coupons' THEN 'coupon' ELSE 'sms' END,
             NEW.id, CASE WHEN TG_TABLE_NAME = 'sms_inbox' THEN NULL ELSE (n ->> 'user_id')::uuid END, 'update', diff,
             nullif(current_setting('billing.actor_id', true), '')::uuid);
   END IF;
@@ -143,7 +169,7 @@ END $$;
 CREATE FUNCTION money_insert_log() RETURNS trigger LANGUAGE plpgsql SET search_path = billing, public AS $$
 BEGIN
   INSERT INTO payment_events (entity, entity_id, user_id, op, changes, actor_id)
-  VALUES (CASE TG_TABLE_NAME WHEN 'payments' THEN 'payment' WHEN 'subscriptions' THEN 'subscription' ELSE 'sms' END,
+  VALUES (CASE TG_TABLE_NAME WHEN 'payments' THEN 'payment' WHEN 'subscriptions' THEN 'subscription' WHEN 'coupons' THEN 'coupon' ELSE 'sms' END,
           NEW.id, (to_jsonb(NEW) ->> 'user_id')::uuid, 'insert',
           to_jsonb(NEW) - 'raw_text', nullif(current_setting('billing.actor_id', true), '')::uuid);
   RETURN NEW;
@@ -154,8 +180,20 @@ CREATE TRIGGER payments_log AFTER INSERT ON payments FOR EACH ROW EXECUTE FUNCTI
 CREATE TRIGGER subscriptions_guard BEFORE UPDATE OR DELETE ON subscriptions FOR EACH ROW
   EXECUTE FUNCTION money_guard('ends_at', 'cancelled_at');
 CREATE TRIGGER subscriptions_log AFTER INSERT ON subscriptions FOR EACH ROW EXECUTE FUNCTION money_insert_log();
+-- coupons: only is_active and ends_at may change (to switch a code off or cut it short); never deleted
+CREATE TRIGGER coupons_guard BEFORE UPDATE OR DELETE ON coupons FOR EACH ROW EXECUTE FUNCTION money_guard('is_active', 'ends_at');
+CREATE TRIGGER coupons_log AFTER INSERT ON coupons FOR EACH ROW EXECUTE FUNCTION money_insert_log();
 CREATE TRIGGER sms_inbox_guard BEFORE UPDATE OR DELETE ON sms_inbox FOR EACH ROW
   EXECUTE FUNCTION money_guard('matched_payment_id', 'matched_at');
 CREATE TRIGGER sms_inbox_log AFTER INSERT ON sms_inbox FOR EACH ROW EXECUTE FUNCTION money_insert_log();
 CREATE TRIGGER webhook_events_keep BEFORE UPDATE OR DELETE ON webhook_events FOR EACH ROW
   EXECUTE FUNCTION money_guard('processed_at', 'payment_id');
+
+-- business settings: this service's copy of identity.app_config (see packages/platform/src/settings.ts)
+CREATE TABLE billing.settings (
+  key       text PRIMARY KEY,
+  value     jsonb NOT NULL,
+  revision  bigint NOT NULL
+);
+INSERT INTO billing.settings (key, value, revision) SELECT key, value, revision FROM identity.app_config
+  WHERE key LIKE 'learning.%' OR key LIKE 'reminders.%' OR key LIKE 'billing.%';

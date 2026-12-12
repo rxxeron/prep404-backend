@@ -178,6 +178,8 @@ CREATE TABLE practice_items (
   position     smallint NOT NULL CHECK (position >= 1),
   question_id  uuid NOT NULL,
   version      integer NOT NULL,
+  chosen       smallint CHECK (chosen BETWEEN 1 AND 6),   -- set when answered one at a time (instant feedback); then fixed
+  answer_ms    integer CHECK (answer_ms >= 0),
   PRIMARY KEY (session_id, position),
   FOREIGN KEY (question_id, version) REFERENCES question_versions(question_id, version)
 );

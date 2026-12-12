@@ -5,6 +5,7 @@ import type { Db, Queryable } from '../../../packages/platform/src/db.ts';
 import { emit, consumeOnce, type Bus, type EventEnvelope } from '../../../packages/platform/src/events.ts';
 import { buildApp, user, staff, notFound, conflict, AppError, type Verifier } from '../../../packages/platform/src/http.ts';
 import { Topics, UserDeleted, BattleTopics, EntitlementChanged } from '../../../packages/platform/src/contracts.ts';
+import { settingsStore, CONFIG_TOPIC } from '../../../packages/platform/src/settings.ts';
 import { sslInit, sslValidate, judge, parsePaymentSms, balanceChainOk, hashDeviceToken, newDeviceToken, type SslcommerzConfig } from './gateways.ts';
 
 const Provider = z.enum(['bkash', 'nagad', 'sslcommerz']);
@@ -17,6 +18,7 @@ const WebhookBody = z.object({
 export function createBilling(deps: { db: Db; bus: Bus; verify: Verifier; webhookSecrets: Partial<Record<z.infer<typeof Provider>, string>>; now?: () => Date;
   sslcommerz?: SslcommerzConfig | null; publicApiBase?: string; payResultUrl?: string }) {
   const { db } = deps; const now = deps.now ?? (() => new Date()); const app = buildApp('billing', deps.verify);
+  const cfg = settingsStore(db);
 
   async function entitlements(q: Queryable, userId: string) {
     const { rows } = await q.query<any>(`SELECT p.features, s.ends_at FROM subscriptions s JOIN plans p ON p.code = s.plan_code
@@ -51,6 +53,89 @@ export function createBilling(deps: { db: Db; bus: Bus; verify: Verifier; webhoo
     return true;
   }
 
+  // ---------- coupons ----------
+  const CouponCode = z.string().transform((c) => c.trim().toUpperCase()).pipe(z.string().regex(/^[A-Z0-9]{4,20}$/));
+  /** What `code` takes off `plan` for this learner, or the reason it can't be used. With `lock` the coupon row is
+   *  locked, so concurrent checkouts with one code count each other's payments (caps can't be overrun). */
+  // settings are read before a transaction starts (a read inside one would need a second connection while holding the first)
+  async function quoteCoupon(q: Queryable, userId: string, code: string, plan: { code: string; price_paisa: number | string }, lock: boolean, minPayable: number) {
+    const { rows: [c] } = await q.query<any>(`SELECT * FROM coupons WHERE code = $1${lock ? ' FOR UPDATE' : ''}`, [code]);
+    const t = now();
+    if (!c || !c.is_active || t < new Date(c.starts_at)) throw new AppError(404, 'coupon_not_found', 'this code does not exist');
+    if (t >= new Date(c.ends_at)) throw new AppError(410, 'coupon_expired', 'this code has expired');
+    if (c.plan_codes && !c.plan_codes.includes(plan.code))
+      throw new AppError(409, 'coupon_wrong_plan', `this code works on: ${c.plan_codes.join(', ')}`, { 'x-coupon-plans': c.plan_codes.join(',') });
+    const { rows: [use] } = await q.query<any>(`SELECT count(*) FILTER (WHERE user_id = $2)::int mine, count(*)::int total FROM payments
+      WHERE coupon_code = $1 AND status IN ('pending', 'under_review', 'succeeded')`, [code, userId]);
+    if (use.mine >= c.per_user) throw new AppError(409, 'coupon_used', 'you have already used this code');
+    if (c.max_redemptions && use.total >= c.max_redemptions) throw new AppError(410, 'coupon_used_up', 'this code has been fully used');
+    const price = Number(plan.price_paisa);
+    const raw = c.kind === 'percent' ? Math.floor((price * Number(c.value)) / 100) : Number(c.value);
+    // a coupon never brings a paid plan below billing.min_payable_paisa (and payments must be > 0)
+    const discount = Math.max(0, Math.min(raw, price - minPayable));
+    if (discount === 0) throw new AppError(409, 'coupon_wrong_plan', 'this code takes nothing off this plan');
+    return { code, kind: c.kind as string, value: Number(c.value), listPricePaisa: price, discountPaisa: discount, amountPaisa: price - discount, endsAt: c.ends_at };
+  }
+  // checking codes is cheap to abuse for guessing: billing.coupon_checks_per_min tries a minute per learner (per
+  // instance; codes are long enough that this only needs to slow guessing, not stop it)
+  const tries = new Map<string, { n: number; reset: number }>();
+  async function couponTry(userId: string) {
+    const limit = await cfg.get('billing.coupon_checks_per_min');
+    const t = Date.now(); const e = tries.get(userId);
+    if (!e || e.reset <= t) { if (tries.size > 50_000) tries.clear(); tries.set(userId, { n: 1, reset: t + 60_000 }); return; }
+    if (++e.n > limit) throw new AppError(429, 'too_many_tries', 'too many codes tried; wait a minute', { 'retry-after': String(Math.ceil((e.reset - t) / 1000)) });
+  }
+
+  app.post('/api/v2/billing/coupons/check', async (req) => {
+    const me = user(req); await couponTry(me.userId);
+    const b = z.object({ code: CouponCode, planCode: z.string().min(1).max(40) }).parse(req.body);
+    const { rows: [plan] } = await db.query<any>(`SELECT code, price_paisa FROM plans WHERE code = $1 AND is_active AND price_paisa > 0`, [b.planCode]);
+    if (!plan) throw notFound('plan');
+    return { coupon: await quoteCoupon(db, me.userId, b.code, plan, false, await cfg.get('billing.min_payable_paisa')) };
+  });
+
+  app.post('/api/v2/management/coupons', async (req, reply) => {
+    const actor = staff(req, 'finance', 'admin');
+    const b = z.object({ code: CouponCode, kind: z.enum(['percent', 'fixed']), value: z.number().int().positive(),
+      planCodes: z.array(z.string().min(1).max(40)).min(1).max(20).optional(), startsAt: z.string().datetime().optional(),
+      endsAt: z.string().datetime(), maxRedemptions: z.number().int().positive().optional(), perUser: z.number().int().min(1).max(10).default(1) }).parse(req.body);
+    const maxPct = await cfg.get('billing.coupon_max_percent');
+    if (b.kind === 'percent' && b.value > maxPct) throw new AppError(400, 'invalid_request', `a percentage coupon can take at most ${maxPct}% off`);
+    const row = await db.tx(async (q) => {
+      if (b.planCodes) {
+        const { rows } = await q.query<any>(`SELECT code FROM plans WHERE code = ANY($1) AND price_paisa > 0`, [b.planCodes]);
+        if (rows.length !== new Set(b.planCodes).size) throw new AppError(400, 'unknown_plan', 'every plan must exist and be paid');
+      }
+      await q.query(`SELECT set_config('billing.actor_id', $1, true)`, [actor.userId]);
+      const { rows: [c] } = await q.query<any>(`INSERT INTO coupons (code, kind, value, plan_codes, starts_at, ends_at, max_redemptions, per_user, created_by)
+        VALUES ($1, $2, $3, $4, coalesce($5::timestamptz, $10::timestamptz), $6, $7, $8, $9) ON CONFLICT (code) DO NOTHING
+        RETURNING code, kind, value, plan_codes, starts_at, ends_at, max_redemptions, per_user`,
+        [b.code, b.kind, b.value, b.planCodes ?? null, b.startsAt ?? null, b.endsAt, b.maxRedemptions ?? null, b.perUser, actor.userId, now()]);
+      if (!c) throw conflict('coupon_exists', 'a coupon with this code already exists; codes are never re-used');
+      return c;
+    });
+    return reply.status(201).send({ coupon: row });
+  });
+
+  app.get('/api/v2/management/coupons', async (req) => {
+    staff(req, 'finance', 'admin');
+    const { rows } = await db.query(`SELECT c.code, c.kind, c.value, c.plan_codes, c.starts_at, c.ends_at, c.max_redemptions, c.per_user, c.is_active,
+        count(p.id) FILTER (WHERE p.status = 'succeeded')::int redeemed, count(p.id) FILTER (WHERE p.status IN ('pending', 'under_review'))::int held,
+        coalesce(sum(p.discount_paisa) FILTER (WHERE p.status = 'succeeded'), 0)::bigint discount_given_paisa
+      FROM coupons c LEFT JOIN payments p ON p.coupon_code = c.code GROUP BY c.code ORDER BY c.created_at DESC LIMIT 200`);
+    return { coupons: rows };
+  });
+
+  app.post('/api/v2/management/coupons/:code/deactivate', async (req) => {
+    const actor = staff(req, 'finance', 'admin'); const code = CouponCode.parse((req.params as any).code);
+    const ok = await db.tx(async (q) => {
+      await q.query(`SELECT set_config('billing.actor_id', $1, true)`, [actor.userId]);
+      return (await q.query(`UPDATE coupons SET is_active = false WHERE code = $1 AND is_active RETURNING code`, [code])).rows.length;
+    });
+    if (!ok) throw notFound('active coupon');
+    return { ok: true };
+  });
+
   app.get('/api/v2/billing/plans', async (_req, reply) => {
     reply.header('cache-control', 'public, max-age=60');
     const { rows } = await db.query(`SELECT code, name, price_paisa, period_days, features FROM plans WHERE is_active ORDER BY price_paisa`);
@@ -60,7 +145,8 @@ export function createBilling(deps: { db: Db; bus: Bus; verify: Verifier; webhoo
   app.get('/api/v2/billing/me', async (req) => {
     const me = user(req);
     const ent = await entitlements(db, me.userId);
-    const { rows } = await db.query(`SELECT id, plan_code, provider, amount_paisa, status, created_at FROM payments WHERE user_id = $1 ORDER BY created_at DESC LIMIT 20`, [me.userId]);
+    const { rows } = await db.query(`SELECT id, plan_code, provider, amount_paisa, list_price_paisa, discount_paisa, coupon_code, status, created_at
+      FROM payments WHERE user_id = $1 ORDER BY created_at DESC LIMIT 20`, [me.userId]);
     return { entitlements: ent, payments: rows };
   });
 
@@ -69,22 +155,28 @@ export function createBilling(deps: { db: Db; bus: Bus; verify: Verifier; webhoo
     if (me.isGuest) throw new AppError(403, 'guest_must_upgrade', 'create an account before buying a plan');
     const b = z.object({ planCode: z.string(), provider: z.enum(['bkash', 'nagad', 'sslcommerz', 'manual']),
       wallet: z.enum(['bkash', 'nagad']).optional(), phone: z.string().regex(/^01[3-9]\d{8}$/).optional(),
-      name: z.string().max(60).optional(), email: z.string().email().optional() }).parse(req.body);
+      name: z.string().max(60).optional(), email: z.string().email().optional(), couponCode: CouponCode.optional() }).parse(req.body);
     if (b.provider === 'manual' && !b.wallet) throw new AppError(400, 'wallet_required', 'say which wallet you will send from (bkash or nagad)');
     if (b.provider === 'sslcommerz' && !deps.sslcommerz) throw new AppError(503, 'gateway_unavailable', 'online payment is not available right now');
-    const { rows: [plan] } = await db.query<any>(`SELECT name, price_paisa FROM plans WHERE code = $1 AND is_active`, [b.planCode]);
+    const { rows: [plan] } = await db.query<any>(`SELECT code, name, price_paisa FROM plans WHERE code = $1 AND is_active`, [b.planCode]);
     if (!plan) throw notFound('plan');
     if (Number(plan.price_paisa) === 0) throw new AppError(400, 'free_plan', 'free plan needs no checkout');
+    const [abandonMin, minPayable] = await Promise.all([cfg.get('billing.checkout_abandon_min'), cfg.get('billing.min_payable_paisa')]);
     const p = await db.tx(async (q) => {
-      // abandoned hosted checkouts (no IPN within 30 min) are closed so they never pile up
+      // abandoned hosted checkouts (no IPN within billing.checkout_abandon_min) are closed so they never pile up
       await q.query(`UPDATE payments SET status = 'failed', review_reason = 'abandoned' WHERE user_id = $1 AND provider = 'sslcommerz'
-        AND status = 'pending' AND created_at < $2`, [me.userId, new Date(now().getTime() - 30 * 60_000)]);
+        AND status = 'pending' AND created_at < $2`, [me.userId, new Date(now().getTime() - abandonMin * 60_000)]);
       // stamped with the service clock, the same one the 30-minute abandon rule above compares against
-      const { rows: [row] } = await q.query<any>(`INSERT INTO payments (user_id, plan_code, provider, amount_paisa, wallet, created_at) VALUES ($1, $2, $3, $4, $5, $6)
-        RETURNING id, amount_paisa`, [me.userId, b.planCode, b.provider, plan.price_paisa, b.provider === 'manual' ? b.wallet : null, now()]);
+      // the coupon row lock orders checkouts with the same code, so its caps hold under concurrency
+      const cp = b.couponCode ? await quoteCoupon(q, me.userId, b.couponCode, plan, true, minPayable) : null;
+      const { rows: [row] } = await q.query<any>(`INSERT INTO payments (user_id, plan_code, provider, amount_paisa, list_price_paisa, coupon_code, discount_paisa, wallet, created_at)
+        VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9) RETURNING id, amount_paisa, list_price_paisa, discount_paisa, coupon_code`,
+        [me.userId, b.planCode, b.provider, cp ? cp.amountPaisa : plan.price_paisa, plan.price_paisa, cp?.code ?? null, cp?.discountPaisa ?? 0,
+          b.provider === 'manual' ? b.wallet : null, now()]);
       return row;
     });
-    const out: Record<string, unknown> = { paymentId: p.id, amountPaisa: Number(p.amount_paisa), provider: b.provider };
+    const out: Record<string, unknown> = { paymentId: p.id, amountPaisa: Number(p.amount_paisa), listPricePaisa: Number(p.list_price_paisa),
+      discountPaisa: Number(p.discount_paisa), couponCode: p.coupon_code, provider: b.provider };
     if (b.provider === 'sslcommerz') {
       try {
         out.gatewayUrl = await sslInit(deps.sslcommerz!, { tranId: p.id, amountPaisa: Number(p.amount_paisa), productName: `Prep404 ${plan.name}`,
@@ -304,12 +396,13 @@ export function createBilling(deps: { db: Db; bus: Bus; verify: Verifier; webhoo
 
   async function onEvent(e: EventEnvelope) {
     await consumeOnce(db, e, async (env, q) => {
+      if (env.topic === CONFIG_TOPIC) return cfg.apply(q, env.payload);
       if (env.topic !== Topics.userDeleted) return;
       // payment records are kept for accounting; subscriptions end now
       const { userId } = UserDeleted.parse(env.payload);
       await q.query(`UPDATE subscriptions SET cancelled_at = now() WHERE user_id = $1 AND cancelled_at IS NULL`, [userId]);
     });
   }
-  deps.bus.subscribe('billing', [Topics.userDeleted], onEvent);
+  deps.bus.subscribe('billing', [Topics.userDeleted, CONFIG_TOPIC], onEvent);
   return { app, onEvent };
 }

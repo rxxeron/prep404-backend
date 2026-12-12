@@ -25,6 +25,7 @@ A clean-slate backend built beside the current `microservices/prep404-*` service
 ## Configuration
 
 Every service:
+- Business settings (default daily goal, time estimates, reminder text, coupon limits, checkout timeout) are not in code. Admins change them with `PUT /api/v2/management/app-config/:key` (identity, audited, range-checked against `packages/platform/src/settings.ts`); services get the change as a `config.changed` event. Starting values are seeded once in `db/migrations/0002_identity.sql`.
 - `DATABASE_URL`: a login for its own `svc_<name>` role. `REDIS_URL`: Redis 7.2 or newer (for `WAITAOF`) with `appendonly yes` and `appendfsync always`. Submits and events are acknowledged only once Redis has them on disk; with `everysec` every acknowledgement waits up to a second.
 - `SUPABASE_JWKS_URL` or `SUPABASE_JWT_SECRET`, to check login tokens.
 - In production (`NODE_ENV=production`, or `TLS_REQUIRED=true`) a service refuses to start unless Postgres uses `sslmode=verify-full` (or `DATABASE_CA_FILE` pins the CA) and Redis uses `rediss://` (`REDIS_CA_FILE` pins a private CA).
@@ -43,7 +44,7 @@ Keys live in the secret store, never in this repository.
 
 ```
 npm install
-npm test               # 90 tests on PGlite
+npm test               # 111 tests on PGlite
 npm run typecheck
 npm run db:validate
 npm run sim

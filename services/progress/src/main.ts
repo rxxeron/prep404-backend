@@ -10,4 +10,6 @@ await svc.app.listen({ host: '0.0.0.0', port: rt.env.PORT });
 const closeDue = () => svc.closeOverdue().catch((err) => svc.app.log.error({ err }, 'league close failed'));
 void closeDue();
 const tick = setInterval(closeDue, 10 * 60_000);
-onShutdown(async () => { clearInterval(tick); await svc.app.close(); await rt.stop(); });
+// goal reminders: checked every minute (the dedupe key makes overlapping instances and ticks send one per day)
+const remind = setInterval(() => { svc.sendReminders().catch((err) => svc.app.log.error({ err }, 'reminders failed')); }, 60_000);
+onShutdown(async () => { clearInterval(tick); clearInterval(remind); await svc.app.close(); await rt.stop(); });

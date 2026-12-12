@@ -2,7 +2,9 @@
 import { z } from 'zod';
 import type { Db, Queryable } from '../../../packages/platform/src/db.ts';
 import { consumeOnce, type Bus, type EventEnvelope } from '../../../packages/platform/src/events.ts';
-import { buildApp, user, staff, notFound, type Verifier } from '../../../packages/platform/src/http.ts';
+import { buildApp, user, staff, notFound, AppError, type Verifier } from '../../../packages/platform/src/http.ts';
+import { settingsStore, CONFIG_TOPIC } from '../../../packages/platform/src/settings.ts';
+import { newCard, review as fsrsReview, preview as fsrsPreview, Ratings, type Card } from './fsrs.ts';
 import { AttemptGraded, PracticeGraded, UserRegistered, UserDeleted, ConsentChanged, Topics, BattleFinished, BattleTopics } from '../../../packages/platform/src/contracts.ts';
 
 const DHAKA_OFFSET_MS = 6 * 3_600_000;                       // Asia/Dhaka has no DST
@@ -23,6 +25,7 @@ export function nextStreak(cur: { current: number; last: string | null; freezes:
 
 export function createProgress(deps: { db: Db; bus: Bus; verify: Verifier; now?: () => Date }) {
   const { db } = deps; const app = buildApp('progress', deps.verify); const now = deps.now ?? (() => new Date());
+  const cfg = settingsStore(db);
 
   type Activity = { userId: string; sourceId: string; gradedAt: string; correct: number; wrong: number; durationMs: number;
     items: { questionId: string; version: number; topicId: number; chosen: number; correctOption: number; ms: number }[];
@@ -93,6 +96,27 @@ export function createProgress(deps: { db: Db; bus: Bus; verify: Verifier; now?:
     if (right.length) await q.query(`UPDATE mistake_vault SET resolved_at = coalesce(resolved_at, now()), graded_at = $3
       WHERE user_id = $1 AND question_id = ANY($2::uuid[]) AND coalesce(graded_at, '-infinity') <= $3`, [p.userId, right, p.gradedAt]);
 
+    // review cards: a wrong answer makes (or lapses) a card; a right answer on a carded question counts as recalled.
+    // Applied in grading order: a result graded before the card's last review changes nothing.
+    const graded = new Date(p.gradedAt);
+    const answered2 = p.items.filter((i) => i.chosen !== 0);
+    if (answered2.length) {
+      const { rows: cards } = await q.query<any>(`SELECT * FROM fsrs_cards WHERE user_id = $1 AND question_id = ANY($2::uuid[]) FOR UPDATE`,
+        [p.userId, answered2.map((i) => i.questionId)]);
+      const byQ = new Map(cards.map((c) => [c.question_id, c]));
+      for (const i of answered2) {
+        const wrong = i.chosen !== i.correctOption; const c = byQ.get(i.questionId);
+        if (!c && !wrong) continue;                                 // answered right, never missed: no card
+        if (c && new Date(c.last_review) >= graded) continue;
+        const next: Card = c ? fsrsReview(cardOf(c), wrong ? 'forgot' : 'good', graded) : newCard('forgot', graded);
+        await q.query(`INSERT INTO fsrs_cards (user_id, question_id, stability, difficulty, reps, lapses, last_review, due_at, version, source, created_at)
+          VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $7)
+          ON CONFLICT (user_id, question_id) DO UPDATE SET stability = EXCLUDED.stability, difficulty = EXCLUDED.difficulty, reps = EXCLUDED.reps,
+            lapses = EXCLUDED.lapses, last_review = EXCLUDED.last_review, due_at = EXCLUDED.due_at, version = EXCLUDED.version`,
+          [p.userId, i.questionId, next.stability, next.difficulty, next.reps, next.lapses, next.lastReview, next.dueAt, i.version, p.reason]);
+      }
+    }
+
     // per-question statistics (ranked attempts only, so practice repeats do not skew difficulty)
     if (p.ranked) await q.query(
       `INSERT INTO question_stats (question_id, version, attempts, correct, skipped, total_ms, option_counts)
@@ -154,6 +178,7 @@ export function createProgress(deps: { db: Db; bus: Bus; verify: Verifier; now?:
 
   async function onEvent(e: EventEnvelope) {
     await consumeOnce(db, e, async (env, q) => {
+      if (env.topic === CONFIG_TOPIC) return cfg.apply(q, env.payload);
       const uid = (env.payload as any)?.userId;
       if (env.topic !== Topics.userDeleted && uid &&
           (await q.query(`SELECT 1 FROM deleted_users WHERE user_id = $1`, [uid])).rows.length) return;   // tombstoned
@@ -196,15 +221,16 @@ export function createProgress(deps: { db: Db; bus: Bus; verify: Verifier; now?:
       }
       if (env.topic === Topics.userDeleted) {
         const { userId } = UserDeleted.parse(env.payload);
+        await q.query(`SELECT pg_advisory_xact_lock(hashtextextended('progress-user:' || $1, 0))`, [userId]);   // see PUT /me/goal
         await q.query(`INSERT INTO deleted_users (user_id) VALUES ($1) ON CONFLICT DO NOTHING`, [userId]);
-        for (const t of ['learner_stats', 'daily_activity', 'xp_ledger', 'league_memberships', 'league_results', 'topic_mastery', 'fsrs_cards',
+        for (const t of ['learner_stats', 'learner_goals', 'daily_activity', 'xp_ledger', 'league_memberships', 'league_results', 'topic_mastery', 'fsrs_cards',
                          'mistake_vault', 'device_tokens', 'notification_events', 'notifications', 'learner_events', 'consent_state'])
           await q.query(`DELETE FROM ${t} WHERE user_id = $1`, [userId]);
       }
     });
   }
   deps.bus.subscribe('progress', [Topics.attemptGraded, Topics.practiceGraded, BattleTopics.battleFinished, Topics.userRegistered, Topics.userDeleted,
-    Topics.consentChanged], onEvent);
+    Topics.consentChanged, CONFIG_TOPIC], onEvent);
 
   // ---------- learner API ----------
   app.get('/api/v2/me/progress', async (req) => {
@@ -219,6 +245,120 @@ export function createProgress(deps: { db: Db; bus: Bus; verify: Verifier; now?:
       totals: { attempts: s?.attempts_graded ?? 0, answered: Number(s?.questions_answered ?? 0), correct: Number(s?.questions_correct ?? 0) },
       last7Days: week, weakestTopics: topics };
   });
+
+  // ---------- daily goal, reminder and the Today screen ----------
+  const Goal = z.object({ dailyMinutes: z.number().int().min(5).max(180),
+    reminderAt: z.string().regex(/^([01]\d|2[0-3]):[0-5]\d$/).nullable() });           // HH:MM, Asia/Dhaka
+  const goalOf = async (q: Queryable, userId: string) => {
+    const { rows: [g] } = await q.query<any>(`SELECT daily_minutes, to_char(reminder_at, 'HH24:MI') reminder_at FROM learner_goals WHERE user_id = $1`, [userId]);
+    return { dailyMinutes: g?.daily_minutes ?? await cfg.get('learning.daily_goal_default_min'), reminderAt: g?.reminder_at ?? null, isSet: !!g };
+  };
+
+  app.get('/api/v2/me/goal', async (req) => ({ goal: await goalOf(db, user(req).userId) }));
+
+  app.put('/api/v2/me/goal', async (req) => {
+    const me = user(req); const b = Goal.parse(req.body);
+    await db.tx(async (q) => {
+      // the deletion handler takes the same lock: a goal saved during deletion can't outlive it
+      await q.query(`SELECT pg_advisory_xact_lock(hashtextextended('progress-user:' || $1, 0))`, [me.userId]);
+      const { rows: [gone] } = await q.query(`SELECT 1 FROM deleted_users WHERE user_id = $1`, [me.userId]);
+      if (gone) throw new AppError(410, 'account_deleted', 'this account was deleted');
+      await q.query(`INSERT INTO learner_goals (user_id, daily_minutes, reminder_at, updated_at) VALUES ($1, $2, $3::time, $4)
+        ON CONFLICT (user_id) DO UPDATE SET daily_minutes = EXCLUDED.daily_minutes, reminder_at = EXCLUDED.reminder_at, updated_at = EXCLUDED.updated_at`,
+        [me.userId, b.dailyMinutes, b.reminderAt, now()]);
+    });
+    return { goal: await goalOf(db, me.userId) };
+  });
+
+  /** Everything the Today screen needs in one call: the goal so far, streak, reviews due, and one next step. */
+  app.get('/api/v2/me/today', async (req) => {
+    const me = user(req); const t = now(); const day = dhakaDay(t);
+    const [goal, act, stats, due, vault, weak] = await Promise.all([
+      goalOf(db, me.userId),
+      db.query<any>(`SELECT seconds, questions FROM daily_activity WHERE user_id = $1 AND day = $2`, [me.userId, day]),
+      db.query<any>(`SELECT current_streak, last_active_day::text last_active_day FROM learner_stats WHERE user_id = $1`, [me.userId]),
+      db.query<any>(`SELECT count(*)::int n FROM fsrs_cards WHERE user_id = $1 AND due_at <= $2`, [me.userId, t]),
+      db.query<any>(`SELECT topic_id, count(*)::int n FROM mistake_vault WHERE user_id = $1 AND resolved_at IS NULL GROUP BY topic_id ORDER BY n DESC, topic_id LIMIT 1`, [me.userId]),
+      db.query<any>(`SELECT topic_id FROM topic_mastery WHERE user_id = $1 AND seen >= 3 ORDER BY ewma, topic_id LIMIT 1`, [me.userId]),
+    ]);
+    const doneMinutes = Math.floor(Number(act.rows[0]?.seconds ?? 0) / 60);
+    const s = stats.rows[0];
+    // a streak only counts as alive if the learner was active today or yesterday
+    const alive = s?.last_active_day && (s.last_active_day === day || daysBetween(s.last_active_day, day) === 1);
+    const v = vault.rows[0];
+    const [size, qSec, cardSec] = await Promise.all([cfg.get('learning.next_step_questions'), cfg.get('learning.question_seconds_estimate'), cfg.get('learning.review_card_seconds')]);
+    const nextStep = v ? { mode: 'vault', topicId: v.topic_id, questions: Math.min(size, v.n), reason: 'last_mistakes' }
+      : weak.rows[0] ? { mode: 'topic', topicId: weak.rows[0].topic_id, questions: size, reason: 'weakest_topic' }
+      : { mode: 'mixed', topicId: null, questions: size, reason: 'getting_started' };
+    const reviewDue = due.rows[0].n;
+    return { day,
+      goal: { ...goal, doneMinutes, met: doneMinutes >= goal.dailyMinutes },
+      streak: { current: alive ? s.current_streak : 0, activeToday: s?.last_active_day === day },
+      review: { due: reviewDue, minutes: Math.ceil((reviewDue * cardSec) / 60) },
+      nextStep: { ...nextStep, minutes: Math.max(1, Math.round((nextStep.questions * qSec) / 60)) } };
+  });
+
+  // ---------- spaced review ----------
+  const cardOf = (c: any): Card => ({ stability: Number(c.stability), difficulty: Number(c.difficulty), reps: c.reps, lapses: c.lapses,
+    lastReview: new Date(c.last_review), dueAt: new Date(c.due_at) });
+
+  /** Cards due now, oldest first, with what each rating would schedule (for the buttons). The question text comes
+   *  from assessment (GET /api/v2/questions/review-cards), which hides keys of questions reserved for open exams. */
+  app.get('/api/v2/me/review/due', async (req) => {
+    const me = user(req); const t = now();
+    const { limit } = z.object({ limit: z.coerce.number().int().min(1).max(50).default(20) }).parse(req.query);
+    const { rows } = await db.query<any>(`SELECT * FROM fsrs_cards WHERE user_id = $1 AND due_at <= $2 ORDER BY due_at, question_id LIMIT $3`, [me.userId, t, limit]);
+    const { rows: [n] } = await db.query<any>(`SELECT count(*)::int total FROM fsrs_cards WHERE user_id = $1 AND due_at <= $2`, [me.userId, t]);
+    return { total: n.total, cards: rows.map((c) => ({ questionId: c.question_id, version: c.version, source: c.source, firstMissedAt: c.created_at,
+      reps: c.reps, lapses: c.lapses, nextInDays: fsrsPreview(cardOf(c), t) })) };
+  });
+
+  app.post('/api/v2/me/review/:questionId', async (req) => {
+    const me = user(req); const { questionId } = z.object({ questionId: z.string().uuid() }).parse(req.params);
+    const { rating } = z.object({ rating: z.enum(Ratings) }).parse(req.body);
+    const t = now(); const cardSec = await cfg.get('learning.review_card_seconds');   // read before the transaction
+    const out = await db.tx(async (q) => {
+      const { rows: [c] } = await q.query<any>(`SELECT * FROM fsrs_cards WHERE user_id = $1 AND question_id = $2 FOR UPDATE`, [me.userId, questionId]);
+      if (!c) throw notFound('review card');
+      // a second tap (or a retry) on a card that is no longer due changes nothing
+      if (new Date(c.due_at) > t) return { questionId, dueAt: c.due_at, changed: false };
+      const n = fsrsReview(cardOf(c), rating, t);
+      await q.query(`UPDATE fsrs_cards SET stability = $3, difficulty = $4, reps = $5, lapses = $6, last_review = $7, due_at = $8
+        WHERE user_id = $1 AND question_id = $2`, [me.userId, questionId, n.stability, n.difficulty, n.reps, n.lapses, n.lastReview, n.dueAt]);
+      await q.query(`INSERT INTO daily_activity (user_id, day, seconds) VALUES ($1, $2, $3)
+        ON CONFLICT (user_id, day) DO UPDATE SET seconds = daily_activity.seconds + EXCLUDED.seconds`, [me.userId, dhakaDay(t), cardSec]);   // reviews count toward the goal
+      return { questionId, dueAt: n.dueAt.toISOString(), changed: true };
+    });
+    return out;
+  });
+
+  /** Drop a card whose question was withdrawn (assessment answers 'gone' for it). */
+  app.delete('/api/v2/me/review/:questionId', async (req) => {
+    const me = user(req); const { questionId } = z.object({ questionId: z.string().uuid() }).parse(req.params);
+    await db.query(`DELETE FROM fsrs_cards WHERE user_id = $1 AND question_id = $2`, [me.userId, questionId]);
+    return { ok: true };
+  });
+
+  /** In-app reminders: at each learner's reminder time (Asia/Dhaka), once a day, only if today's goal is not met.
+   *  A reminder later than reminders.max_late_min (service was down) is skipped rather than sent at the wrong time.
+   *  The text is the Bangla one from reminders.goal_text (the app shows its own language for kind 'goal_reminder'). */
+  async function sendReminders() {
+    const t = now(); const day = dhakaDay(t);
+    const [late, text] = await Promise.all([cfg.get('reminders.max_late_min'), cfg.get('reminders.goal_text')]);
+    const local = new Date(t.getTime() + DHAKA_OFFSET_MS).toISOString().slice(11, 19);   // HH:MM:SS Dhaka
+    const { rows } = await db.query<any>(`
+      INSERT INTO notifications (user_id, kind, title, body, target_route, dedupe_key)
+      SELECT g.user_id, 'goal_reminder', $3, $4, '/today', 'reminder:' || $1
+      FROM learner_goals g
+      LEFT JOIN daily_activity a ON a.user_id = g.user_id AND a.day = $1::date
+      WHERE g.reminder_at IS NOT NULL
+        AND g.reminder_at <= $2::time                                   -- due today, by now
+        AND (g.reminder_at > $2::time - make_interval(mins => $5) OR $2::time < time '00:00' + make_interval(mins => $5))   -- not too late (time arithmetic wraps at midnight)
+        AND coalesce(a.seconds, 0) < g.daily_minutes * 60                -- goal not met yet
+      ON CONFLICT (user_id, dedupe_key) DO NOTHING
+      RETURNING user_id`, [day, local, text.bn.title, text.bn.body, late]);
+    return rows.length;
+  }
 
   app.get('/api/v2/me/vault', async (req) => {
     const me = user(req);
@@ -374,5 +514,5 @@ export function createProgress(deps: { db: Db; bus: Bus; verify: Verifier; now?:
     return { days, totals: totals.rows[0], daily: daily.rows, weakestTopics: topics.rows, hardestQuestions: hardest.rows, suspectKeys: distractors.rows };
   });
 
-  return { app, onEvent, closeWeek, closeOverdue };
+  return { app, onEvent, closeWeek, closeOverdue, sendReminders };
 }

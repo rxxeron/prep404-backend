@@ -163,9 +163,9 @@ await mustFail('XP for the same source is awarded once', `
   INSERT INTO progress.xp_ledger (user_id, amount, reason, source_id) VALUES ('${any.user_id}', 50, 'attempt', '${any.attempt_id}'), ('${any.user_id}', 50, 'attempt', '${any.attempt_id}')`, '23505');
 await mustFail('a provider transaction is recorded once', `
   INSERT INTO billing.plans VALUES ('pro_monthly', 'Pro', 29900, 30, '{ai_tutor}', true);
-  INSERT INTO billing.payments (user_id, plan_code, provider, provider_txn_id, amount_paisa) VALUES ('${any.user_id}', 'pro_monthly', 'bkash', 'TX1', 29900), ('${any.user_id}', 'pro_monthly', 'bkash', 'TX1', 29900)`, '23505');
+  INSERT INTO billing.payments (user_id, plan_code, provider, provider_txn_id, amount_paisa, list_price_paisa) VALUES ('${any.user_id}', 'pro_monthly', 'bkash', 'TX1', 29900, 29900), ('${any.user_id}', 'pro_monthly', 'bkash', 'TX1', 29900, 29900)`, '23505');
 await db.exec(`INSERT INTO billing.plans VALUES ('pro_monthly', 'Pro', 29900, 30, '{ai_tutor}', true);
-  INSERT INTO billing.payments (id, user_id, plan_code, provider, provider_txn_id, amount_paisa) VALUES ('22222222-2222-2222-2222-222222222222', '${any.user_id}', 'pro_monthly', 'bkash', 'TX2', 29900);
+  INSERT INTO billing.payments (id, user_id, plan_code, provider, provider_txn_id, amount_paisa, list_price_paisa) VALUES ('22222222-2222-2222-2222-222222222222', '${any.user_id}', 'pro_monthly', 'bkash', 'TX2', 29900, 29900);
   UPDATE billing.payments SET status = 'succeeded', settled_at = now() WHERE id = '22222222-2222-2222-2222-222222222222';`);
 await mustFail('a payment amount cannot change after it is written', `UPDATE billing.payments SET amount_paisa = 1 WHERE id = '22222222-2222-2222-2222-222222222222'`, '42501');
 await mustFail('a payment is never deleted', `DELETE FROM billing.payments WHERE id = '22222222-2222-2222-2222-222222222222'`, '42501');

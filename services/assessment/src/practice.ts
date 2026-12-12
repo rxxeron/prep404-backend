@@ -58,7 +58,7 @@ export function practice(app: FastifyInstance, deps: { db: Db; now: () => Date }
   }
 
   /** A session's items in order, with their exact versions. */
-  const itemsOf = async (sessionId: string) => (await db.query<any>(`SELECT i.position, v.question_id, v.version, v.topic_id, v.passage_id, v.stem, v.options,
+  const itemsOf = async (sessionId: string) => (await db.query<any>(`SELECT i.position, i.chosen, v.question_id, v.version, v.topic_id, v.passage_id, v.stem, v.options,
       v.correct_option, v.explanation FROM practice_items i JOIN question_versions v ON v.question_id = i.question_id AND v.version = i.version
     WHERE i.session_id = $1 ORDER BY i.position`, [sessionId])).rows;
   async function view(s: any) {
@@ -66,7 +66,13 @@ export function practice(app: FastifyInstance, deps: { db: Db; now: () => Date }
     const items = rows.map((r) => ({ position: r.position, questionId: r.question_id, topicId: r.topic_id, passageId: r.passage_id, stem: r.stem,
       options: typeof r.options === 'string' ? JSON.parse(r.options) : r.options }));
     const base = { sessionId: s.id, mode: s.mode, status: s.status, startedAt: s.started_at, items };
-    if (s.status !== 'graded') return base;
+    if (s.status !== 'graded') {
+      // resuming: answers already checked one at a time come back with their feedback (keys of reserved questions stay hidden)
+      const done = rows.filter((r) => r.chosen != null);
+      if (!done.length) return base;
+      const hidden = await reservedOf(db, done.map((r) => r.question_id));
+      return { ...base, answered: done.map((r) => feedback(r, r.chosen, hidden.has(r.question_id))) };
+    }
     // a question reserved since the session was made (it is now in an open exam) keeps its key hidden until that closes
     const { rows: open } = await db.query<{ question_id: string }>(`SELECT b.question_id FROM unnest($2::uuid[]) b(question_id) WHERE NOT (${NOT_RESERVED})`,
       [now(), rows.map((r) => r.question_id)]);
@@ -115,6 +121,36 @@ export function practice(app: FastifyInstance, deps: { db: Db; now: () => Date }
     return reply.status(201).send(await view(s));
   });
 
+  async function reservedOf(q: Queryable, ids: string[]) {
+    const { rows } = await q.query<{ question_id: string }>(`SELECT b.question_id FROM unnest($2::uuid[]) b(question_id) WHERE NOT (${NOT_RESERVED})`, [now(), ids]);
+    return new Set(rows.map((r) => r.question_id));
+  }
+  const feedback = (r: any, chosen: number, reserved: boolean) => reserved
+    ? { position: r.position, questionId: r.question_id, chosen, correct: null, correctOption: null, explanation: null, reserved: true }
+    : { position: r.position, questionId: r.question_id, chosen, correct: chosen === r.correct_option, correctOption: r.correct_option, explanation: r.explanation };
+
+  /** Answer one question and get the verdict at once (the Figma answer-feedback sheet). The answer is then fixed: a
+   *  second call with the same choice returns the same verdict, a different choice is refused. Submit still closes the
+   *  session; it keeps these answers whatever it is sent for them. */
+  app.put('/api/v2/practice/sessions/:id/items/:position', async (req) => {
+    const me = user(req);
+    const { id, position } = z.object({ id: z.string().uuid(), position: z.coerce.number().int().min(1).max(50) }).parse(req.params);
+    const b = z.object({ chosen: z.number().int().min(1).max(6), ms: z.number().int().min(0).max(3_600_000) }).parse(req.body);
+    return db.tx(async (q) => {
+      const { rows: [s] } = await q.query<any>(`SELECT user_id, status FROM practice_sessions WHERE id = $1 FOR UPDATE`, [id]);
+      if (!s || s.user_id !== me.userId) throw notFound('practice session');
+      if (s.status === 'graded') throw conflict('session_closed', 'this session is already submitted');
+      const { rows: [r] } = await q.query<any>(`SELECT i.position, i.chosen, v.question_id, v.correct_option, v.explanation, jsonb_array_length(v.options) n_options
+        FROM practice_items i JOIN question_versions v ON v.question_id = i.question_id AND v.version = i.version
+        WHERE i.session_id = $1 AND i.position = $2`, [id, position]);
+      if (!r) throw notFound('question in this session');
+      if (b.chosen > r.n_options) throw new AppError(400, 'invalid_option', `this question has ${r.n_options} options`);
+      if (r.chosen != null && r.chosen !== b.chosen) throw conflict('already_answered', 'this question was already answered');
+      if (r.chosen == null) await q.query(`UPDATE practice_items SET chosen = $3, answer_ms = $4 WHERE session_id = $1 AND position = $2`, [id, position, b.chosen, b.ms]);
+      return feedback(r, b.chosen, (await reservedOf(q, [r.question_id])).has(r.question_id));
+    });
+  });
+
   app.post('/api/v2/practice/sessions/:id/submit', async (req) => {
     const me = user(req); const { id } = z.object({ id: z.string().uuid() }).parse(req.params);
     const a = SubmitIn.parse(req.body);
@@ -124,8 +160,11 @@ export function practice(app: FastifyInstance, deps: { db: Db; now: () => Date }
       if (s.status === 'graded') return s;                                     // resubmit returns the stored result
       if (a.answers.length !== s.item_count || a.answerMs.length !== s.item_count)
         throw new AppError(400, 'invalid_answers', `expected ${s.item_count} answers`);
-      const { rows: its } = await q.query<any>(`SELECT v.question_id, v.version, v.topic_id, v.correct_option FROM practice_items i
+      const { rows: its } = await q.query<any>(`SELECT v.question_id, v.version, v.topic_id, v.correct_option, i.chosen, i.answer_ms FROM practice_items i
         JOIN question_versions v ON v.question_id = i.question_id AND v.version = i.version WHERE i.session_id = $1 ORDER BY i.position`, [id]);
+      // answers already checked one at a time are final: the learner saw the key, so they can't be changed now
+      a.answers = a.answers.map((x, i) => its[i].chosen ?? x);
+      a.answerMs = a.answerMs.map((x, i) => its[i].answer_ms ?? x);
       const key = { examId: id, version: 1, marksPerCorrect: 1, negativeMark: 0,
         items: its.map((r) => ({ questionId: r.question_id, version: r.version, topicId: r.topic_id, correctOption: r.correct_option })) };
       const g = grade(key, a.answers, a.answerMs); const at = now();
@@ -155,6 +194,38 @@ export function practice(app: FastifyInstance, deps: { db: Db; now: () => Date }
 
   /** v1's "doubt solver": authored hints, one level at a time. Same rule as practice: nothing for a question in an open exam.
    *  Asking for level n also reveals 1..n-1 (the app shows them stacked). Never returns the key or the explanation. */
+  /** Review cards (the spaced-review screen): the current text, answer and explanation of questions the learner
+   *  has been given before, in a graded exam or practice session. Each id comes back with a status:
+   *   ok        – with the key and explanation
+   *   reserved  – in an exam that has not closed: no text, try later
+   *   gone      – withdrawn: the app drops the card (DELETE /api/v2/me/review/:id)
+   *   not_seen  – the learner was never given it: nothing is revealed */
+  app.get('/api/v2/questions/review-cards', async (req) => {
+    const me = user(req);
+    const { ids } = z.object({ ids: z.string().transform((v) => v.split(',').filter(Boolean)).pipe(z.array(z.string().uuid()).min(1).max(50)) }).parse(req.query);
+    const uniq = [...new Set(ids)];
+    const { rows } = await db.query<any>(`
+      SELECT x.qid question_id, b.version, b.topic_id, b.stem, b.options, b.correct_option, b.explanation, b.passage_id,
+        (b.question_id IS NOT NULL AND NOT (${NOT_RESERVED})) reserved,
+        (EXISTS (SELECT 1 FROM practice_items i JOIN practice_sessions s ON s.id = i.session_id
+                 WHERE s.user_id = $2 AND s.status = 'graded' AND i.question_id = x.qid)
+         OR EXISTS (SELECT 1 FROM attempts a JOIN exam_items ei ON ei.exam_id = a.exam_id AND ei.exam_version = a.exam_version
+                 WHERE a.user_id = $2 AND a.status = 'graded' AND ei.question_id = x.qid)
+         OR EXISTS (SELECT 1 FROM attempt_papers ap JOIN attempts a ON a.id = ap.attempt_id AND a.started_at = ap.started_at
+                 WHERE a.user_id = $2 AND a.status = 'graded' AND ap.question_id = x.qid)) seen
+      FROM unnest($3::uuid[]) x(qid)
+      LEFT JOIN question_versions b ON b.question_id = x.qid AND b.is_current`, [now(), me.userId, uniq]);
+    const by = new Map(rows.map((r) => [r.question_id, r]));
+    return { cards: uniq.map((id) => {
+      const r = by.get(id);
+      if (!r?.seen) return { questionId: id, status: 'not_seen' };
+      if (r.version == null) return { questionId: id, status: 'gone' };
+      if (r.reserved) return { questionId: id, status: 'reserved' };
+      return { questionId: id, status: 'ok', version: r.version, topicId: r.topic_id, stem: r.stem, options: r.options,
+        correctOption: r.correct_option, explanation: r.explanation, passageId: r.passage_id };
+    }) };
+  });
+
   /** Learner question browse (v1 GET /questions): approved bank, no key, nothing from an exam that has not closed. */
   app.get('/api/v2/questions', async (req) => {
     user(req);

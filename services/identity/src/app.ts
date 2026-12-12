@@ -6,6 +6,7 @@ import type { Db, Queryable } from '../../../packages/platform/src/db.ts';
 import { emit, consumeOnce, type Bus, type EventEnvelope } from '../../../packages/platform/src/events.ts';
 import { buildApp, user, staff, notFound, conflict, AppError, type Verifier } from '../../../packages/platform/src/http.ts';
 import { Topics, StaffAudited, CatalogChanged } from '../../../packages/platform/src/contracts.ts';
+import { SettingDefs, isSettingKey, ConfigChanged, CONFIG_TOPIC } from '../../../packages/platform/src/settings.ts';
 import type { KV } from '../../../packages/platform/src/kv.ts';
 import { piiFromEnv, type Pii } from '../../../packages/platform/src/pii.ts';
 
@@ -270,11 +271,18 @@ export function createIdentity(deps: { db: Db; verify: Verifier; bus?: Bus; anon
     const actor = staff(req, 'admin');
     const { key } = z.object({ key: z.string().regex(/^[a-z][a-z0-9_.]{1,63}$/) }).parse(req.params);
     const b = z.object({ value: z.unknown().refine((v) => v !== undefined, 'value is required'), isPublic: z.boolean().optional() }).parse(req.body);
+    // business settings have a fixed shape and range: a typo can't reach the services that use them
+    if (isSettingKey(key)) {
+      const ok = SettingDefs[key].safeParse(b.value);
+      if (!ok.success) throw new AppError(400, 'invalid_setting', `${key}: ${ok.error.issues.map((i) => i.message).join('; ')}`);
+    }
     return db.tx(async (q) => {
       const { rows: [before] } = await q.query<any>(`SELECT value, is_public FROM app_config WHERE key = $1 FOR UPDATE`, [key]);
       const { rows: [after] } = await q.query<any>(`INSERT INTO app_config (key, value, is_public, updated_by) VALUES ($1, $2, coalesce($3, false), $4)
-        ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value, is_public = coalesce($3, app_config.is_public), updated_by = EXCLUDED.updated_by, updated_at = now()
-        RETURNING key, value, is_public, updated_at`, [key, JSON.stringify(b.value), b.isPublic ?? null, actor.userId]);
+        ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value, is_public = coalesce($3, app_config.is_public), updated_by = EXCLUDED.updated_by,
+          updated_at = now(), revision = app_config.revision + 1
+        RETURNING key, value, is_public, updated_at, revision`, [key, JSON.stringify(b.value), b.isPublic ?? null, actor.userId]);
+      if (isSettingKey(key)) await emit(q, CONFIG_TOPIC, actor.userId, ConfigChanged.parse({ key, value: after.value, revision: Number(after.revision) }));
       await q.query(`INSERT INTO audit_log (actor_id, action, target_type, target_id, before, after) VALUES ($1, 'app_config.set', 'app_config', $2, $3, $4)`,
         [actor.userId, key, before ? JSON.stringify(before) : null, JSON.stringify({ value: after.value, is_public: after.is_public })]);
       return after;

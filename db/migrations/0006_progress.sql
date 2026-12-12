@@ -80,6 +80,14 @@ CREATE TABLE topic_mastery (
   updated_at  timestamptz NOT NULL DEFAULT now(),
   PRIMARY KEY (user_id, topic_id)
 );
+-- the learner's daily goal (minutes of study) and an optional daily reminder, in Asia/Dhaka local time
+CREATE TABLE learner_goals (
+  user_id        uuid PRIMARY KEY,
+  daily_minutes  smallint NOT NULL CHECK (daily_minutes BETWEEN 5 AND 180),
+  reminder_at    time,                                  -- null = no reminder
+  updated_at     timestamptz NOT NULL DEFAULT now()
+);
+CREATE INDEX learner_goals_reminder ON learner_goals (reminder_at) WHERE reminder_at IS NOT NULL;
 CREATE TABLE fsrs_cards (
   user_id      uuid NOT NULL,
   question_id  uuid NOT NULL,
@@ -89,6 +97,9 @@ CREATE TABLE fsrs_cards (
   lapses       integer NOT NULL DEFAULT 0,
   last_review  timestamptz NOT NULL,
   due_at       timestamptz NOT NULL,
+  version      integer NOT NULL,                       -- the version last missed or reviewed
+  source       text NOT NULL CHECK (source IN ('attempt', 'practice')),   -- where the first mistake happened
+  created_at   timestamptz NOT NULL,                   -- when that mistake was graded
   PRIMARY KEY (user_id, question_id)
 );
 CREATE INDEX fsrs_due ON fsrs_cards (user_id, due_at);
@@ -171,3 +182,12 @@ CREATE INDEX learner_events_user_at ON learner_events (user_id, at DESC);
 
 -- Tombstones: events from other services are not ordered, so a late event must not recreate a deleted learner.
 CREATE TABLE deleted_users (user_id uuid PRIMARY KEY, deleted_at timestamptz NOT NULL DEFAULT now());
+
+-- business settings: this service's copy of identity.app_config (see packages/platform/src/settings.ts)
+CREATE TABLE progress.settings (
+  key       text PRIMARY KEY,
+  value     jsonb NOT NULL,
+  revision  bigint NOT NULL
+);
+INSERT INTO progress.settings (key, value, revision) SELECT key, value, revision FROM identity.app_config
+  WHERE key LIKE 'learning.%' OR key LIKE 'reminders.%' OR key LIKE 'billing.%';

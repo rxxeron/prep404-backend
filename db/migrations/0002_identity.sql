@@ -136,11 +136,24 @@ CREATE TABLE app_config (
   value       jsonb NOT NULL,
   is_public   boolean NOT NULL DEFAULT false,         -- public keys are served to the app at bootstrap, without sign-in
   updated_by  uuid,
-  updated_at  timestamptz NOT NULL DEFAULT now()
+  updated_at  timestamptz NOT NULL DEFAULT now(),
+  revision    bigint NOT NULL DEFAULT 1                -- bumped on every change; orders config.changed events
 );
+-- Starting values, written once here. Staff change them with PUT /api/v2/management/app-config/:key; services get
+-- the change as a config.changed event. Shapes and allowed ranges: packages/platform/src/settings.ts.
 INSERT INTO app_config (key, value, is_public) VALUES
   ('app.min_version', '"1.0.0"', true), ('app.maintenance', 'false', true),
-  ('feature.battle', 'true', true), ('feature.ai_tutor', 'true', true);
+  ('feature.battle', 'true', true), ('feature.ai_tutor', 'true', true),
+  ('learning.daily_goal_default_min', '20', true),
+  ('learning.question_seconds_estimate', '48', false),
+  ('learning.review_card_seconds', '30', false),
+  ('learning.next_step_questions', '10', false),
+  ('reminders.max_late_min', '60', false),
+  ('reminders.goal_text', '{"bn": {"title": "আজকের অনুশীলনের সময়", "body": "ছোট একটা সেশন তোমার স্ট্রিক ধরে রাখবে।"}, "en": {"title": "Time for today''s practice", "body": "A short session keeps your streak going."}}', false),
+  ('billing.coupon_max_percent', '90', false),
+  ('billing.coupon_checks_per_min', '10', false),
+  ('billing.min_payable_paisa', '100', false),
+  ('billing.checkout_abandon_min', '30', false);
 
 CREATE TABLE guest_signups (                          -- per-network rate limit; only a hash of the IP is kept
   id       bigserial PRIMARY KEY,                     -- a slot is reserved before the provider call, then filled in
