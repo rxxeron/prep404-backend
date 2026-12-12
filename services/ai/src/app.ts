@@ -1,0 +1,212 @@
+// ai service: Socratic tutor + "Bhaiya" mentor chat over a self-hosted model fleet, with daily quotas.
+// Lesson from the simulation applied: no DB connection or transaction is held while waiting on the model.
+import { z } from 'zod';
+import type { Db } from '../../../packages/platform/src/db.ts';
+import { consumeOnce, audit, type Bus, type EventEnvelope } from '../../../packages/platform/src/events.ts';
+import { buildApp, user, staff, notFound, conflict, AppError, type Verifier } from '../../../packages/platform/src/http.ts';
+import { Topics, UserDeleted, BattleTopics, EntitlementChanged } from '../../../packages/platform/src/contracts.ts';
+
+export interface ChatTurn { role: 'system' | 'user' | 'assistant'; content: string }
+export interface Completion { text: string; model: string; inputTokens?: number; outputTokens?: number }
+export type Llm = (node: { id: string; baseUrl: string }, turns: ChatTurn[], signal: AbortSignal) => Promise<Completion>;
+
+/** Ollama-compatible /api/chat client (the lab-PC fleet). */
+export const ollamaLlm = (model: string): Llm => async (node, turns, signal) => {
+  const r = await fetch(new URL('/api/chat', node.baseUrl), { method: 'POST', signal, headers: { 'content-type': 'application/json' },
+    body: JSON.stringify({ model, messages: turns, stream: false, options: { temperature: 0.3 } }) });
+  if (!r.ok) throw new Error(`node ${node.id} returned ${r.status}`);
+  const j: any = await r.json();
+  return { text: String(j.message?.content ?? ''), model, inputTokens: j.prompt_eval_count, outputTokens: j.eval_count };
+};
+
+const PROMPTS = {
+  tutor: 'You are a Socratic tutor for Bangladeshi university admission candidates (HSC level). Never state the final answer outright. ' +
+    'Diagnose the misconception, then guide with one question or hint at a time. Use LaTeX ($...$) for maths. Reply in the language the learner uses (Bangla or English).',
+  bhaiya_mentor: 'You are "Bhaiya", a supportive senior student mentoring an admission candidate on study planning, stress and exam strategy. ' +
+    'Be warm, concrete and brief. Never mock low marks. Do not invent admission dates; say "TBA" if unknown.',
+} as const;
+const LIMITS = { free: 10, ai_tutor: 200 };                 // requests per Asia/Dhaka day
+const HISTORY = 12;                                         // turns sent to the model
+
+export function createAi(deps: { db: Db; bus: Bus; verify: Verifier; llm: Llm; timeoutMs?: number; now?: () => Date }) {
+  const { db } = deps; const now = deps.now ?? (() => new Date()); const app = buildApp('ai', deps.verify);
+  const day = () => new Date(now().getTime() + 6 * 3_600_000).toISOString().slice(0, 10);
+
+  async function limitFor(userId: string) {
+    // the AI feature's own end time; snapshots from before per-feature coverage fall back to the overall end
+    const { rows: [e] } = await db.query<any>(`SELECT features, valid_until, coverage FROM entitlements WHERE user_id = $1`, [userId]);
+    const cov = typeof e?.coverage === 'string' ? JSON.parse(e.coverage) : e?.coverage ?? {};
+    const until = cov.ai_tutor ?? (e?.features.includes('ai_tutor') ? e.valid_until : null);
+    return until && new Date(until) > now() ? LIMITS.ai_tutor : LIMITS.free;
+  }
+
+  /** Try fleet nodes in priority order; first healthy answer wins. */
+  async function complete(turns: ChatTurn[]) {
+    const { rows: nodes } = await db.query<any>(`SELECT id, base_url FROM fleet_nodes WHERE is_active ORDER BY priority DESC, last_ok_at DESC NULLS LAST`);
+    for (const n of nodes) {
+      const ctl = new AbortController(); const t = setTimeout(() => ctl.abort(), deps.timeoutMs ?? 60_000); const started = Date.now();
+      try {
+        const out = await deps.llm({ id: n.id, baseUrl: n.base_url }, turns, ctl.signal);
+        if (!out.text.trim()) throw new Error('empty completion');
+        await db.query(`UPDATE fleet_nodes SET last_ok_at = now() WHERE id = $1`, [n.id]);
+        return { ...out, nodeId: n.id as string, latencyMs: Date.now() - started };
+      } catch { /* next node */ } finally { clearTimeout(t); }
+    }
+    throw new AppError(503, 'ai_unavailable', 'the tutor is busy, please try again shortly', { 'retry-after': '30' });
+  }
+
+  app.post('/api/v2/ai/conversations', async (req, reply) => {
+    const me = user(req);
+    const b = z.object({ persona: z.enum(['tutor', 'bhaiya_mentor']), questionId: z.string().uuid().optional(),
+      questionVersion: z.number().int().min(1).optional() }).parse(req.body);   // the version the learner is looking at, when known
+    const { rows: [c] } = await db.query<any>(`INSERT INTO conversations (user_id, persona, question_id, question_version) VALUES ($1, $2, $3, $4) RETURNING id`,
+      [me.userId, b.persona, b.questionId ?? null, b.questionId ? b.questionVersion ?? null : null]);
+    return reply.status(201).send({ conversationId: c.id });
+  });
+
+  app.post('/api/v2/ai/conversations/:id/messages', async (req) => {
+    const me = user(req); const { id } = req.params as { id: string };
+    const { body } = z.object({ body: z.string().trim().min(1).max(4_000) }).parse(req.body);
+    const { rows: [c] } = await db.query<any>(`SELECT persona FROM conversations WHERE id = $1 AND user_id = $2 AND deleted_at IS NULL`, [id, me.userId]);
+    if (!c) throw notFound('conversation');
+    // the day is read once: a call that crosses midnight is charged, refunded and metered on the day it started
+    const d = day();
+    const limit = await limitFor(me.userId);
+    // reservation + the learner's message + the history read commit together (atomic quota: only while under the limit)
+    const pre = await db.tx(async (t) => {
+      const { rows: q } = await t.query(`INSERT INTO usage_daily (user_id, day, requests) VALUES ($1, $2, 1)
+        ON CONFLICT (user_id, day) DO UPDATE SET requests = usage_daily.requests + 1 WHERE usage_daily.requests < $3 RETURNING requests`, [me.userId, d, limit]);
+      if (!q.length) throw new AppError(429, 'quota_exceeded', `daily limit of ${limit} messages reached`);
+      await t.query(`INSERT INTO messages (conversation_id, role, body) VALUES ($1, 'user', $2)`, [id, body]);
+      const { rows: hist } = await t.query<any>(`SELECT role, body FROM (SELECT id, role, body FROM messages WHERE conversation_id = $1 ORDER BY id DESC LIMIT $2) t ORDER BY id`, [id, HISTORY]);
+      return { used: Number((q[0] as any).requests), hist };
+    });
+    // the model call runs outside any transaction; any failure after the reservation gives the request back
+    try {
+      const out = await complete([{ role: 'system', content: PROMPTS[c.persona as keyof typeof PROMPTS] }, ...pre.hist.map((h: any) => ({ role: h.role, content: h.body }))]);
+      const { rows: [m] } = await db.query<any>(`INSERT INTO messages (conversation_id, role, body, model, node_id, input_tokens, output_tokens, latency_ms)
+        VALUES ($1, 'assistant', $2, $3, $4, $5, $6, $7) RETURNING id`, [id, out.text, out.model, out.nodeId ?? null, out.inputTokens ?? null, out.outputTokens ?? null, out.latencyMs]);
+      await db.query(`UPDATE usage_daily SET tokens = tokens + $3 WHERE user_id = $1 AND day = $2`, [me.userId, d, (out.inputTokens ?? 0) + (out.outputTokens ?? 0)])
+        .catch((err) => app.log.warn({ err }, 'token count not recorded'));
+      return { messageId: m.id, reply: out.text, remainingToday: limit - pre.used };
+    } catch (e) {
+      await db.query(`UPDATE usage_daily SET requests = greatest(requests - 1, 0) WHERE user_id = $1 AND day = $2`, [me.userId, d])
+        .catch((err) => app.log.error({ err }, 'quota refund failed'));
+      throw e;
+    }
+  });
+
+  app.get('/api/v2/ai/conversations/:id', async (req) => {
+    const me = user(req); const { id } = req.params as { id: string };
+    const { rows: [c] } = await db.query<any>(`SELECT id, persona, question_id, created_at FROM conversations WHERE id = $1 AND user_id = $2 AND deleted_at IS NULL`, [id, me.userId]);
+    if (!c) throw notFound('conversation');
+    // the newest 200, oldest first; `before` (a message id) pages back through older ones
+    const { before } = z.object({ before: z.coerce.number().int().positive().optional() }).parse(req.query);
+    const { rows } = await db.query<any>(`SELECT * FROM (SELECT id, role, body, feedback, at FROM messages WHERE conversation_id = $1 AND ($2::bigint IS NULL OR id < $2)
+      ORDER BY id DESC LIMIT 201) t ORDER BY id`, [id, before ?? null]);
+    const more = rows.length > 200; const messages = more ? rows.slice(1) : rows;
+    return { ...c, messages, olderBefore: more ? Number(messages[0].id) : null };
+  });
+
+  /** Newest first, with the last message as a preview. Keyset paging on (last activity, id). */
+  app.get('/api/v2/ai/conversations', async (req) => {
+    const me = user(req);
+    // the cursor holds both ordering keys (time as stored, microseconds, and the id), so equal times never drop a row
+    const f = z.object({ limit: z.coerce.number().int().min(1).max(50).default(20), before: z.string().max(200).optional() }).parse(req.query);
+    let bAt: string | null = null, bId: string | null = null;
+    if (f.before) {
+      const [a, i] = Buffer.from(f.before, 'base64url').toString().split('|');
+      if (!a || !z.string().uuid().safeParse(i).success || Number.isNaN(Date.parse(a))) throw new AppError(400, 'bad_cursor', 'invalid cursor');
+      bAt = a; bId = i;
+    }
+    const { rows } = await db.query<any>(`SELECT * FROM (SELECT c.id, c.persona, c.question_id, c.created_at, l.body last_body, l.role last_role,
+        coalesce(l.at, c.created_at) last_at, coalesce(l.at, c.created_at)::text cursor_at, (SELECT count(*)::int FROM messages m WHERE m.conversation_id = c.id) messages
+      FROM conversations c
+      LEFT JOIN LATERAL (SELECT body, role, at FROM messages m WHERE m.conversation_id = c.id ORDER BY m.id DESC LIMIT 1) l ON true
+      WHERE c.user_id = $1 AND c.deleted_at IS NULL) x
+      WHERE ($2::timestamptz IS NULL OR (x.last_at, x.id) < ($2::timestamptz, $3::uuid))
+      ORDER BY x.last_at DESC, x.id DESC LIMIT $4`, [me.userId, bAt, bId, f.limit]);
+    const items = rows.map((r) => ({ id: r.id, persona: r.persona, questionId: r.question_id, createdAt: r.created_at, lastAt: r.last_at,
+      messages: r.messages, preview: r.last_body ? { role: r.last_role, text: String(r.last_body).slice(0, 140) } : null }));
+    const last = rows.at(-1);
+    return { items, next: items.length === f.limit ? Buffer.from(`${last.cursor_at}|${last.id}`).toString('base64url') : null };
+  });
+
+  /** Soft delete: gone for the learner; kept so reported replies can still be moderated. Account deletion removes it for real. */
+  app.delete('/api/v2/ai/conversations/:id', async (req, reply) => {
+    const me = user(req); const { id } = z.object({ id: z.string().uuid() }).parse(req.params);
+    const { rows } = await db.query(`UPDATE conversations SET deleted_at = now() WHERE id = $1 AND user_id = $2 AND deleted_at IS NULL RETURNING id`, [id, me.userId]);
+    if (!rows.length) throw notFound('conversation');
+    return reply.status(204).send();
+  });
+
+  /** Thumbs up/down on an assistant reply; sending the same value again is a no-op, null clears it. */
+  app.post('/api/v2/ai/messages/:id/feedback', async (req) => {
+    const me = user(req); const { id } = z.object({ id: z.coerce.number().int().positive() }).parse(req.params);
+    const { feedback } = z.object({ feedback: z.enum(['up', 'down']).nullable() }).parse(req.body);
+    const { rows } = await db.query(`UPDATE messages m SET feedback = $3 FROM conversations c
+      WHERE m.id = $1 AND c.id = m.conversation_id AND c.user_id = $2 AND c.deleted_at IS NULL AND m.role = 'assistant' RETURNING m.id, m.feedback`,
+      [id, me.userId, feedback]);
+    if (!rows.length) throw notFound('reply');
+    return { messageId: Number(rows[0].id), feedback: rows[0].feedback };
+  });
+
+  app.post('/api/v2/ai/messages/:id/report', async (req, reply) => {
+    const me = user(req); const { id } = z.object({ id: z.coerce.number().int().positive() }).parse(req.params);
+    const { reason } = z.object({ reason: z.string().min(3).max(500) }).parse(req.body);
+    const { rows: [m] } = await db.query(`SELECT m.id FROM messages m JOIN conversations c ON c.id = m.conversation_id
+      WHERE m.id = $1 AND c.user_id = $2 AND m.role = 'assistant'`, [id, me.userId]);
+    if (!m) throw notFound('reply');                                              // was a silent "reported: true"
+    const { rows } = await db.query(`INSERT INTO response_reports (message_id, user_id, reason) VALUES ($1, $2, $3) ON CONFLICT DO NOTHING RETURNING id`, [id, me.userId, reason]);
+    return reply.status(rows.length ? 201 : 200).send({ reported: true });
+  });
+
+  app.get('/api/v2/ai/fleet/status', async () => {
+    const { rows: [s] } = await db.query<any>(`SELECT count(*) FILTER (WHERE is_active AND last_ok_at > now() - interval '5 minutes')::int healthy FROM fleet_nodes`);
+    return { available: s.healthy > 0 };                     // no node URLs are exposed publicly
+  });
+
+  async function onEvent(e: EventEnvelope) {
+    await consumeOnce(db, e, async (env, q) => {
+      if (env.topic === BattleTopics.entitlementChanged) {
+        const p = EntitlementChanged.parse(env.payload);
+        await q.query(`INSERT INTO entitlements (user_id, features, valid_until, coverage, revision) VALUES ($1, $2, $3, $4, $5)
+          ON CONFLICT (user_id) DO UPDATE SET features = EXCLUDED.features, valid_until = EXCLUDED.valid_until, coverage = EXCLUDED.coverage,
+            revision = EXCLUDED.revision WHERE entitlements.revision < EXCLUDED.revision`, [p.userId, p.features, p.validUntil, JSON.stringify(p.coverage), p.revision]);
+      } else if (env.topic === Topics.userDeleted) {
+        const { userId } = UserDeleted.parse(env.payload);
+        await q.query(`DELETE FROM conversations WHERE user_id = $1`, [userId]);   // cascades to messages + reports
+        await q.query(`DELETE FROM usage_daily WHERE user_id = $1`, [userId]);
+        await q.query(`DELETE FROM entitlements WHERE user_id = $1`, [userId]);
+      }
+    });
+  }
+  deps.bus.subscribe('ai', [BattleTopics.entitlementChanged, Topics.userDeleted], onEvent);
+  // ---------- moderation of reported AI replies ----------
+  app.get('/api/v2/management/ai-response-reports', async (req) => {
+    staff(req, 'admin', 'content_lead', 'support');
+    const f = z.object({ status: z.enum(['open', 'actioned', 'dismissed', 'all']).default('open'),
+      limit: z.coerce.number().int().min(1).max(200).default(50) }).parse(req.query);
+    // the learner question that led to the reply is included; the conversation owner is not
+    const { rows } = await db.query(`SELECT r.id, r.message_id, r.reason, r.status, r.review_note, r.reviewed_at, r.created_at,
+        m.body reply, m.feedback, c.persona, c.question_id,
+        (SELECT p.body FROM messages p WHERE p.conversation_id = m.conversation_id AND p.id < m.id AND p.role = 'user' ORDER BY p.id DESC LIMIT 1) prompt,
+        (SELECT count(*)::int FROM response_reports o WHERE o.message_id = r.message_id) reports_on_reply
+      FROM response_reports r JOIN messages m ON m.id = r.message_id JOIN conversations c ON c.id = m.conversation_id
+      WHERE ($1 = 'all' OR r.status = $1) ORDER BY r.created_at LIMIT $2`, [f.status, f.limit]);
+    return { items: rows };
+  });
+  app.post('/api/v2/management/ai-response-reports/:id/review', async (req) => {
+    const me = staff(req, 'admin', 'content_lead', 'support'); const { id } = z.object({ id: z.string().uuid() }).parse(req.params);
+    const b = z.object({ status: z.enum(['actioned', 'dismissed']), note: z.string().trim().min(3).max(1000) }).parse(req.body);
+    return db.tx(async (q) => {
+      const { rows: [r] } = await q.query<any>(`UPDATE response_reports SET status = $2, review_note = $3, reviewed_by = $4, reviewed_at = now()
+        WHERE id = $1 AND status = 'open' RETURNING id, status, message_id`, [id, b.status, b.note, me.userId]);
+      if (!r) throw conflict('not_reviewable', 'report not found or already reviewed');
+      await audit(q, 'ai', me.userId, 'ai_report.review', 'ai_response_report', id, { after: { status: b.status, note: b.note } });
+      return { id: r.id, status: r.status };
+    });
+  });
+
+  return { app, onEvent };
+}

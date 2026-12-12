@@ -1,0 +1,490 @@
+// identity service: learner profile, consent ledger, academic targets, staff, audit log, support, account deletion.
+// The catalog lives in content; identity keeps each institution's units (catalog.changed) to check targets.
+import { z } from 'zod';
+import { createHash } from 'node:crypto';
+import type { Db, Queryable } from '../../../packages/platform/src/db.ts';
+import { emit, consumeOnce, type Bus, type EventEnvelope } from '../../../packages/platform/src/events.ts';
+import { buildApp, user, staff, notFound, conflict, AppError, type Verifier } from '../../../packages/platform/src/http.ts';
+import { Topics, StaffAudited, CatalogChanged } from '../../../packages/platform/src/contracts.ts';
+import type { KV } from '../../../packages/platform/src/kv.ts';
+import { piiFromEnv, type Pii } from '../../../packages/platform/src/pii.ts';
+
+const ProfileIn = z.object({
+  displayName: z.string().trim().min(1).max(60),
+  email: z.string().email().transform((s) => s.toLowerCase()).optional(),
+  phone: z.string().regex(/^\+8801[3-9]\d{8}$/).optional(),
+  curriculum: z.enum(['nctb_bangla', 'nctb_english_version', 'cambridge', 'edexcel', 'ib', 'other']).optional(),
+  hscBatch: z.number().int().min(2020).max(2040).optional(),
+  district: z.string().max(60).optional(),
+  collegeId: z.string().uuid().optional(),
+  locale: z.enum(['bn', 'en']).default('bn'),
+  analyticsConsent: z.boolean().optional(),            // omitted = keep; changing it here is the same as PUT /me/analytics-consent
+});
+export const CONSENT_POLICY_VERSION = '2026-12-v2';
+const Purpose = z.enum(['analytics', 'ai_training', 'marketing']);
+type Purpose = z.infer<typeof Purpose>;
+/** Latest ledger row per purpose: the ledger is append-only, so "current" is always the newest row. */
+const CURRENT_CONSENTS = `SELECT DISTINCT ON (purpose) purpose, granted, policy_version, source, at FROM consents WHERE user_id = $1 ORDER BY purpose, id DESC`;
+
+export interface GuestSession { access_token: string; refresh_token: string; expires_in: number; user: { id: string } }
+/** Supabase anonymous sign-up (needs "Allow anonymous sign-ins"). The caller's IP is forwarded for Supabase's own limits. */
+export const supabaseAnonSignup = (url: string, publicKey: string) => async (ip: string): Promise<GuestSession> => {
+  const r = await fetch(`${url.replace(/\/+$/, '')}/auth/v1/signup`, { method: 'POST',
+    headers: { apikey: publicKey, 'content-type': 'application/json', 'x-forwarded-for': ip }, body: JSON.stringify({ data: { guest: true } }),
+    signal: AbortSignal.timeout(8000), redirect: 'error' });
+  if (!r.ok) throw new AppError(503, 'guest_unavailable', `guest sign-in failed (${r.status})`);
+  return r.json() as Promise<GuestSession>;
+};
+
+/** Supabase "send password reset email" (POST /auth/v1/recover). */
+/** Supabase admin API: sets app_metadata.prep404_staff_role (null removes it). Needs the service-role key, server-side only. */
+export const supabaseStaffClaim = (url: string, serviceKey: string, fetchImpl: typeof fetch = fetch) => async (userId: string, role: string | null, version: number) => {
+  const r = await fetchImpl(`${url}/auth/v1/admin/users/${encodeURIComponent(userId)}`, {
+    method: 'PUT', headers: { apikey: serviceKey, authorization: `Bearer ${serviceKey}`, 'content-type': 'application/json' },
+    body: JSON.stringify({ app_metadata: { prep404_staff_role: role, prep404_staff_version: version } }), signal: AbortSignal.timeout(8000), redirect: 'error' });
+  if (!r.ok) throw new Error(`supabase staff claim update failed: ${r.status}`);
+};
+export const supabaseRecover = (url: string, publicKey: string, redirectTo?: string) => async (email: string) => {
+  const r = await fetch(`${url.replace(/\/+$/, '')}/auth/v1/recover${redirectTo ? `?redirect_to=${encodeURIComponent(redirectTo)}` : ''}`, {
+    method: 'POST', headers: { apikey: publicKey, 'content-type': 'application/json' }, body: JSON.stringify({ email }), signal: AbortSignal.timeout(8000), redirect: 'error' });
+  if (!r.ok) throw new AppError(502, 'auth_provider_error', `password reset failed (${r.status})`);
+};
+
+export function createIdentity(deps: { db: Db; verify: Verifier; bus?: Bus; anonSignup?: (ip: string) => Promise<GuestSession>; guestMaxPerHour?: number;
+  sendPasswordReset?: (email: string) => Promise<void>; serviceUrls?: Record<string, string>; fetchImpl?: typeof fetch; pii?: Pii;
+  /** Writes the staff role into the user's Supabase app_metadata, so it is in their next token. */
+  setStaffClaim?: (userId: string, role: string | null, version: number) => Promise<void>;
+  /** Redis: `staff:<userId>` is what every service checks a staff token against (see staffChecked). */
+  kv?: Pick<KV, 'set'> }) {
+  const { db } = deps;
+  /** Publish the current staff state for revocation checks. Written after commit; also rebuilt by syncStaffState(). */
+  const publishStaff = async (userId: string, v: number, active: boolean) => { await deps.kv?.set(`staff:${userId}`, JSON.stringify({ v, active })); }; const pii = deps.pii ?? piiFromEnv(); const app = buildApp('identity', deps.verify);
+  const guestMax = deps.guestMaxPerHour ?? 5;
+
+  /** "Explore as guest": a Supabase anonymous user. Server-side so it can be limited per network. Linking an email or
+   *  phone later in Supabase keeps the same user id; the next profile save with the upgraded token clears is_guest. */
+  app.post('/api/v2/auth/guest', async (req, reply) => {
+    if (!deps.anonSignup) throw new AppError(503, 'guest_unavailable', 'guest access is not configured');
+    const ipHash = createHash('sha256').update(`guest:${req.ip}`).digest();
+    // reserve a slot first (count and insert under one per-network lock), so parallel requests can't both get the last one
+    const slot = await db.tx(async (q) => {
+      await q.query(`SELECT pg_advisory_xact_lock(hashtext('guest:' || encode($1, 'hex')))`, [ipHash]);
+      const { rows: [c] } = await q.query<any>(`SELECT count(*)::int n FROM guest_signups WHERE ip_hash = $1 AND at > now() - interval '1 hour'`, [ipHash]);
+      if (c.n >= guestMax) throw new AppError(429, 'too_many_guests', 'too many guest sessions from this network; try again later or create an account');
+      const { rows: [r] } = await q.query<any>(`INSERT INTO guest_signups (ip_hash) VALUES ($1) RETURNING id`, [ipHash]);
+      return r.id as string;
+    });
+    let s: GuestSession;
+    try { s = await deps.anonSignup(req.ip); }
+    catch (err) { await db.query(`DELETE FROM guest_signups WHERE id = $1 AND user_id IS NULL`, [slot]).catch(() => {}); throw err; }   // release it
+    await db.tx(async (q) => {
+      await q.query(`INSERT INTO users (id, is_guest) VALUES ($1, true) ON CONFLICT (id) DO NOTHING`, [s.user.id]);
+      await q.query(`UPDATE guest_signups SET user_id = $2 WHERE id = $1`, [slot, s.user.id]);
+      await q.query(`DELETE FROM guest_signups WHERE at < now() - interval '1 day'`);
+    });
+    reply.header('cache-control', 'no-store');
+    return reply.status(201).send({ accessToken: s.access_token, refreshToken: s.refresh_token, expiresIn: s.expires_in, userId: s.user.id, isGuest: true });
+  });
+
+  app.get('/api/v2/me', async (req) => {
+    const me = user(req);
+    const { rows: [p] } = await db.query<any>(`SELECT u.id, u.email_enc, u.phone_enc, u.status, p.* FROM users u LEFT JOIN profiles p ON p.user_id = u.id WHERE u.id = $1`, [me.userId]);
+    if (p) { p.email = pii.open(p.email_enc, 'email'); p.phone_e164 = pii.open(p.phone_enc, 'phone'); delete p.email_enc; delete p.phone_enc; }
+    if (!p || p.status !== 'active') return { onboarded: false };
+    // names and dates come from content's catalog (the app has it from /catalog/institutions); identity keeps codes
+    const { rows: targets } = await db.query(`SELECT t.priority, c.unit_id, c.unit_code, c.institution_code, c.is_active
+      FROM academic_targets t JOIN catalog_units c ON c.unit_id = t.unit_id WHERE t.user_id = $1 ORDER BY t.priority`, [me.userId]);
+    const { rows: consents } = await db.query(CURRENT_CONSENTS, [me.userId]);
+    p.analytics_consent = consents.some((c: any) => c.purpose === 'analytics' && c.granted);
+    return { onboarded: !!p.onboarded_at, isGuest: !!me.isGuest, profile: p, targets, staffRole: me.staffRole };
+  });
+
+  // Create-or-update. The first call registers the learner and emits user.registered.
+  app.put('/api/v2/me/profile', async (req) => {
+    const me = user(req); const b = ProfileIn.parse(req.body);
+    return db.tx(async (q) => {
+      const { rows: [u] } = await q.query<any>(`INSERT INTO users (id, email_enc, email_lookup, phone_enc, phone_lookup, phone_last4) VALUES ($1, $2, $3, $4, $5, $6)
+        ON CONFLICT (id) DO UPDATE SET email_enc = coalesce(EXCLUDED.email_enc, users.email_enc), email_lookup = coalesce(EXCLUDED.email_lookup, users.email_lookup),
+          phone_enc = coalesce(EXCLUDED.phone_enc, users.phone_enc), phone_lookup = coalesce(EXCLUDED.phone_lookup, users.phone_lookup),
+          phone_last4 = coalesce(EXCLUDED.phone_last4, users.phone_last4)
+        RETURNING (xmax = 0) AS created, status`, [me.userId, pii.seal(b.email, 'email'), pii.lookup(b.email, 'email'),
+          pii.seal(b.phone, 'phone'), pii.lookup(b.phone, 'phone'), b.phone ? b.phone.slice(-4) : null]);
+      await q.query(`UPDATE users SET is_guest = $2 WHERE id = $1 AND is_guest IS DISTINCT FROM $2`, [me.userId, !!me.isGuest]);
+      if (u.status === 'deleted') throw notFound('account');
+      // registration is the first completed profile (a guest's users row already exists from guest signup)
+      const { rows: [prev] } = await q.query<any>(`SELECT onboarded_at FROM profiles WHERE user_id = $1 FOR UPDATE`, [me.userId]);
+      const firstProfile = !prev?.onboarded_at;
+      if (b.collegeId) {
+        const { rows: [c] } = await q.query(`SELECT 1 FROM catalog_institutions WHERE institution_id = $1 AND institution_kind = 'college' AND is_active`, [b.collegeId]);
+        if (!c) throw new AppError(400, 'unknown_college', 'collegeId is not a college in the catalog');
+      }
+      await q.query(`INSERT INTO profiles (user_id, display_name, curriculum, hsc_batch, district, college_id, locale, onboarded_at)
+        VALUES ($1, $2, $3, $4, $5, $6, $7, now())
+        ON CONFLICT (user_id) DO UPDATE SET display_name = EXCLUDED.display_name, curriculum = EXCLUDED.curriculum, hsc_batch = EXCLUDED.hsc_batch,
+          district = EXCLUDED.district, college_id = EXCLUDED.college_id, locale = EXCLUDED.locale, updated_at = now()`,
+        [me.userId, b.displayName, b.curriculum ?? null, b.hscBatch ?? null, b.district ?? null, b.collegeId ?? null, b.locale]);
+      // a profile edit never changes consent unless it says so
+      if (b.analyticsConsent !== undefined) await setConsent(q, me.userId, 'analytics', b.analyticsConsent, 'app');
+      if (firstProfile) await emit(q, Topics.userRegistered, me.userId, { userId: me.userId, displayName: b.displayName, isGuest: !!me.isGuest });
+      else await emit(q, Topics.profileChanged, me.userId, { userId: me.userId, displayName: b.displayName, isGuest: !!me.isGuest, locale: b.locale });
+      return { ok: true, created: firstProfile };
+    });
+  });
+
+  /** Appends to the consent ledger (hash-chained, never edited) when the choice changes. Returns whether it changed. */
+  async function setConsent(q: Queryable, userId: string, purpose: Purpose, granted: boolean, source: 'app' | 'web' | 'support' | 'sign_out_reset') {
+    await q.query(`SELECT pg_advisory_xact_lock(hashtext('consent:' || $1))`, [userId]);
+    const { rows: [cur] } = await q.query<any>(`SELECT granted, policy_version FROM consents WHERE user_id = $1 AND purpose = $2 ORDER BY id DESC LIMIT 1`, [userId, purpose]);
+    if (cur && cur.granted === granted && cur.policy_version === CONSENT_POLICY_VERSION) return false;
+    if (!cur && !granted) return false;                     // never granted: nothing to withdraw
+    const { rows: [row] } = await q.query<any>(`INSERT INTO consents (user_id, purpose, policy_version, granted, source) VALUES ($1,$2,$3,$4,$5) RETURNING at, chain_pos`,
+      [userId, purpose, CONSENT_POLICY_VERSION, granted, source]);
+    await emit(q, Topics.consentChanged, userId, { userId, purpose, granted, policyVersion: CONSENT_POLICY_VERSION, at: new Date(row.at).toISOString(),
+      revision: Number(row.chain_pos) });
+    return true;
+  }
+  /** Locks the user row (always first, before any consent lock) so deletion and learner writes never pass each other. */
+  const activeUser = async (q: Queryable, userId: string) => {
+    const { rows: [u] } = await q.query<any>(`SELECT status FROM users WHERE id = $1 FOR UPDATE`, [userId]);
+    if (!u || u.status !== 'active') throw notFound('account');
+  };
+  const onboarded = async (q: Queryable, userId: string) => {
+    await activeUser(q, userId).catch(() => { throw new AppError(409, 'not_onboarded', 'save your profile first'); });
+    const { rows: [p] } = await q.query(`SELECT 1 FROM profiles WHERE user_id = $1`, [userId]);
+    if (!p) throw new AppError(409, 'not_onboarded', 'save your profile first');
+  };
+
+  /** Every optional purpose, opt-in. Exam results, streaks and practice history are the service itself and need no consent.
+   *  analytics: optional usage events (withdrawing deletes them); ai_training: AI chats may improve the tutor; marketing: offers. */
+  app.get('/api/v2/me/consents', async (req) => {
+    const me = user(req);
+    const { rows } = await db.query<any>(CURRENT_CONSENTS, [me.userId]);
+    return { currentPolicyVersion: CONSENT_POLICY_VERSION, purposes: Purpose.options.map((purpose) => {
+      const c = rows.find((r) => r.purpose === purpose);
+      return { purpose, granted: !!c?.granted, policyVersion: c?.policy_version ?? null, updatedAt: c?.at ?? null,
+        needsReconsent: !!c?.granted && c.policy_version !== CONSENT_POLICY_VERSION };
+    }) };
+  });
+  app.put('/api/v2/me/consents/:purpose', async (req) => {
+    const me = user(req); const purpose = Purpose.parse((req.params as any).purpose);
+    const { granted } = z.object({ granted: z.boolean() }).strict().parse(req.body);
+    return db.tx(async (q) => { await onboarded(q, me.userId); const changed = await setConsent(q, me.userId, purpose, granted, 'app');
+      return { purpose, granted, changed, policyVersion: CONSENT_POLICY_VERSION }; });
+  });
+  /** On sign-out the app resets AI-training consent, so a shared phone never carries one learner's choice to the next. */
+  app.post('/api/v2/me/sign-out', async (req) => {
+    const me = user(req);
+    return db.tx(async (q) => {
+      await q.query(`SELECT 1 FROM users WHERE id = $1 FOR UPDATE`, [me.userId]);      // same lock order as every consent write
+      return { aiTrainingReset: await setConsent(q, me.userId, 'ai_training', false, 'sign_out_reset') };
+    });
+  });
+  // v1-compatible analytics routes (the shipped app uses these)
+  app.get('/api/v2/me/analytics-consent', async (req) => {
+    const me = user(req);
+    const { rows: [c] } = await db.query<any>(`SELECT granted, policy_version, at FROM consents WHERE user_id = $1 AND purpose = 'analytics' ORDER BY id DESC LIMIT 1`, [me.userId]);
+    return { enabled: !!c?.granted, policyVersion: c?.policy_version ?? null, currentPolicyVersion: CONSENT_POLICY_VERSION,
+      needsReconsent: !!c?.granted && c.policy_version !== CONSENT_POLICY_VERSION, updatedAt: c?.at ?? null };
+  });
+  app.put('/api/v2/me/analytics-consent', async (req) => {
+    const me = user(req); const { enabled } = z.object({ enabled: z.boolean() }).strict().parse(req.body);
+    return db.tx(async (q) => {
+      await onboarded(q, me.userId);
+      await setConsent(q, me.userId, 'analytics', enabled, 'app');
+      return { enabled, policyVersion: CONSENT_POLICY_VERSION, deletesEvents: !enabled };
+    });
+  });
+
+  app.put('/api/v2/me/targets', async (req) => {
+    const me = user(req);
+    const { unitIds } = z.object({ unitIds: z.array(z.string().uuid()).max(5) }).parse(req.body);
+    if (new Set(unitIds).size !== unitIds.length) throw new AppError(400, 'duplicate_unit', 'each unit once');
+    return db.tx(async (q) => {
+      await activeUser(q, me.userId);
+      const { rows: ok } = await q.query<any>(`SELECT unit_id FROM catalog_units WHERE unit_id = ANY($1::uuid[]) AND is_active`, [unitIds]);
+      if (ok.length !== unitIds.length) throw new AppError(400, 'unknown_unit', 'one or more units are not open for admission');
+      await q.query(`DELETE FROM academic_targets WHERE user_id = $1`, [me.userId]);
+      for (const [i, id] of unitIds.entries()) await q.query(`INSERT INTO academic_targets VALUES ($1, $2, $3)`, [me.userId, id, i + 1]);
+      return { targets: unitIds.length };
+    });
+  });
+
+  app.delete('/api/v2/me', async (req, reply) => {
+    const me = user(req);
+    await db.tx(async (q) => {
+      // The user row stays (consents, support history and the audit trail point at it); personal data goes.
+      const { rows } = await q.query(`UPDATE users SET status = 'deleted', deleted_at = now(), email_enc = NULL, email_lookup = NULL, phone_enc = NULL, phone_lookup = NULL, phone_last4 = NULL WHERE id = $1 AND status <> 'deleted' RETURNING id`, [me.userId]);
+      if (!rows.length) throw notFound('account');
+      for (const purpose of Purpose.options) await setConsent(q, me.userId, purpose, false, 'app');
+      await q.query(`DELETE FROM profiles WHERE user_id = $1`, [me.userId]);
+      await q.query(`DELETE FROM academic_targets WHERE user_id = $1`, [me.userId]);
+      await q.query(`UPDATE support_requests SET body = '[deleted by the learner]', subject = '[deleted]' WHERE user_id = $1`, [me.userId]);
+      await q.query(`UPDATE support_notes n SET body = '[deleted]' FROM support_requests r WHERE r.id = n.request_id AND r.user_id = $1 AND NOT n.from_staff`, [me.userId]);
+      await emit(q, Topics.userDeleted, me.userId, { userId: me.userId });
+    });
+    return reply.status(202).send({ status: 'deletion_scheduled' });
+  });
+
+  app.put('/api/v2/management/staff/:userId', async (req) => {
+    const actor = staff(req, 'super_admin'); const { userId } = req.params as { userId: string };
+    const b = z.object({ role: z.enum(['super_admin', 'admin', 'content_lead', 'question_setter', 'reviewer', 'support', 'finance', 'analyst']), active: z.boolean().default(true) }).parse(req.body);
+    return db.tx(async (q) => {
+      const { rows: [before] } = await q.query<any>(`SELECT role, is_active FROM staff_members WHERE user_id = $1`, [userId]);
+      await q.query(`INSERT INTO staff_members (user_id, role, is_active) VALUES ($1, $2, $3)
+        ON CONFLICT (user_id) DO UPDATE SET role = EXCLUDED.role, is_active = EXCLUDED.is_active, token_version = staff_members.token_version + 1`, [userId, b.role, b.active]);
+      const { rows: [{ token_version }] } = await q.query<any>(`SELECT token_version FROM staff_members WHERE user_id = $1`, [userId]);
+      await q.query(`INSERT INTO audit_log (actor_id, action, target_type, target_id, before, after) VALUES ($1, 'staff.upsert', 'user', $2, $3, $4)`,
+        [actor.userId, userId, before ? JSON.stringify(before) : null, JSON.stringify(b)]);
+      // the role claim is pushed to Supabase app_metadata by the staff-claims consumer of this event
+      await emit(q, 'staff.role_changed', userId, { userId, role: b.active ? b.role : null });
+      return { userId, ...b, tokenVersion: token_version as number };
+    }).then(async (out) => {
+      // after commit: older tokens stop carrying the role at once (every service checks staff:<id>); if Redis is
+      // down, staff checks fail closed until the consumer or the start-up sync writes it
+      await publishStaff(userId, out.tokenVersion, b.active).catch((e) => app.log.warn({ err: e }, 'staff state not published'));
+      return out;
+    });
+  });
+
+  // ---------- app bootstrap + config ----------
+  /** First call the app makes. Works signed out; a signed-in learner also gets their onboarding state. */
+  app.get('/api/v2/app/bootstrap', async (req, reply) => {
+    const { rows } = await db.query<{ key: string; value: unknown }>(`SELECT key, value FROM app_config WHERE is_public ORDER BY key`);
+    const config = Object.fromEntries(rows.map((r) => [r.key, r.value]));
+    let me: { onboarded: boolean; isGuest: boolean; staffRole: string | null } | null = null;
+    if (req.principal) {
+      const { rows: [u] } = await db.query<any>(`SELECT p.onboarded_at FROM users u LEFT JOIN profiles p ON p.user_id = u.id WHERE u.id = $1 AND u.status <> 'deleted'`, [req.principal.userId]);
+      me = { onboarded: !!u?.onboarded_at, isGuest: !!req.principal.isGuest, staffRole: req.principal.staffRole };
+    }
+    reply.header('cache-control', req.principal ? 'private, no-store' : 'public, max-age=60').header('vary', 'Authorization');
+    return { serverTime: new Date().toISOString(), config, me };
+  });
+
+  app.get('/api/v2/management/app-config', async (req) => {
+    staff(req, 'admin');
+    const { rows } = await db.query(`SELECT key, value, is_public, updated_by, updated_at FROM app_config ORDER BY key`);
+    return { items: rows };
+  });
+
+  app.put('/api/v2/management/app-config/:key', async (req) => {
+    const actor = staff(req, 'admin');
+    const { key } = z.object({ key: z.string().regex(/^[a-z][a-z0-9_.]{1,63}$/) }).parse(req.params);
+    const b = z.object({ value: z.unknown().refine((v) => v !== undefined, 'value is required'), isPublic: z.boolean().optional() }).parse(req.body);
+    return db.tx(async (q) => {
+      const { rows: [before] } = await q.query<any>(`SELECT value, is_public FROM app_config WHERE key = $1 FOR UPDATE`, [key]);
+      const { rows: [after] } = await q.query<any>(`INSERT INTO app_config (key, value, is_public, updated_by) VALUES ($1, $2, coalesce($3, false), $4)
+        ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value, is_public = coalesce($3, app_config.is_public), updated_by = EXCLUDED.updated_by, updated_at = now()
+        RETURNING key, value, is_public, updated_at`, [key, JSON.stringify(b.value), b.isPublic ?? null, actor.userId]);
+      await q.query(`INSERT INTO audit_log (actor_id, action, target_type, target_id, before, after) VALUES ($1, 'app_config.set', 'app_config', $2, $3, $4)`,
+        [actor.userId, key, before ? JSON.stringify(before) : null, JSON.stringify({ value: after.value, is_public: after.is_public })]);
+      return after;
+    });
+  });
+
+  // ---------- audit log: every service's staff actions land here ----------
+  async function onEvent(e: EventEnvelope) {
+    await consumeOnce(db, e, async (env, q) => {
+      if (env.topic === 'staff.role_changed') {
+        // the current row, not the event's copy: two quick changes may arrive out of order, the last state wins.
+        // A failed call throws, the event is not marked done, and the bus retries it.
+        const userId = (env.payload as any).userId as string;
+        const { rows: [s] } = await q.query<any>(`SELECT role, is_active, token_version FROM staff_members WHERE user_id = $1`, [userId]);
+        if (s) await publishStaff(userId, s.token_version, s.is_active);
+        if (!deps.setStaffClaim) return;
+        await deps.setStaffClaim(userId, s?.is_active ? s.role : null, s?.token_version ?? 0);
+        return;
+      }
+      if (env.topic === Topics.catalogChanged) {
+        const c = CatalogChanged.parse(env.payload);
+        // snapshots can arrive out of order: apply only one newer than what we hold
+        const { rows: newer } = await q.query(`INSERT INTO catalog_institutions VALUES ($1, $2, $3, $4, $5) ON CONFLICT (institution_id)
+          DO UPDATE SET institution_code = EXCLUDED.institution_code, institution_kind = EXCLUDED.institution_kind, is_active = EXCLUDED.is_active,
+            revision = EXCLUDED.revision WHERE catalog_institutions.revision < EXCLUDED.revision RETURNING 1`,
+          [c.institutionId, c.institutionCode, c.institutionKind, c.isActive, c.revision]);
+        if (!newer.length) return;
+        // a unit removed from the list is kept but closed: learners' existing targets still point at it
+        await q.query(`UPDATE catalog_units SET is_active = false, updated_at = now() WHERE institution_id = $1 AND NOT (unit_id = ANY($2::uuid[]))`,
+          [c.institutionId, c.units.map((u) => u.unitId)]);
+        for (const u of c.units) await q.query(`INSERT INTO catalog_units (unit_id, institution_id, institution_code, institution_kind, unit_code, is_active)
+          VALUES ($1,$2,$3,$4,$5,$6) ON CONFLICT (unit_id) DO UPDATE SET institution_code = EXCLUDED.institution_code, institution_kind = EXCLUDED.institution_kind,
+            unit_code = EXCLUDED.unit_code, is_active = EXCLUDED.is_active, updated_at = now()`,
+          [u.unitId, c.institutionId, c.institutionCode, c.institutionKind, u.unitCode, u.isActive]);
+        return;
+      }
+      if (env.topic !== Topics.staffAudited) return;
+      const a = StaffAudited.parse(env.payload);
+      await q.query(`INSERT INTO audit_log (actor_id, action, target_type, target_id, before, after, at) VALUES ($1,$2,$3,$4,$5,$6,$7)`,
+        [a.actorId, `${a.service}:${a.action}`, a.targetType, a.targetId, a.before == null ? null : JSON.stringify(a.before),
+         a.after == null ? null : JSON.stringify(a.after), a.at]);
+    });
+  }
+  deps.bus?.subscribe('identity', [Topics.staffAudited, Topics.catalogChanged, 'staff.role_changed'], onEvent);
+  const writeAudit = (q: any, actorId: string, action: string, targetType: string, targetId: string | null, after: unknown, ip?: string) =>
+    q.query(`INSERT INTO audit_log (actor_id, action, target_type, target_id, after, ip) VALUES ($1,$2,$3,$4,$5,$6)`,
+      [actorId, action, targetType, targetId, JSON.stringify(after), ip ?? null]);
+
+  app.get('/api/v2/management/audit-log', async (req) => {
+    staff(req, 'super_admin', 'admin');
+    const f = z.object({ actorId: z.string().uuid().optional(), action: z.string().max(80).optional(), targetType: z.string().max(40).optional(),
+      targetId: z.string().max(200).optional(), before: z.coerce.number().int().positive().optional(),
+      limit: z.coerce.number().int().min(1).max(200).default(50) }).parse(req.query);
+    const { rows } = await db.query<any>(`SELECT id, actor_id, action, target_type, target_id, before, after, host(ip) ip, at FROM audit_log
+      WHERE ($1::uuid IS NULL OR actor_id = $1) AND ($2::text IS NULL OR action LIKE $2 || '%') AND ($3::text IS NULL OR target_type = $3)
+        AND ($4::text IS NULL OR target_id = $4) AND ($5::bigint IS NULL OR id < $5)
+      ORDER BY id DESC LIMIT $6`, [f.actorId ?? null, f.action ?? null, f.targetType ?? null, f.targetId ?? null, f.before ?? null, f.limit]);
+    return { items: rows, next: rows.length === f.limit ? rows.at(-1).id : null };
+  });
+
+  // ---------- staff ----------
+  app.get('/api/v2/management/staff', async (req) => {
+    staff(req, 'super_admin', 'admin');
+    const { rows } = await db.query<any>(`SELECT s.user_id, s.role, s.is_active, s.created_at, u.email_enc, p.display_name,
+        (SELECT max(at) FROM audit_log a WHERE a.actor_id = s.user_id) last_action_at
+      FROM staff_members s JOIN users u ON u.id = s.user_id LEFT JOIN profiles p ON p.user_id = s.user_id ORDER BY s.is_active DESC, s.role, p.display_name, s.user_id`);
+    return { items: rows.map(({ email_enc, ...r }) => ({ ...r, email: pii.open(email_enc, 'email') })) };
+  });
+  app.post('/api/v2/management/staff/:userId/reset-password', async (req) => {
+    const actor = staff(req, 'super_admin'); const { userId } = z.object({ userId: z.string().uuid() }).parse(req.params);
+    if (!deps.sendPasswordReset) throw new AppError(503, 'not_configured', 'password reset is not configured');
+    const { rows: [s] } = await db.query<any>(`SELECT u.email_enc FROM staff_members s JOIN users u ON u.id = s.user_id WHERE s.user_id = $1 AND s.is_active`, [userId]);
+    const email = pii.open(s?.email_enc, 'email');
+    if (!email) throw notFound('active staff member with an email');
+    // the request is audited before the provider call, so a sent email always has a record; the outcome is a second entry
+    await db.tx((q) => writeAudit(q, actor.userId, 'staff.reset_password.requested', 'user', userId, {}, req.ip));
+    try { await deps.sendPasswordReset(email); }       // Supabase mails the link; we never see or set the password
+    catch (err) {
+      await db.tx((q) => writeAudit(q, actor.userId, 'staff.reset_password.failed', 'user', userId, { error: (err as Error).message.slice(0, 200) }, req.ip)).catch(() => {});
+      throw err;
+    }
+    await db.tx((q) => writeAudit(q, actor.userId, 'staff.reset_password', 'user', userId, { sent: true }, req.ip))
+      .catch((e) => app.log.error({ err: e, userId }, 'reset sent but its outcome was not audited'));
+    return { sent: true };
+  });
+
+  // ---------- support desk ----------
+  const CONTACT = /(\+?88)?01[3-9]\d{8}|[\w.+-]+@[\w-]+\.[\w.]+/;
+  app.post('/api/v2/support/requests', async (req, reply) => {
+    const me = user(req); const idem = z.string().min(8).max(128).optional().parse(req.headers['idempotency-key']);
+    const b = z.object({ category: z.enum(['payment', 'exam', 'account', 'content', 'bug', 'other']), subject: z.string().trim().min(3).max(140),
+      body: z.string().trim().min(10).max(4000), refId: z.string().max(100).optional() }).parse(req.body);
+    // the user row lock serialises one learner's case writes: the key lookup, the open-case cap and the insert
+    const out = await db.tx(async (q) => {
+      await activeUser(q, me.userId);
+      if (idem) { const { rows: [x] } = await q.query<any>(`SELECT id, status FROM support_requests WHERE user_id = $1 AND idempotency_key = $2`, [me.userId, idem]);
+        if (x) return { code: 200, body: x }; }
+      const { rows: [open] } = await q.query<any>(`SELECT count(*)::int n FROM support_requests WHERE user_id = $1 AND status IN ('open', 'in_progress')`, [me.userId]);
+      if (open.n >= 5) throw new AppError(429, 'too_many_open', 'you already have 5 open requests; we will reply to those first');
+      const { rows: [r] } = await q.query<any>(`INSERT INTO support_requests (user_id, category, subject, body, ref_id, idempotency_key)
+        VALUES ($1,$2,$3,$4,$5,$6) RETURNING id, status, created_at`, [me.userId, b.category, b.subject, b.body, b.refId ?? null, idem ?? null]);
+      return { code: 201, body: r };
+    });
+    return reply.status(out.code).send(out.body);        // only after the commit
+  });
+  app.get('/api/v2/support/requests', async (req) => {
+    const me = user(req);
+    const { rows } = await db.query(`SELECT r.id, r.category, r.subject, r.body, r.ref_id, r.status, r.created_at, r.updated_at,
+        coalesce((SELECT json_agg(json_build_object('body', n.body, 'fromStaff', n.from_staff, 'at', n.at) ORDER BY n.at)
+          FROM support_notes n WHERE n.request_id = r.id), '[]') replies
+      FROM support_requests r WHERE r.user_id = $1 ORDER BY r.created_at DESC LIMIT 50`, [me.userId]);
+    return { items: rows };
+  });
+  app.post('/api/v2/support/requests/:id/reply', async (req, reply) => {
+    const me = user(req); const { id } = z.object({ id: z.string().uuid() }).parse(req.params);
+    const { body } = z.object({ body: z.string().trim().min(1).max(4000) }).parse(req.body);
+    const out = await db.tx(async (q) => {
+      await activeUser(q, me.userId);
+      const { rows: [cur] } = await q.query<any>(`SELECT status FROM support_requests WHERE id = $1 AND user_id = $2 AND status <> 'closed' FOR UPDATE`, [id, me.userId]);
+      if (!cur) throw notFound('open request');
+      if (cur.status === 'resolved') {          // a reply reopens the case, which counts against the open-case cap
+        const { rows: [open] } = await q.query<any>(`SELECT count(*)::int n FROM support_requests WHERE user_id = $1 AND status IN ('open', 'in_progress')`, [me.userId]);
+        if (open.n >= 5) throw new AppError(429, 'too_many_open', 'you already have 5 open requests; we will reply to those first');
+      }
+      const { rows: [r] } = await q.query<any>(`UPDATE support_requests SET status = CASE WHEN status = 'resolved' THEN 'open' ELSE status END, updated_at = now()
+        WHERE id = $1 RETURNING status`, [id]);
+      await q.query(`INSERT INTO support_notes (request_id, author_id, from_staff, body) VALUES ($1,$2,false,$3)`, [id, me.userId, body]);
+      return { status: r.status };
+    });
+    return reply.status(201).send(out);
+  });
+
+  app.get('/api/v2/management/support/cases', async (req) => {
+    staff(req, 'support', 'admin', 'finance');
+    const f = z.object({ status: z.enum(['open', 'in_progress', 'resolved', 'closed', 'active', 'all']).default('active'),
+      category: z.string().max(20).optional(), q: z.string().uuid().optional(), limit: z.coerce.number().int().min(1).max(200).default(50) }).parse(req.query);
+    const { rows } = await db.query(`SELECT r.id, r.user_id, p.display_name, r.category, r.subject, r.body, r.ref_id, r.status, r.assigned_to,
+        r.created_at, r.updated_at, (SELECT count(*)::int FROM support_notes n WHERE n.request_id = r.id) notes
+      FROM support_requests r LEFT JOIN profiles p ON p.user_id = r.user_id
+      WHERE ($1 = 'all' OR ($1 = 'active' AND r.status IN ('open', 'in_progress')) OR r.status = $1)
+        AND ($2::text IS NULL OR r.category = $2) AND ($3::uuid IS NULL OR r.id = $3 OR r.user_id = $3)
+      ORDER BY r.status = 'open' DESC, r.created_at LIMIT $4`, [f.status, f.category ?? null, f.q ?? null, f.limit]);
+    return { items: rows };
+  });
+  app.get('/api/v2/management/support/cases/:id', async (req) => {
+    staff(req, 'support', 'admin', 'finance'); const { id } = z.object({ id: z.string().uuid() }).parse(req.params);
+    const { rows: [r] } = await db.query<any>(`SELECT * FROM support_requests WHERE id = $1`, [id]);
+    if (!r) throw notFound('case');
+    const { rows: notes } = await db.query(`SELECT author_id, from_staff, body, status_after, at FROM support_notes WHERE request_id = $1 ORDER BY at`, [id]);
+    return { ...r, notes };
+  });
+  /** One route for v1's case status and request status: a request is the case. A note is required and is shown to the learner. */
+  app.post('/api/v2/management/support/cases/:id/status', async (req) => {
+    const me = staff(req, 'support', 'admin', 'finance'); const { id } = z.object({ id: z.string().uuid() }).parse(req.params);
+    const b = z.object({ status: z.enum(['in_progress', 'resolved', 'closed']),
+      note: z.string().trim().min(3).max(1000).refine((v) => !CONTACT.test(v), 'do not include phone numbers or email addresses in notes'),
+      assignToMe: z.boolean().default(true) }).parse(req.body);
+    return db.tx(async (q) => {
+      const { rows: [cur] } = await q.query<any>(`SELECT status FROM support_requests WHERE id = $1 FOR UPDATE`, [id]);
+      if (!cur) throw notFound('case');
+      if (cur.status === 'closed') throw conflict('closed', 'case is closed');
+      await q.query(`UPDATE support_requests SET status = $2, assigned_to = CASE WHEN $3 THEN $4::uuid ELSE assigned_to END, updated_at = now() WHERE id = $1`,
+        [id, b.status, b.assignToMe, me.userId]);
+      await q.query(`INSERT INTO support_notes (request_id, author_id, from_staff, body, status_after) VALUES ($1,$2,true,$3,$4)`, [id, me.userId, b.note, b.status]);
+      await writeAudit(q, me.userId, 'support.case.status', 'support_request', id, { from: cur.status, to: b.status });
+      return { id, status: b.status };
+    });
+  });
+
+  /** Staff lookup of a learner by id or phone. Returns no contact details, only the last 4 phone digits. Every lookup is audited. */
+  app.get('/api/v2/management/support/learners/lookup', async (req) => {
+    const me = staff(req, 'support', 'admin', 'finance');
+    const { q: raw } = z.object({ q: z.string().trim().min(4).max(60) }).parse(req.query);
+    const isId = z.string().uuid().safeParse(raw).success;
+    const digits = raw.replace(/\D/g, ''); const phone = digits.length === 11 ? `+88${digits}` : digits.length === 13 ? `+${digits}` : null;
+    if (!isId && !phone) throw new AppError(400, 'bad_query', 'search with a full learner id or an 11-digit phone number');
+    const { rows } = await db.query<any>(`SELECT u.id, u.status, u.is_guest, u.created_at, u.phone_last4 phone_last_four, p.display_name, p.hsc_batch,
+        p.district, p.onboarded_at, (SELECT count(*)::int FROM support_requests r WHERE r.user_id = u.id) support_requests
+      FROM users u LEFT JOIN profiles p ON p.user_id = u.id WHERE ${isId ? 'u.id = $1::uuid' : 'u.phone_lookup = $1'} LIMIT 2`, [isId ? raw : pii.lookup(phone, 'phone')]);
+    const learner = rows.length === 1 ? rows[0] : null;
+    await db.tx((q) => writeAudit(q, me.userId, 'support.learner_lookup', 'user', learner?.id ?? null,
+      { by: isId ? 'id' : 'phone', result: rows.length > 1 ? 'ambiguous' : learner ? 'found' : 'not_found' }, req.ip));
+    if (rows.length > 1) throw conflict('ambiguous', 'more than one learner matches; search by learner id');
+    if (!learner) throw notFound('learner');
+    return learner;
+  });
+
+  /** Health dashboard: every service's /health (the shared route every service has), in parallel, with a short timeout.
+   *  With no targets configured it says so instead of reporting healthy. */
+  app.get('/api/v2/management/health', async (req) => {
+    staff(req, 'super_admin', 'admin', 'analyst');
+    const f = deps.fetchImpl ?? fetch;
+    const targets = Object.entries(deps.serviceUrls ?? {});
+    if (!targets.length) return { ok: false, configured: false, checkedAt: new Date().toISOString(), services: [] };
+    const services = await Promise.all(targets.map(async ([name, url]) => {
+      const t0 = Date.now();
+      try {
+        const r = await f(`${url}/health`, { signal: AbortSignal.timeout(2000), redirect: 'error' });
+        const body = await r.json().catch(() => null);
+        return { name, ok: r.ok, status: r.status, ms: Date.now() - t0, detail: body };
+      } catch (e: any) { return { name, ok: false, status: 0, ms: Date.now() - t0, error: e?.name === 'TimeoutError' ? 'timeout' : 'unreachable' }; }
+    }));
+    return { ok: services.every((s) => s.ok), configured: true, checkedAt: new Date().toISOString(), services };
+  });
+
+  /** Rebuild every staff:<id> entry from the database (identity start, or after Redis lost data). */
+  async function syncStaffState() {
+    const { rows } = await db.query<any>(`SELECT user_id, token_version, is_active FROM staff_members`);
+    for (const r of rows) await publishStaff(r.user_id, r.token_version, r.is_active);
+    return rows.length;
+  }
+  return { app, onEvent, syncStaffState };
+}

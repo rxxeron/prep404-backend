@@ -1,0 +1,378 @@
+// progress service: everything derived from learner activity. Fed only by events; never on the submit path.
+import { z } from 'zod';
+import type { Db, Queryable } from '../../../packages/platform/src/db.ts';
+import { consumeOnce, type Bus, type EventEnvelope } from '../../../packages/platform/src/events.ts';
+import { buildApp, user, staff, notFound, type Verifier } from '../../../packages/platform/src/http.ts';
+import { AttemptGraded, PracticeGraded, UserRegistered, UserDeleted, ConsentChanged, Topics, BattleFinished, BattleTopics } from '../../../packages/platform/src/contracts.ts';
+
+const DHAKA_OFFSET_MS = 6 * 3_600_000;                       // Asia/Dhaka has no DST
+export const dhakaDay = (d: Date) => new Date(d.getTime() + DHAKA_OFFSET_MS).toISOString().slice(0, 10);
+export const weekStart = (day: string) => { const d = new Date(day + 'T00:00:00Z'); d.setUTCDate(d.getUTCDate() - d.getUTCDay()); return d.toISOString().slice(0, 10); };
+const daysBetween = (a: string, b: string) => Math.round((Date.parse(b) - Date.parse(a)) / 86_400_000);
+const LEAGUE_SIZE = 50;
+
+/** Streak rule: same day → unchanged; next day → +1; one missed day with a freeze → +1 and spend it; else restart. */
+export function nextStreak(cur: { current: number; last: string | null; freezes: number }, day: string) {
+  if (!cur.last) return { current: 1, freezes: cur.freezes };
+  const gap = daysBetween(cur.last, day);
+  if (gap <= 0) return { current: cur.current, freezes: cur.freezes };
+  if (gap === 1) return { current: cur.current + 1, freezes: cur.freezes };
+  if (gap === 2 && cur.freezes > 0) return { current: cur.current + 1, freezes: cur.freezes - 1 };
+  return { current: 1, freezes: cur.freezes };
+}
+
+export function createProgress(deps: { db: Db; bus: Bus; verify: Verifier; now?: () => Date }) {
+  const { db } = deps; const app = buildApp('progress', deps.verify); const now = deps.now ?? (() => new Date());
+
+  type Activity = { userId: string; sourceId: string; gradedAt: string; correct: number; wrong: number; durationMs: number;
+    items: { questionId: string; version: number; topicId: number; chosen: number; correctOption: number; ms: number }[];
+    xp: number; reason: 'attempt' | 'practice'; ranked: boolean };
+
+  async function applyGraded(q: Queryable, e: EventEnvelope) {
+    const p = AttemptGraded.parse(e.payload);
+    await applyActivity(q, { userId: p.userId, sourceId: p.attemptId, gradedAt: p.gradedAt, correct: p.correct, wrong: p.wrong,
+      durationMs: p.durationMs, items: p.items, xp: 10 + 2 * p.correct, reason: 'attempt', ranked: p.isRanked });
+    await q.query(`INSERT INTO notifications (user_id, kind, title, body, target_route, dedupe_key) VALUES ($1, 'attempt_graded', $2, $3, $4, $5)
+      ON CONFLICT (user_id, dedupe_key) DO NOTHING`,
+      [p.userId, 'Result ready', `You scored ${p.score} (${p.correct} correct, ${p.wrong} wrong).`, `/attempts/${p.attemptId}`, `attempt:${p.attemptId}`]);
+  }
+
+  /** Practice: same streak, mastery and vault effects as an exam; less XP, no exam count, no difficulty stats, no notification. */
+  async function applyPractice(q: Queryable, e: EventEnvelope) {
+    const p = PracticeGraded.parse(e.payload);
+    await applyActivity(q, { userId: p.userId, sourceId: p.sessionId, gradedAt: p.gradedAt, correct: p.correct, wrong: p.wrong,
+      durationMs: p.durationMs, items: p.items, xp: Math.min(20, 2 * p.correct), reason: 'practice', ranked: false });
+  }
+
+  async function applyActivity(q: Queryable, p: Activity) {
+    const day = dhakaDay(new Date(p.gradedAt));
+    const answered = p.correct + p.wrong; const xp = p.xp;
+
+    // stats + streak (row lock serialises concurrent events for the same learner)
+    await q.query(`INSERT INTO learner_stats (user_id) VALUES ($1) ON CONFLICT DO NOTHING`, [p.userId]);
+    const { rows: [s] } = await q.query<any>(`SELECT current_streak, longest_streak, last_active_day, streak_freezes FROM learner_stats WHERE user_id = $1 FOR UPDATE`, [p.userId]);
+    const last = s.last_active_day ? (s.last_active_day instanceof Date ? s.last_active_day.toISOString().slice(0, 10) : String(s.last_active_day)) : null;
+    const st = nextStreak({ current: s.current_streak, last, freezes: s.streak_freezes }, day);
+    const ins = xp > 0 ? await q.query(`INSERT INTO xp_ledger (user_id, amount, reason, source_id) VALUES ($1, $2, $3, $4) ON CONFLICT DO NOTHING RETURNING id`,
+      [p.userId, xp, p.reason, p.sourceId]) : { rows: [] };
+    const awarded = ins.rows.length ? xp : 0;
+    await q.query(
+      `UPDATE learner_stats SET xp_total = xp_total + $2, current_streak = $3, longest_streak = greatest(longest_streak, $3),
+         last_active_day = greatest(coalesce(last_active_day, $4::date), $4::date), streak_freezes = $5, attempts_graded = attempts_graded + $8,
+         questions_answered = questions_answered + $6, questions_correct = questions_correct + $7, updated_at = now()
+       WHERE user_id = $1`, [p.userId, awarded, st.current, day, st.freezes, answered, p.correct, p.reason === 'attempt' ? 1 : 0]);
+    await q.query(
+      `INSERT INTO daily_activity (user_id, day, questions, correct, seconds, xp) VALUES ($1, $2, $3, $4, $5, $6)
+       ON CONFLICT (user_id, day) DO UPDATE SET questions = daily_activity.questions + EXCLUDED.questions,
+         correct = daily_activity.correct + EXCLUDED.correct, seconds = daily_activity.seconds + EXCLUDED.seconds, xp = daily_activity.xp + EXCLUDED.xp`,
+      [p.userId, day, answered, p.correct, Math.round(p.durationMs / 1000), awarded]);
+
+    // topic mastery (EWMA of per-attempt accuracy per topic)
+    const byTopic = new Map<number, { seen: number; correct: number }>();
+    for (const i of p.items) if (i.chosen !== 0) { const t = byTopic.get(i.topicId) ?? { seen: 0, correct: 0 }; t.seen++; if (i.chosen === i.correctOption) t.correct++; byTopic.set(i.topicId, t); }
+    if (byTopic.size) await q.query(
+      `INSERT INTO topic_mastery (user_id, topic_id, seen, correct, ewma)
+       SELECT $1, t, s, c, c::real / s FROM unnest($2::int[], $3::int[], $4::int[]) AS x(t, s, c)
+       ON CONFLICT (user_id, topic_id) DO UPDATE SET seen = topic_mastery.seen + EXCLUDED.seen, correct = topic_mastery.correct + EXCLUDED.correct,
+         ewma = topic_mastery.ewma * 0.7 + EXCLUDED.ewma * 0.3, updated_at = now()`,
+      [p.userId, [...byTopic.keys()], [...byTopic.values()].map((v) => v.seen), [...byTopic.values()].map((v) => v.correct)]);
+
+    // mistake vault: wrong/skipped enter (or re-open); correct answers resolve
+    const missed = p.items.filter((i) => i.chosen !== i.correctOption);
+    // results apply in grading order: an older miss delivered late still counts, but never reopens a newer resolution
+    if (missed.length) await q.query(
+      `INSERT INTO mistake_vault (user_id, question_id, version, topic_id, kind, graded_at) SELECT $1, qid, v, tid, k, $6 FROM unnest($2::uuid[], $3::int[], $4::int[], $5::text[]) AS x(qid, v, tid, k)
+       ON CONFLICT (user_id, question_id) DO UPDATE SET times = mistake_vault.times + 1,
+         version = CASE WHEN newer THEN EXCLUDED.version ELSE mistake_vault.version END,
+         kind = CASE WHEN newer THEN EXCLUDED.kind ELSE mistake_vault.kind END,
+         last_at = CASE WHEN newer THEN now() ELSE mistake_vault.last_at END,
+         resolved_at = CASE WHEN newer THEN NULL ELSE mistake_vault.resolved_at END,
+         graded_at = greatest(mistake_vault.graded_at, EXCLUDED.graded_at)`.replaceAll('newer', `coalesce(mistake_vault.graded_at, '-infinity') <= EXCLUDED.graded_at`),
+      [p.userId, missed.map((i) => i.questionId), missed.map((i) => i.version), missed.map((i) => i.topicId), missed.map((i) => (i.chosen === 0 ? 'skipped' : 'wrong')), p.gradedAt]);
+    const right = p.items.filter((i) => i.chosen === i.correctOption).map((i) => i.questionId);
+    if (right.length) await q.query(`UPDATE mistake_vault SET resolved_at = coalesce(resolved_at, now()), graded_at = $3
+      WHERE user_id = $1 AND question_id = ANY($2::uuid[]) AND coalesce(graded_at, '-infinity') <= $3`, [p.userId, right, p.gradedAt]);
+
+    // per-question statistics (ranked attempts only, so practice repeats do not skew difficulty)
+    if (p.ranked) await q.query(
+      `INSERT INTO question_stats (question_id, version, attempts, correct, skipped, total_ms, option_counts)
+       SELECT qid, v, 1, (ch = co)::int, (ch = 0)::int, ms, (SELECT array_agg((g = ch)::int::bigint ORDER BY g) FROM generate_series(1, 6) g)
+       FROM unnest($1::uuid[], $2::int[], $3::int[], $4::int[], $5::int[]) AS x(qid, ch, co, ms, v)
+       ON CONFLICT (question_id, version) DO UPDATE SET attempts = question_stats.attempts + 1, correct = question_stats.correct + EXCLUDED.correct,
+         skipped = question_stats.skipped + EXCLUDED.skipped, total_ms = question_stats.total_ms + EXCLUDED.total_ms,
+         option_counts = (SELECT array_agg(a + b ORDER BY i) FROM unnest(question_stats.option_counts, EXCLUDED.option_counts) WITH ORDINALITY t(a, b, i))`,
+      [p.items.map((i) => i.questionId), p.items.map((i) => i.chosen), p.items.map((i) => i.correctOption), p.items.map((i) => i.ms), p.items.map((i) => i.version)]);
+
+    if (awarded) await addLeagueXp(q, p.userId, day, awarded);
+  }
+
+  async function addLeagueXp(q: Queryable, userId: string, day: string, xp: number) {
+    const week = weekStart(day);
+    // a week is final once it has ended: a late award keeps its lifetime and daily XP but never changes that league
+    if (week < weekStart(dhakaDay(now()))) return;
+    const { rows: [m] } = await q.query<any>(`SELECT league_id FROM league_memberships WHERE user_id = $1 AND week_start = $2`, [userId, week]);
+    let leagueId = m?.league_id;
+    if (!leagueId) {
+      const { rows: [prev] } = await q.query<any>(`SELECT l.tier, r.movement FROM league_results r JOIN leagues l ON l.id = r.league_id
+        WHERE r.user_id = $1 ORDER BY l.week_start DESC LIMIT 1`, [userId]);
+      const tier = !prev ? 1 : Math.min(7, Math.max(1, prev.tier + (prev.movement === 'promoted' ? 1 : prev.movement === 'demoted' ? -1 : 0)));
+      await q.query(`SELECT pg_advisory_xact_lock(hashtext('league:' || $1::text || ':' || $2::text))`, [tier, week]);
+      const { rows: [open] } = await q.query<any>(`SELECT l.id FROM leagues l WHERE l.tier = $1 AND l.week_start = $2 AND l.closed_at IS NULL
+        AND (SELECT count(*) FROM league_memberships m WHERE m.league_id = l.id) < $3 ORDER BY l.cohort LIMIT 1`, [tier, week, LEAGUE_SIZE]);
+      leagueId = open?.id ?? (await q.query<any>(`INSERT INTO leagues (tier, week_start, cohort)
+        VALUES ($1, $2, (SELECT coalesce(max(cohort), 0) + 1 FROM leagues WHERE tier = $1 AND week_start = $2)) RETURNING id`, [tier, week])).rows[0].id;
+      await q.query(`INSERT INTO league_memberships (league_id, user_id, week_start) VALUES ($1, $2, $3)`, [leagueId, userId, week]);
+    }
+    await q.query(`UPDATE league_memberships SET weekly_xp = weekly_xp + $3 WHERE league_id = $1 AND user_id = $2`, [leagueId, userId, xp]);
+  }
+
+  /** Weekly close (Sunday 00:00 Asia/Dhaka): top 20% promoted, bottom 10% demoted. Idempotent per league. */
+  async function closeWeek(week: string) {
+    return db.tx(async (q) => {
+      await q.query(`SELECT pg_advisory_xact_lock(hashtext('league-close'))`);
+      const { rows: leagues } = await q.query<any>(`SELECT id, tier FROM leagues WHERE week_start = $1 AND closed_at IS NULL`, [week]);
+      for (const l of leagues) {
+        const { rows: ms } = await q.query<any>(`SELECT user_id FROM league_memberships WHERE league_id = $1 ORDER BY weekly_xp DESC, user_id`, [l.id]);
+        const up = Math.floor(ms.length * 0.2), down = Math.floor(ms.length * 0.1);
+        for (const [i, m] of ms.entries()) {
+          const movement = i < up && l.tier < 7 ? 'promoted' : i >= ms.length - down && l.tier > 1 ? 'demoted' : 'stayed';
+          await q.query(`INSERT INTO league_results VALUES ($1, $2, $3, $4) ON CONFLICT DO NOTHING`, [l.id, m.user_id, i + 1, movement]);
+        }
+        await q.query(`UPDATE leagues SET closed_at = now() WHERE id = $1`, [l.id]);
+      }
+      return leagues.length;
+    });
+  }
+
+  /** Close every week before the current one that still has open leagues (catch-up after downtime). Idempotent. */
+  async function closeOverdue() {
+    const { rows } = await db.query<{ w: string }>(`SELECT DISTINCT week_start::text w FROM leagues WHERE closed_at IS NULL AND week_start < $1 ORDER BY 1`,
+      [weekStart(dhakaDay(now()))]);
+    let n = 0; for (const r of rows) n += await closeWeek(r.w);
+    return n;
+  }
+
+  async function onEvent(e: EventEnvelope) {
+    await consumeOnce(db, e, async (env, q) => {
+      const uid = (env.payload as any)?.userId;
+      if (env.topic !== Topics.userDeleted && uid &&
+          (await q.query(`SELECT 1 FROM deleted_users WHERE user_id = $1`, [uid])).rows.length) return;   // tombstoned
+      if (env.topic === Topics.consentChanged) {
+        const c = ConsentChanged.parse(env.payload);
+        if (c.purpose !== 'analytics') return;
+        // ordered by ledger position, not time: a withdrawal whose transaction started first can still commit last
+        const { rows } = await q.query(`INSERT INTO consent_state (user_id, policy_version, analytics, at, revision) VALUES ($1, $2, $3, $4, $5)
+          ON CONFLICT (user_id) DO UPDATE SET policy_version = EXCLUDED.policy_version, analytics = EXCLUDED.analytics, at = EXCLUDED.at,
+            revision = EXCLUDED.revision WHERE consent_state.revision < EXCLUDED.revision RETURNING 1`,
+          [c.userId, c.policyVersion, c.granted, c.at, c.revision]);
+        if (!rows.length) return;                                                    // older change arriving late
+        if (!c.granted) await q.query(`DELETE FROM learner_events WHERE user_id = $1`, [c.userId]);
+        else await q.query(`INSERT INTO learner_events (user_id, name, props) VALUES ($1, 'analytics_consent_granted', $2)`, [c.userId, JSON.stringify({ policyVersion: c.policyVersion })]);
+        return;
+      }
+      if (env.topic === Topics.attemptGraded) return applyGraded(q, env);
+      if (env.topic === Topics.practiceGraded) return applyPractice(q, env);
+      if (env.topic === BattleTopics.battleFinished) {
+        // battle events carry several learners; tombstoned ones are skipped individually
+        const p = BattleFinished.parse(env.payload); const d = dhakaDay(new Date(p.finishedAt));
+        for (const pl of p.players) {
+          if ((await q.query(`SELECT 1 FROM deleted_users WHERE user_id = $1`, [pl.userId])).rows.length) continue;
+          const xp = (pl.placement === 1 ? 30 : 10) + pl.correct;
+          const ins = await q.query(`INSERT INTO xp_ledger (user_id, amount, reason, source_id) VALUES ($1, $2, 'battle', $3) ON CONFLICT DO NOTHING RETURNING id`, [pl.userId, xp, p.matchId]);
+          if (!ins.rows.length) continue;
+          await q.query(`INSERT INTO learner_stats (user_id, xp_total) VALUES ($1, $2) ON CONFLICT (user_id) DO UPDATE SET xp_total = learner_stats.xp_total + $2, updated_at = now()`, [pl.userId, xp]);
+          // battle adds XP only: questions/correct count exam and practice answers, so the two counters always agree
+          await q.query(`INSERT INTO daily_activity (user_id, day, xp) VALUES ($1, $2, $3)
+            ON CONFLICT (user_id, day) DO UPDATE SET xp = daily_activity.xp + $3`, [pl.userId, d, xp]);
+          await addLeagueXp(q, pl.userId, d, xp);
+        }
+        return;
+      }
+      if (env.topic === Topics.userRegistered) {
+        const p = UserRegistered.parse(env.payload);
+        await q.query(`INSERT INTO learner_stats (user_id) VALUES ($1) ON CONFLICT DO NOTHING`, [p.userId]);
+        await q.query(`INSERT INTO notifications (user_id, kind, title, body, dedupe_key) VALUES ($1, 'welcome', $2, $3, 'welcome') ON CONFLICT DO NOTHING`,
+          [p.userId, `Welcome, ${p.displayName}`, 'Your first daily live exam is waiting.']);
+      }
+      if (env.topic === Topics.userDeleted) {
+        const { userId } = UserDeleted.parse(env.payload);
+        await q.query(`INSERT INTO deleted_users (user_id) VALUES ($1) ON CONFLICT DO NOTHING`, [userId]);
+        for (const t of ['learner_stats', 'daily_activity', 'xp_ledger', 'league_memberships', 'league_results', 'topic_mastery', 'fsrs_cards',
+                         'mistake_vault', 'device_tokens', 'notification_events', 'notifications', 'learner_events', 'consent_state'])
+          await q.query(`DELETE FROM ${t} WHERE user_id = $1`, [userId]);
+      }
+    });
+  }
+  deps.bus.subscribe('progress', [Topics.attemptGraded, Topics.practiceGraded, BattleTopics.battleFinished, Topics.userRegistered, Topics.userDeleted,
+    Topics.consentChanged], onEvent);
+
+  // ---------- learner API ----------
+  app.get('/api/v2/me/progress', async (req) => {
+    const me = user(req);
+    const { rows: [s] } = await db.query<any>(`SELECT * FROM learner_stats WHERE user_id = $1`, [me.userId]);
+    const today = dhakaDay(new Date());
+    const { rows: week } = await db.query<any>(`SELECT day, questions, correct, xp FROM daily_activity WHERE user_id = $1 AND day > $2::date - 7 ORDER BY day`, [me.userId, today]);
+    const { rows: topics } = await db.query<any>(`SELECT topic_id, seen, correct, ewma FROM topic_mastery WHERE user_id = $1 ORDER BY ewma LIMIT 10`, [me.userId]);
+    const active = week.length;
+    return { xp: Number(s?.xp_total ?? 0), streak: { current: s?.current_streak ?? 0, longest: s?.longest_streak ?? 0, freezes: s?.streak_freezes ?? 0,
+        lastActiveDay: s?.last_active_day ?? null, consistency: active / 7 >= 0.8 ? 'high' : active / 7 >= 0.5 ? 'moderate' : 'developing' },
+      totals: { attempts: s?.attempts_graded ?? 0, answered: Number(s?.questions_answered ?? 0), correct: Number(s?.questions_correct ?? 0) },
+      last7Days: week, weakestTopics: topics };
+  });
+
+  app.get('/api/v2/me/vault', async (req) => {
+    const me = user(req);
+    const f = z.object({ kind: z.enum(['wrong', 'skipped']).optional(), topicId: z.coerce.number().int().optional() }).parse(req.query);
+    const { rows } = await db.query(`SELECT question_id, topic_id, kind, times, last_at FROM mistake_vault
+      WHERE user_id = $1 AND resolved_at IS NULL AND ($2::text IS NULL OR kind = $2) AND ($3::int IS NULL OR topic_id = $3)
+      ORDER BY times DESC, last_at DESC LIMIT 100`, [me.userId, f.kind ?? null, f.topicId ?? null]);
+    return { items: rows };
+  });
+
+  /** Open mistakes per topic, most first; resolved counts show progress made. */
+  app.get('/api/v2/me/vault/summary', async (req) => {
+    const me = user(req);
+    const { rows } = await db.query<any>(`SELECT topic_id, count(*) FILTER (WHERE resolved_at IS NULL)::int open,
+        count(*) FILTER (WHERE resolved_at IS NULL AND kind = 'wrong')::int wrong, count(*) FILTER (WHERE resolved_at IS NULL AND kind = 'skipped')::int skipped,
+        count(*) FILTER (WHERE resolved_at IS NOT NULL)::int resolved
+      FROM mistake_vault WHERE user_id = $1 GROUP BY topic_id ORDER BY open DESC, topic_id`, [me.userId]);
+    return { totals: { open: rows.reduce((a, r) => a + r.open, 0), resolved: rows.reduce((a, r) => a + r.resolved, 0) }, topics: rows };
+  });
+
+  /** Mastery per topic the learner has touched. Names come from GET /api/v2/curriculum (the app joins by topicId). */
+  app.get('/api/v2/me/practice-map', async (req) => {
+    const me = user(req);
+    const { rows } = await db.query<any>(`SELECT m.topic_id, m.seen, m.correct, m.ewma, m.updated_at,
+        (SELECT count(*)::int FROM mistake_vault v WHERE v.user_id = m.user_id AND v.topic_id = m.topic_id AND v.resolved_at IS NULL) open_mistakes
+      FROM topic_mastery m WHERE m.user_id = $1 ORDER BY m.topic_id`, [me.userId]);
+    const level = (r: any) => r.seen < 5 ? 'new' : r.ewma >= 0.85 ? 'mastered' : r.ewma >= 0.6 ? 'strong' : r.ewma >= 0.35 ? 'learning' : 'weak';
+    return { nodes: rows.map((r) => ({ topicId: r.topic_id, seen: r.seen, correct: r.correct, mastery: Math.round(r.ewma * 100) / 100,
+      level: level(r), openMistakes: r.open_mistakes, lastPractisedAt: r.updated_at })) };
+  });
+
+  app.get('/api/v2/me/league', async (req) => {
+    const me = user(req); const week = weekStart(dhakaDay(new Date()));
+    const { rows: [m] } = await db.query<any>(`SELECT m.league_id, l.tier FROM league_memberships m JOIN leagues l ON l.id = m.league_id WHERE m.user_id = $1 AND m.week_start = $2`, [me.userId, week]);
+    if (!m) return { league: null };
+    const { rows } = await db.query(`SELECT user_id, weekly_xp FROM league_memberships WHERE league_id = $1 ORDER BY weekly_xp DESC LIMIT 50`, [m.league_id]);
+    return { league: { id: m.league_id, tier: m.tier, weekStart: week, standings: rows } };
+  });
+
+  app.get('/api/v2/me/notifications', async (req) => {
+    const me = user(req);
+    const { rows } = await db.query(`SELECT id, kind, title, body, target_route, external_url, read_at, created_at FROM notifications WHERE user_id = $1 ORDER BY created_at DESC LIMIT 50`, [me.userId]);
+    const { rows: [u] } = await db.query<any>(`SELECT count(*)::int n FROM notifications WHERE user_id = $1 AND read_at IS NULL`, [me.userId]);
+    return { unread: u.n, items: rows };
+  });
+  app.post('/api/v2/me/notifications/:id/read', async (req, reply) => {
+    const me = user(req);
+    const { rows } = await db.query(`UPDATE notifications SET read_at = coalesce(read_at, now()) WHERE id = $1 AND user_id = $2 RETURNING id`, [(req.params as any).id, me.userId]);
+    if (!rows.length) throw notFound('notification');
+    return reply.status(204).send();
+  });
+  /** Optional usage event. Only stored with consent; without it the call succeeds and nothing is kept. */
+  app.post('/api/v2/me/events/app-open', async (req, reply) => {
+    const me = user(req);
+    const b = z.object({ deviceType: z.enum(['android', 'ios', 'web', 'other']).optional(),
+      appVersion: z.string().regex(/^\d{1,3}\.\d{1,3}\.\d{1,3}(\+\d{1,6})?$/).optional(),
+      locale: z.string().regex(/^[a-z]{2,3}(-[a-z0-9]{2,8}){0,3}$/).optional() }).strict().parse(req.body ?? {});
+    // the consent row is held while the event is written: a withdrawal (which updates that row, then deletes events)
+    // either runs first and this sees no consent, or waits and deletes this event too
+    const out = await db.tx(async (q) => {
+      const { rows: [c] } = await q.query<any>(`SELECT analytics FROM consent_state WHERE user_id = $1 FOR SHARE`, [me.userId]);
+      if (!c?.analytics) return { accepted: false, reason: 'no_consent' };
+      const { rows: [n] } = await q.query<any>(`SELECT count(*)::int n FROM learner_events WHERE user_id = $1 AND name = 'app_open' AND at > now() - interval '1 minute'`, [me.userId]);
+      if (n.n >= 30) return { accepted: false, reason: 'rate_limited' };
+      await q.query(`INSERT INTO learner_events (user_id, name, props) VALUES ($1, 'app_open', $2)`, [me.userId, JSON.stringify(b)]);
+      return { accepted: true };
+    });
+    return reply.status(202).send(out);
+  });
+
+  /** Push delivery tracking (v1 names accepted). "opened" also marks the notification read. */
+  const EVENT_MAP = { delivered: 'delivered', displayed: 'impression', opened: 'tap', action_clicked: 'action', dismissed: 'dismiss' } as const;
+  app.post('/api/v2/me/notifications/:id/events', async (req, reply) => {
+    const me = user(req); const { id } = z.object({ id: z.string().uuid() }).parse(req.params);
+    const b = z.object({ event: z.enum(['delivered', 'displayed', 'opened', 'action_clicked', 'dismissed']), actionId: z.string().max(60).optional(),
+      appState: z.enum(['foreground', 'background', 'terminated']).optional() }).parse(req.body);
+    await db.tx(async (q) => {
+      const { rows: [n] } = await q.query(`SELECT 1 FROM notifications WHERE id = $1 AND user_id = $2`, [id, me.userId]);
+      if (!n) throw notFound('notification');
+      // one row per (notification, event, action): the log is split by month, so the rule is kept here, not by a unique index
+      await q.query(`SELECT pg_advisory_xact_lock(hashtext('notif:' || $1))`, [id]);
+      await q.query(`INSERT INTO notification_events (notification_id, user_id, event, app_state, action_id) SELECT $1,$2,$3,$4,$5
+        WHERE NOT EXISTS (SELECT 1 FROM notification_events WHERE notification_id = $1 AND event = $3 AND action_id = $5)`,
+        [id, me.userId, EVENT_MAP[b.event], b.appState === 'terminated' ? 'killed' : b.appState ?? null, b.actionId ?? '']);
+      if (b.event === 'opened' || b.event === 'action_clicked') await q.query(`UPDATE notifications SET read_at = coalesce(read_at, now()) WHERE id = $1`, [id]);
+    });
+    return reply.status(202).send({ accepted: true });              // only after the commit
+  });
+
+  /** Client error logs → the service log (the log sink), not Postgres. Signed-out crashes are accepted too. Tokens, emails and
+   *  phone numbers are scrubbed; batches are capped and each address is limited. */
+  const logBudget = new Map<string, { at: number; n: number }>();
+  const scrubAll = (s: string) => s.replace(/eyJ[\w-]+\.[\w-]+\.[\w-]+/g, '[jwt]').replace(/Bearer\s+\S+/gi, 'Bearer [redacted]')
+    .replace(/[\w.+-]+@[\w-]+\.[\w.]+/g, '[email]').replace(/(\+?88)?01[3-9]\d{8}/g, '[phone]');
+  const scrub = (s: string) => scrubAll(s).slice(0, 2000);
+  /** Context is scrubbed value by value (strings capped) and never re-parsed from a cut JSON string. */
+  const scrubContext = (v: unknown, depth = 0): unknown => {
+    if (typeof v === 'string') return scrubAll(v).slice(0, 500);
+    if (v === null || typeof v !== 'object') return v;
+    if (depth >= 4) return '[nested]';
+    if (Array.isArray(v)) return v.slice(0, 20).map((x) => scrubContext(x, depth + 1));
+    return Object.fromEntries(Object.entries(v).slice(0, 30).map(([k, x]) => [k.slice(0, 60), scrubContext(x, depth + 1)]));
+  };
+  app.post('/api/v2/telemetry/logs', { bodyLimit: 64 * 1024 }, async (req, reply) => {
+    const k = req.ip, t = Date.now(), cur = logBudget.get(k);
+    const used = cur && t - cur.at < 60_000 ? cur : { at: t, n: 0 };
+    // the budget is checked on the raw count first, so an over-budget batch is refused before it is validated
+    const raw = (req.body as any)?.entries; const count = Array.isArray(raw) ? raw.length : 0;
+    if (used.n + count > 200) return reply.status(429).send({ error: 'rate_limited' });
+    const b = z.object({ entries: z.array(z.object({ level: z.enum(['debug', 'info', 'warn', 'error', 'fatal']), message: z.string().min(1).max(4000),
+      context: z.record(z.unknown()).optional(), appVersion: z.string().max(40).optional(), at: z.string().max(40).optional() })).min(1).max(50) }).parse(req.body);
+    if (used.n + b.entries.length > 200) return reply.status(429).send({ error: 'rate_limited' });
+    used.n += b.entries.length; logBudget.set(k, used);
+    if (logBudget.size > 10_000) logBudget.clear();
+    const who = req.principal?.userId ?? null;
+    for (const e of b.entries) {
+      const line = { client: true, userId: who, appVersion: e.appVersion, clientAt: e.at, msg: scrub(e.message),
+        context: e.context ? scrubContext(e.context) : undefined };
+      if (e.level === 'error' || e.level === 'fatal') req.log.error(line, 'client log'); else if (e.level === 'warn') req.log.warn(line, 'client log');
+      else req.log.info(line, 'client log');
+    }
+    return reply.status(202).send({ accepted: b.entries.length });
+  });
+
+  app.post('/api/v2/me/device-tokens', async (req, reply) => {
+    const me = user(req);
+    const b = z.object({ token: z.string().min(20).max(4096), platform: z.enum(['android', 'ios', 'web']), appVersion: z.string().max(40).optional() }).parse(req.body);
+    await db.query(`INSERT INTO device_tokens (token, user_id, platform, app_version) VALUES ($1, $2, $3, $4)
+      ON CONFLICT (token) DO UPDATE SET user_id = EXCLUDED.user_id, platform = EXCLUDED.platform, app_version = EXCLUDED.app_version, is_active = true, updated_at = now()`,
+      [b.token, me.userId, b.platform, b.appVersion ?? null]);
+    return reply.status(204).send();
+  });
+
+  /** Admin learning analytics. Aggregates only: no learner is identifiable. Questions need at least 20 answers. */
+  app.get('/api/v2/management/analytics/learning', async (req, reply) => {
+    staff(req, 'super_admin', 'admin', 'analyst', 'content_lead');
+    const { days } = z.object({ days: z.coerce.number().int().min(1).max(90).default(14) }).parse(req.query);
+    const since = new Date(Date.now() - days * 86_400_000).toISOString().slice(0, 10);
+    const [daily, topics, hardest, distractors, totals] = await Promise.all([
+      db.query(`SELECT day, count(*)::int learners, sum(questions)::int questions, sum(correct)::int correct, sum(seconds)::bigint seconds
+        FROM daily_activity WHERE day >= $1 GROUP BY day ORDER BY day`, [since]),
+      db.query(`SELECT topic_id, count(*)::int learners, sum(seen)::int seen, round(sum(correct)::numeric / nullif(sum(seen), 0), 3) accuracy,
+          round(avg(ewma)::numeric, 3) avg_mastery FROM topic_mastery GROUP BY topic_id HAVING sum(seen) >= 20 ORDER BY accuracy NULLS LAST LIMIT 50`),
+      db.query(`SELECT question_id, version, attempts, correct, skipped, round(correct::numeric / nullif(attempts, 0), 3) accuracy,
+          round(total_ms::numeric / nullif(attempts - skipped, 0)) avg_ms FROM question_stats WHERE attempts >= 20 ORDER BY correct::numeric / nullif(attempts, 0) LIMIT 30`),
+      // a wrong option picked more often than the key usually means a wrong key or a misleading option
+      db.query(`SELECT question_id, version, attempts, option_counts FROM question_stats WHERE attempts >= 20
+          AND (SELECT max(x) FROM unnest(option_counts) x) > correct ORDER BY attempts DESC LIMIT 30`),
+      db.query(`SELECT count(*)::int learners, coalesce(sum(questions_answered), 0)::bigint answered, coalesce(sum(questions_correct), 0)::bigint correct,
+          count(*) FILTER (WHERE current_streak >= 3)::int on_streak FROM learner_stats`),
+    ]);
+    reply.header('cache-control', 'private, max-age=60');
+    return { days, totals: totals.rows[0], daily: daily.rows, weakestTopics: topics.rows, hardestQuestions: hardest.rows, suspectKeys: distractors.rows };
+  });
+
+  return { app, onEvent, closeWeek, closeOverdue };
+}

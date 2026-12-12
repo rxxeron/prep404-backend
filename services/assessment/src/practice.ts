@@ -1,0 +1,198 @@
+// Practice: unranked sessions over the approved question bank, graded on submit with keys and explanations shown at once.
+// The bank is assessment's copy of content's question versions; is_current marks the one in use.
+// Rule: a question that sits in an exam that has not closed yet is never served here, so practice cannot reveal a live key.
+import { z } from 'zod';
+import { randomUUID } from 'node:crypto';
+import type { FastifyInstance } from 'fastify';
+import type { Db, Queryable } from '../../../packages/platform/src/db.ts';
+import { emit, type EventEnvelope } from '../../../packages/platform/src/events.ts';
+import { user, notFound, conflict, AppError } from '../../../packages/platform/src/http.ts';
+import { QuestionApproved, QuestionWithdrawn, PracticeGraded, Topics } from '../../../packages/platform/src/contracts.ts';
+import { grade } from './grading.ts';
+
+const StartIn = z.discriminatedUnion('mode', [
+  z.object({ mode: z.literal('topic'), topicId: z.number().int(), size: z.number().int().min(1).max(50).default(10),
+    difficulty: z.enum(['easy', 'medium', 'hard']).optional() }),
+  z.object({ mode: z.literal('mixed'), topicIds: z.array(z.number().int()).min(1).max(20), size: z.number().int().min(1).max(50).default(20) }),
+  // vault: the client sends question ids from GET /api/v2/me/vault (progress owns the vault; practice is unranked, so ownership is not a risk)
+  z.object({ mode: z.literal('vault'), questionIds: z.array(z.string().uuid()).min(1).max(50) }),
+]);
+const SubmitIn = z.object({ answers: z.array(z.number().int().min(0).max(6)).max(50), answerMs: z.array(z.number().int().min(0).max(3_600_000)).max(50) });
+
+/** Questions in an exam that has not closed yet are reserved: a fixed paper's items, and any question drawn into a
+ *  learner's paper for a dynamic exam that is still open. Practice never shows them, nor their keys. */
+export const NOT_RESERVED = `NOT EXISTS (SELECT 1 FROM exam_items ei JOIN exam_projection p ON p.exam_id = ei.exam_id
+  WHERE ei.question_id = b.question_id AND ei.exam_version = p.version AND p.status IN ('scheduled', 'live') AND p.closes_at > $1)
+  AND NOT EXISTS (SELECT 1 FROM attempt_papers ap JOIN attempts a ON a.id = ap.attempt_id AND a.started_at = ap.started_at
+    JOIN exam_projection p ON p.exam_id = a.exam_id
+  WHERE ap.question_id = b.question_id AND p.status IN ('scheduled', 'live') AND p.closes_at > $1)`;
+/** Stores a version (versions never change, so a replay is a no-op). */
+export async function upsertVersion(q: Queryable, v: { questionId: string; version: number; topicId: number; subjectCode: string; difficulty: string;
+  passageId: string | null; stem: string; options: unknown; correctOption: number; explanation: string | null; hints: string[] }) {
+  await q.query(`INSERT INTO question_versions (question_id, version, topic_id, subject_code, difficulty, passage_id, stem, options, correct_option, explanation, hints)
+    VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11) ON CONFLICT (question_id, version) DO NOTHING`,
+    [v.questionId, v.version, v.topicId, v.subjectCode, v.difficulty, v.passageId, v.stem, JSON.stringify(v.options), v.correctOption, v.explanation, v.hints]);
+}
+
+export function practice(app: FastifyInstance, deps: { db: Db; now: () => Date }) {
+  const { db, now } = deps;
+
+  async function onBankEvent(q: Queryable, env: EventEnvelope) {
+    if (env.topic === Topics.questionApproved) {
+      const p = QuestionApproved.parse(env.payload);
+      await upsertVersion(q, p);
+      // the newest approved version is current; a replayed older one never takes over
+      const { rows: [newer] } = await q.query(`SELECT 1 FROM question_versions WHERE question_id = $1 AND version > $2 AND is_current`, [p.questionId, p.version]);
+      if (newer) return;
+      // a withdrawal that arrived first wins: a late approval of the withdrawn version never makes it current again
+      const { rows: [gone] } = await q.query(`SELECT 1 FROM question_withdrawals WHERE question_id = $1 AND version >= $2`, [p.questionId, p.version]);
+      if (gone) return;
+      await q.query(`UPDATE question_versions SET is_current = false WHERE question_id = $1 AND is_current AND version <> $2`, [p.questionId, p.version]);
+      await q.query(`UPDATE question_versions SET is_current = true WHERE question_id = $1 AND version = $2`, [p.questionId, p.version]);
+    } else if (env.topic === Topics.questionWithdrawn) {
+      const p = QuestionWithdrawn.parse(env.payload);
+      await q.query(`INSERT INTO question_withdrawals VALUES ($1, $2) ON CONFLICT (question_id) DO UPDATE SET version = greatest(question_withdrawals.version, EXCLUDED.version)`,
+        [p.questionId, p.version]);
+      await q.query(`UPDATE question_versions SET is_current = false WHERE question_id = $1 AND version <= $2 AND is_current`, [p.questionId, p.version]);
+    }
+  }
+
+  /** A session's items in order, with their exact versions. */
+  const itemsOf = async (sessionId: string) => (await db.query<any>(`SELECT i.position, v.question_id, v.version, v.topic_id, v.passage_id, v.stem, v.options,
+      v.correct_option, v.explanation FROM practice_items i JOIN question_versions v ON v.question_id = i.question_id AND v.version = i.version
+    WHERE i.session_id = $1 ORDER BY i.position`, [sessionId])).rows;
+  async function view(s: any) {
+    const rows = await itemsOf(s.id);
+    const items = rows.map((r) => ({ position: r.position, questionId: r.question_id, topicId: r.topic_id, passageId: r.passage_id, stem: r.stem,
+      options: typeof r.options === 'string' ? JSON.parse(r.options) : r.options }));
+    const base = { sessionId: s.id, mode: s.mode, status: s.status, startedAt: s.started_at, items };
+    if (s.status !== 'graded') return base;
+    // a question reserved since the session was made (it is now in an open exam) keeps its key hidden until that closes
+    const { rows: open } = await db.query<{ question_id: string }>(`SELECT b.question_id FROM unnest($2::uuid[]) b(question_id) WHERE NOT (${NOT_RESERVED})`,
+      [now(), rows.map((r) => r.question_id)]);
+    const hidden = new Set(open.map((r) => r.question_id));
+    return { ...base, gradedAt: s.graded_at, correct: s.correct_count, wrong: s.wrong_count, skipped: s.skipped_count,
+      review: rows.map((r, i) => hidden.has(r.question_id)
+        ? { position: r.position, questionId: r.question_id, chosen: s.answers[i], correctOption: null, explanation: null, reserved: true }
+        : { position: r.position, questionId: r.question_id, chosen: s.answers[i], correctOption: r.correct_option, explanation: r.explanation }) };
+  }
+
+  app.post('/api/v2/practice/sessions', async (req, reply) => {
+    const me = user(req); const b = StartIn.parse(req.body);
+    const idem = z.string().min(8).max(128).optional().parse(req.headers['idempotency-key']);
+    if (idem) {
+      const { rows: [old] } = await db.query<any>(`SELECT * FROM practice_sessions WHERE user_id = $1 AND idempotency_key = $2`, [me.userId, idem]);
+      if (old) return reply.status(200).send(await view(old));
+    }
+    const t = now(); let rows: any[];
+    if (b.mode === 'vault') {
+      ({ rows } = await db.query(`SELECT b.question_id, b.version, b.topic_id FROM question_versions b
+        WHERE b.question_id = ANY($2::uuid[]) AND b.is_current AND ${NOT_RESERVED}`, [t, b.questionIds]));
+      const order = new Map(b.questionIds.map((id, i) => [id, i])); rows.sort((x, y) => order.get(x.question_id)! - order.get(y.question_id)!);
+    } else {
+      const topics = b.mode === 'topic' ? [b.topicId] : b.topicIds;
+      // prefer questions this learner has not practised in their last 20 sessions, then random
+      ({ rows } = await db.query(`SELECT b.question_id, b.version, b.topic_id FROM question_versions b
+        WHERE b.topic_id = ANY($2::int[]) AND b.is_current AND ($3::text IS NULL OR b.difficulty = $3) AND ${NOT_RESERVED}
+        ORDER BY EXISTS (SELECT 1 FROM practice_items pi WHERE pi.question_id = b.question_id AND pi.session_id IN
+          (SELECT id FROM practice_sessions WHERE user_id = $4 ORDER BY started_at DESC LIMIT 20)), random()
+        LIMIT $5`, [t, topics, b.mode === 'topic' ? b.difficulty ?? null : null, me.userId, b.size]));
+    }
+    if (!rows.length) throw new AppError(409, 'no_questions', 'no practice questions are available for this selection yet');
+    const id = randomUUID();
+    const s = await db.tx(async (q) => {
+      const { rows: [s] } = await q.query<any>(`INSERT INTO practice_sessions (id, user_id, mode, topic_ids, item_count, idempotency_key, started_at)
+        VALUES ($1,$2,$3,$4,$5,$6,$7) ON CONFLICT (user_id, idempotency_key) WHERE idempotency_key IS NOT NULL DO NOTHING RETURNING *`,
+        [id, me.userId, b.mode, b.mode === 'topic' ? [b.topicId] : b.mode === 'mixed' ? b.topicIds : [...new Set(rows.map((r) => r.topic_id))],
+         rows.length, idem ?? null, t]);
+      if (s) for (const [i, r] of rows.entries()) await q.query(`INSERT INTO practice_items VALUES ($1,$2,$3,$4)`, [id, i + 1, r.question_id, r.version]);
+      return s;
+    });
+    if (!s) {                                                                    // lost a race with the same idempotency key
+      const { rows: [old] } = await db.query<any>(`SELECT * FROM practice_sessions WHERE user_id = $1 AND idempotency_key = $2`, [me.userId, idem]);
+      return reply.status(200).send(await view(old));
+    }
+    return reply.status(201).send(await view(s));
+  });
+
+  app.post('/api/v2/practice/sessions/:id/submit', async (req) => {
+    const me = user(req); const { id } = z.object({ id: z.string().uuid() }).parse(req.params);
+    const a = SubmitIn.parse(req.body);
+    const s = await db.tx(async (q) => {
+      const { rows: [s] } = await q.query<any>(`SELECT * FROM practice_sessions WHERE id = $1 FOR UPDATE`, [id]);
+      if (!s || s.user_id !== me.userId) throw notFound('practice session');
+      if (s.status === 'graded') return s;                                     // resubmit returns the stored result
+      if (a.answers.length !== s.item_count || a.answerMs.length !== s.item_count)
+        throw new AppError(400, 'invalid_answers', `expected ${s.item_count} answers`);
+      const { rows: its } = await q.query<any>(`SELECT v.question_id, v.version, v.topic_id, v.correct_option FROM practice_items i
+        JOIN question_versions v ON v.question_id = i.question_id AND v.version = i.version WHERE i.session_id = $1 ORDER BY i.position`, [id]);
+      const key = { examId: id, version: 1, marksPerCorrect: 1, negativeMark: 0,
+        items: its.map((r) => ({ questionId: r.question_id, version: r.version, topicId: r.topic_id, correctOption: r.correct_option })) };
+      const g = grade(key, a.answers, a.answerMs); const at = now();
+      const { rows: [u] } = await q.query<any>(`UPDATE practice_sessions SET status = 'graded', answers = $2, answer_ms = $3, correct_count = $4,
+        wrong_count = $5, skipped_count = $6, graded_at = $7 WHERE id = $1 RETURNING *`, [id, a.answers, a.answerMs, g.correct, g.wrong, g.skipped, at]);
+      await emit(q, Topics.practiceGraded, id, PracticeGraded.parse({ sessionId: id, userId: me.userId, mode: s.mode, correct: g.correct,
+        wrong: g.wrong, skipped: g.skipped, gradedAt: at.toISOString(), durationMs: a.answerMs.reduce((x, y) => x + y, 0), items: g.items }));
+      return u;
+    });
+    return view(s);
+  });
+
+  app.get('/api/v2/practice/sessions/:id', async (req) => {
+    const me = user(req); const { id } = z.object({ id: z.string().uuid() }).parse(req.params);
+    const { rows: [s] } = await db.query<any>(`SELECT * FROM practice_sessions WHERE id = $1`, [id]);
+    if (!s || s.user_id !== me.userId) throw notFound('practice session');
+    return view(s);
+  });
+
+  app.get('/api/v2/practice/sessions', async (req) => {
+    const me = user(req); const { limit } = z.object({ limit: z.coerce.number().int().min(1).max(50).default(20) }).parse(req.query);
+    const { rows } = await db.query(`SELECT id session_id, mode, topic_ids, status, item_count size, correct_count correct,
+        wrong_count wrong, skipped_count skipped, started_at, graded_at
+      FROM practice_sessions WHERE user_id = $1 ORDER BY started_at DESC LIMIT $2`, [me.userId, limit]);
+    return { items: rows };
+  });
+
+  /** v1's "doubt solver": authored hints, one level at a time. Same rule as practice: nothing for a question in an open exam.
+   *  Asking for level n also reveals 1..n-1 (the app shows them stacked). Never returns the key or the explanation. */
+  /** Learner question browse (v1 GET /questions): approved bank, no key, nothing from an exam that has not closed. */
+  app.get('/api/v2/questions', async (req) => {
+    user(req);
+    const f = z.object({ topicId: z.coerce.number().int().positive().optional(),
+      topicIds: z.string().regex(/^\d+(,\d+){0,49}$/).transform((s) => s.split(',').map(Number)).optional(),
+      difficulty: z.enum(['easy', 'medium', 'hard']).optional(), q: z.string().trim().min(2).max(80).optional(),
+      after: z.string().uuid().optional(), limit: z.coerce.number().int().min(1).max(100).default(20) }).parse(req.query);
+    const topics = f.topicIds ?? (f.topicId ? [f.topicId] : null);
+    const like = f.q ? `%${f.q.replace(/[\\%_]/g, (c) => '\\' + c)}%` : null;
+    const { rows } = await db.query<any>(`SELECT question_id, topic_id, difficulty, passage_id, stem, options, cardinality(hints) hint_levels
+      FROM question_versions b WHERE is_current AND ${NOT_RESERVED}
+        AND ($2::int[] IS NULL OR topic_id = ANY($2)) AND ($3::text IS NULL OR difficulty = $3)
+        AND ($4::text IS NULL OR stem ILIKE $4) AND ($5::uuid IS NULL OR question_id > $5)
+      ORDER BY question_id LIMIT $6`, [deps.now(), topics, f.difficulty ?? null, like, f.after ?? null, f.limit + 1]);
+    const page = rows.slice(0, f.limit);
+    return { items: page.map((r) => ({ questionId: r.question_id, topicId: r.topic_id, difficulty: r.difficulty, passageId: r.passage_id,
+      stem: r.stem, options: typeof r.options === 'string' ? JSON.parse(r.options) : r.options, hintLevels: r.hint_levels ?? 0 })),
+      next: rows.length > f.limit ? page.at(-1).question_id : null };
+  });
+
+  app.get('/api/v2/me/question-reports', async (req) => {
+    const me = user(req);
+    const { rows } = await db.query(`SELECT id, question_id, version, exam_id, reason, note, status, resolution, created_at
+      FROM question_reports WHERE user_id = $1 ORDER BY created_at DESC LIMIT 100`, [me.userId]);
+    return { items: rows };
+  });
+
+  app.post('/api/v2/questions/:id/hint', async (req) => {
+    const me = user(req); const { id } = z.object({ id: z.string().uuid() }).parse(req.params);
+    const { level } = z.object({ level: z.number().int().min(1).max(5).default(1) }).parse(req.body ?? {});
+    const { rows: [b] } = await db.query<any>(`SELECT b.version, b.hints FROM question_versions b WHERE b.question_id = $2 AND b.is_current AND ${NOT_RESERVED}`, [now(), id]);
+    if (!b) throw notFound('question');
+    const total = b.hints.length;
+    if (!total) return { questionId: id, level: 0, totalLevels: 0, hints: [] };
+    const upto = Math.min(level, total);
+    await db.query(`INSERT INTO hint_reveals (user_id, question_id, version, level) SELECT $1, $2, $3, g FROM generate_series(1, $4::int) g ON CONFLICT DO NOTHING`, [me.userId, id, b.version, upto]);
+    return { questionId: id, level: upto, totalLevels: total, hints: b.hints.slice(0, upto) };
+  });
+
+  return { onBankEvent };
+}

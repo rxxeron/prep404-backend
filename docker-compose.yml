@@ -1,0 +1,52 @@
+# Local battle-test stack: real Postgres 17 + Redis 7 (AOF) + the 8 v2 services.
+x-svc: &svc
+  build: .
+  restart: unless-stopped
+  depends_on:
+    migrate: { condition: service_completed_successfully }
+    redis: { condition: service_healthy }
+x-env: &env
+  REDIS_URL: redis://redis:6379
+  SUPABASE_JWT_SECRET: ${JWT_SECRET:-local-dev-secret-local-dev-secret-0001}
+  # Local stack only: development mode. Postgres and Redis run without TLS on the private Docker network, and identity
+  # uses its built-in development keys for contact details. In production (NODE_ENV=production, the image default)
+  # the services refuse to start without verified TLS and real PII keys.
+  NODE_ENV: development
+  TLS_REQUIRED: "false"
+
+services:
+  postgres:
+    image: postgres:17-alpine
+    # no passwords in this file: local-only trust auth, and the port is published on loopback only
+    environment: { POSTGRES_HOST_AUTH_METHOD: trust, POSTGRES_DB: prep404 }
+    command: ["postgres", "-c", "max_connections=120", "-c", "shared_buffers=256MB"]
+    ports: ["127.0.0.1:55432:5432"]
+    healthcheck: { test: ["CMD", "pg_isready", "-U", "postgres"], interval: 2s, retries: 30 }
+  redis:
+    image: redis:7-alpine
+    command: ["redis-server", "--appendonly", "yes", "--appendfsync", "always"]   # acknowledged = on disk; Redis fsyncs once per batch
+    ports: ["127.0.0.1:56379:6379"]
+    healthcheck: { test: ["CMD", "redis-cli", "ping"], interval: 2s, retries: 30 }
+  migrate:
+    image: postgres:17-alpine
+    depends_on: { postgres: { condition: service_healthy } }
+    environment: { PGHOST: postgres, PGUSER: postgres, PGDATABASE: prep404 }
+    volumes: ["./db/migrations:/migrations:ro", "./deploy/migrate.sh:/migrate.sh:ro"]
+    entrypoint: ["sh", "/migrate.sh"]
+
+  gateway:
+    image: nginx:1.27-alpine
+    restart: unless-stopped
+    ports: ["127.0.0.1:4140:4140"]
+    volumes: ["./deploy/gateway.nginx.conf:/etc/nginx/nginx.conf:ro"]
+    depends_on: [identity, content, assessment, battle, progress, ai, billing, community]
+
+  identity:   { <<: *svc, build: { context: ., args: { SERVICE: identity } },   ports: ["127.0.0.1:4141:4141"], environment: { <<: *env, DATABASE_URL: "postgres://svc_identity@postgres:5432/prep404",
+      HEALTH_TARGETS: "identity=http://identity:4141,content=http://content:4142,assessment=http://assessment:4143,battle=http://battle:4144,progress=http://progress:4145,ai=http://ai:4146,billing=http://billing:4147,community=http://community:4148" } }
+  content:    { <<: *svc, build: { context: ., args: { SERVICE: content } },    ports: ["127.0.0.1:4142:4142"], environment: { <<: *env, DATABASE_URL: "postgres://svc_content@postgres:5432/prep404" } }
+  assessment: { <<: *svc, build: { context: ., args: { SERVICE: assessment } }, ports: ["127.0.0.1:4143:4143"], environment: { <<: *env, DATABASE_URL: "postgres://svc_assessment@postgres:5432/prep404" } }
+  battle:     { <<: *svc, build: { context: ., args: { SERVICE: battle } },     ports: ["127.0.0.1:4144:4144"], environment: { <<: *env, DATABASE_URL: "postgres://svc_battle@postgres:5432/prep404" } }
+  progress:   { <<: *svc, build: { context: ., args: { SERVICE: progress } },   ports: ["127.0.0.1:4145:4145"], environment: { <<: *env, DATABASE_URL: "postgres://svc_progress@postgres:5432/prep404" } }
+  ai:         { <<: *svc, build: { context: ., args: { SERVICE: ai } },         ports: ["127.0.0.1:4146:4146"], environment: { <<: *env, DATABASE_URL: "postgres://svc_ai@postgres:5432/prep404" } }
+  billing:    { <<: *svc, build: { context: ., args: { SERVICE: billing } },    ports: ["127.0.0.1:4147:4147"], environment: { <<: *env, DATABASE_URL: "postgres://svc_billing@postgres:5432/prep404", BILLING_WEBHOOK_SECRET_BKASH: local-bkash-secret } }
+  community:  { <<: *svc, build: { context: ., args: { SERVICE: community } },  ports: ["127.0.0.1:4148:4148"], environment: { <<: *env, DATABASE_URL: "postgres://svc_community@postgres:5432/prep404" } }

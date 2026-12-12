@@ -1,0 +1,20 @@
+import { boot, onShutdown } from '../../../packages/platform/src/runtime.ts';
+import { createAssessment } from './app.ts';
+
+const rt = boot('assessment', { port: 4143, poolMax: 8 });
+const svc = createAssessment(rt as any);
+await svc.app.listen({ host: '0.0.0.0', port: rt.env.PORT });
+
+// The deadline sweep and shutdown don't depend on Redis; only the queue workers wait for its recovery.
+let running = true;
+
+// Redis may not be connected yet (offline queue is off so requests fail fast): retry until the queue is recovered.
+while (running) { try { svc.app.log.info({ requeued: await svc.recover() }, 'grade queue recovered'); break; } catch { await new Promise((r) => setTimeout(r, 500)); } }
+for (let w = 0; w < rt.env.DATABASE_POOL_MAX; w++) void (async () => {
+  while (running) {
+    try { if (!(await svc.workOnce())) await new Promise((r) => setTimeout(r, 50)); }
+    catch (err) { svc.app.log.error({ err }, 'grader failed'); await new Promise((r) => setTimeout(r, 500)); }
+  }
+})();
+const sweep = setInterval(() => svc.sweepOnce().catch((err) => svc.app.log.error({ err }, 'sweep failed')), 15_000);
+onShutdown(async () => { running = false; clearInterval(sweep); await svc.app.close(); await rt.stop(); });

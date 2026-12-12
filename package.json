@@ -1,0 +1,36 @@
+{
+  "name": "prep404-core-v2",
+  "private": true,
+  "version": "2.0.0-alpha",
+  "type": "module",
+  "scripts": {
+    "sim": "tsx sim/run.ts",
+    "live": "tsx sim/live-smoke.ts",
+    "db:validate": "tsx db/validate.ts",
+    "test": "tsx --test test/*.test.ts",
+    "typecheck": "tsc -p tsconfig.json --noEmit",
+    "dev:identity": "tsx watch services/identity/src/main.ts",
+    "dev:content": "tsx watch services/content/src/main.ts",
+    "dev:assessment": "tsx watch services/assessment/src/main.ts",
+    "dev:progress": "tsx watch services/progress/src/main.ts",
+    "rush": "tsx sim/live-exam-rush.ts"
+  },
+  "devDependencies": {
+    "@electric-sql/pglite": "^0.2.17",
+    "@types/node": "^22.10.0",
+    "@types/pg": "^8.23.1",
+    "@types/ws": "^8.18.2",
+    "tsx": "^4.19.2",
+    "typescript": "^5.7.2",
+    "undici": "^8.14.1"
+  },
+  "dependencies": {
+    "@fastify/websocket": "^11.3.8",
+    "fastify": "^5.2.0",
+    "ioredis": "^5.4.1",
+    "jose": "^5.9.6",
+    "pg": "^8.13.1",
+    "ws": "^8.23.2",
+    "zod": "^3.24.1"
+  }
+}
