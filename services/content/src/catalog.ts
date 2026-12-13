@@ -44,6 +44,58 @@ export function catalog(app: FastifyInstance, deps: { db: Db }) {
     return { institutions: rows };
   });
 
+  /** Public active blueprints (exam patterns) for learner roadmaps and university profiles. */
+  app.get('/api/v2/catalog/blueprints', async (_req, reply) => {
+    reply.header('cache-control', 'public, max-age=300');
+    const { rows } = await db.query<any>(`SELECT b.code, b.name, i.code institution_code, u.code unit_code,
+        coalesce((SELECT json_agg(json_build_object('subjectCode', s.code, 'subjectName', s.name, 'count', x.count) ORDER BY x.position)
+          FROM blueprint_sections x JOIN subjects s ON s.id = x.subject_id WHERE x.blueprint_code = b.code), '[]') sections
+      FROM blueprints b LEFT JOIN admission_units u ON u.id = b.unit_id LEFT JOIN institutions i ON i.id = u.institution_id
+      WHERE b.is_active ORDER BY i.code NULLS LAST, b.code`);
+    return {
+      blueprints: rows.map((r) => ({ ...r, sections: typeof r.sections === 'string' ? JSON.parse(r.sections) : r.sections ?? [] })),
+    };
+  });
+
+  /** Active HSC / admission batches for learner onboarding. */
+  app.get('/api/v2/catalog/batches', async (_req, reply) => {
+    reply.header('cache-control', 'public, max-age=3600');
+    const year = new Date().getUTCFullYear();
+    const batches = [year - 1, year, year + 1, year + 2].map((y) => ({
+      code: `HSC_${y}`,
+      label: `HSC ${y}`,
+      year: y,
+      isActive: true,
+    }));
+    return { batches };
+  });
+
+  /** Bangladesh divisions & districts for learner onboarding profile selection. */
+  const BD_LOCATIONS: Record<string, string[]> = {
+    Dhaka: ['Dhaka', 'Faridpur', 'Gazipur', 'Gopalganj', 'Kishoreganj', 'Madaripur', 'Manikganj', 'Munshiganj', 'Narayanganj', 'Narsingdi', 'Rajbari', 'Shariatpur', 'Tangail'],
+    Chattogram: ['Bandarban', 'Brahmanbaria', 'Chandpur', 'Chattogram', 'Cumilla', 'Cox\'s Bazar', 'Feni', 'Khagrachhari', 'Lakshmipur', 'Noakhali', 'Rangamati'],
+    Rajshahi: ['Bogura', 'Chapainawabganj', 'Joypurhat', 'Naogaon', 'Natore', 'Pabna', 'Rajshahi', 'Sirajganj'],
+    Khulna: ['Bagerhat', 'Chuadanga', 'Jashore', 'Jhenaidah', 'Khulna', 'Kushtia', 'Magura', 'Meherpur', 'Narail', 'Satkhira'],
+    Barishal: ['Barguna', 'Barishal', 'Bhola', 'Jhalokati', 'Patuakhali', 'Pirojpur'],
+    Sylhet: ['Habiganj', 'Moulvibazar', 'Sunamganj', 'Sylhet'],
+    Rangpur: ['Dinajpur', 'Gaibandha', 'Kurigram', 'Lalmonirhat', 'Nilphamari', 'Panchagarh', 'Rangpur', 'Thakurgaon'],
+    Mymensingh: ['Jamalpur', 'Mymensingh', 'Netrokona', 'Sherpur'],
+  };
+
+  app.get('/api/v2/catalog/locations', async (req, reply) => {
+    reply.header('cache-control', 'public, max-age=86400');
+    const { division } = z.object({ division: z.string().trim().max(40).optional() }).parse(req.query);
+    const divisions = Object.keys(BD_LOCATIONS);
+    if (division) {
+      const match = divisions.find((d) => d.toLowerCase() === division.toLowerCase());
+      return { division: match ?? division, districts: match ? BD_LOCATIONS[match] : [], divisions };
+    }
+    return {
+      divisions,
+      districts: Object.entries(BD_LOCATIONS).flatMap(([div, dists]) => dists.map((name) => ({ name, division: div }))),
+    };
+  });
+
   app.put('/api/v2/management/catalog/institutions/:code', async (req) => {
     const me = staff(req, ...CATALOG_ROLES);
     const code = z.string().regex(/^[A-Za-z0-9]{2,12}$/).parse((req.params as any).code).toUpperCase();
