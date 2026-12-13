@@ -8,18 +8,20 @@ import { trimStreams } from './events.ts';
 import { hostname } from 'node:os';
 import { readFileSync } from 'node:fs';
 
+// Compose passes unset optional variables as ""; treat that as not set.
+const opt = <T extends z.ZodTypeAny>(t: T) => z.preprocess((v) => (v === '' ? undefined : v), t.optional());
 const Env = z.object({
   DATABASE_URL: z.string().url(),
   DATABASE_POOL_MAX: z.coerce.number().int().min(1).max(50),
   REDIS_URL: z.string().url(),
   PORT: z.coerce.number().int(),
-  SUPABASE_JWKS_URL: z.string().url().optional(),
-  SUPABASE_JWT_SECRET: z.string().min(32).optional(),
-  SUPABASE_ISSUER: z.string().optional(),
+  SUPABASE_JWKS_URL: opt(z.string().url()),
+  SUPABASE_JWT_SECRET: opt(z.string().min(32)),
+  SUPABASE_ISSUER: opt(z.string()),
   // Encryption in transit. Required in production: Postgres with a verified certificate, Redis over TLS.
   TLS_REQUIRED: z.enum(['true', 'false']).optional(),
-  DATABASE_CA_FILE: z.string().optional(),
-  REDIS_CA_FILE: z.string().optional(),
+  DATABASE_CA_FILE: opt(z.string()),
+  REDIS_CA_FILE: opt(z.string()),
   NODE_ENV: z.string().optional(),
 });
 

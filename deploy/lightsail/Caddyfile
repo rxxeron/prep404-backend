@@ -1,0 +1,6 @@
+# Public HTTPS front door. Caddy gets and renews a Let's Encrypt certificate for DOMAIN automatically
+# (the domain's A record must point at the server's static IP, and ports 80/443 must be open).
+{$DOMAIN} {
+	encode gzip
+	reverse_proxy gateway:4140
+}

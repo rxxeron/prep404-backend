@@ -1,0 +1,132 @@
+# Production override for ONE server (AWS Lightsail). Use with the base file:
+#   docker compose -f docker-compose.yml -f docker-compose.prod.yml up -d --build
+# Secrets come from .env next to this file (made by deploy/lightsail/setup.sh, never committed).
+#
+# Postgres and Redis run on the same machine on Docker's private network and publish no ports, so traffic between
+# the services and them never leaves the host. That is why TLS_REQUIRED is "false" here even though NODE_ENV is
+# production; everything else production enforces (real PII keys, no dev secrets) stays on.
+# The only ports open to the internet are 80/443 on Caddy, which gets a free HTTPS certificate for DOMAIN.
+
+x-prod: &prod
+  NODE_ENV: production
+  TLS_REQUIRED: "false"
+  TRUST_PROXY: "true"
+  DATABASE_POOL_MAX: "5"
+  REDIS_URL: redis://redis:6379
+  SUPABASE_JWKS_URL: ${SUPABASE_JWKS_URL:-}
+  SUPABASE_ISSUER: ${SUPABASE_ISSUER:-}
+  SUPABASE_URL: ${SUPABASE_URL:-}
+  SUPABASE_ANON_KEY: ${SUPABASE_ANON_KEY:-}
+  SUPABASE_PUBLISHABLE_KEY: ${SUPABASE_PUBLISHABLE_KEY:-}
+  SUPABASE_SERVICE_ROLE_KEY: ${SUPABASE_SERVICE_ROLE_KEY:-}
+  PII_KEYS: ${PII_KEYS:?run deploy/lightsail/setup.sh to create .env}
+  PII_LOOKUP_KEY: ${PII_LOOKUP_KEY:?run deploy/lightsail/setup.sh to create .env}
+  PUBLIC_API_BASE: https://${DOMAIN:?set DOMAIN in .env}
+  LOG_LEVEL: info
+
+x-limits: &limits
+  restart: unless-stopped
+  mem_limit: 192m
+  logging: { driver: json-file, options: { max-size: 10m, max-file: "3" } }
+
+services:
+  postgres:
+    image: postgres:18-alpine
+    environment:
+      POSTGRES_HOST_AUTH_METHOD: scram-sha-256
+      POSTGRES_INITDB_ARGS: --auth=scram-sha-256
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?missing in .env}
+    command: ["postgres", "-c", "max_connections=60", "-c", "shared_buffers=128MB"]
+    ports: !reset []
+    volumes: ["pgdata:/var/lib/postgresql"]
+    restart: unless-stopped
+    mem_limit: 512m
+  redis:
+    command: ["redis-server", "--appendonly", "yes", "--appendfsync", "always", "--maxmemory", "200mb", "--maxmemory-policy", "noeviction"]
+    ports: !reset []
+    volumes: ["redisdata:/data"]
+    restart: unless-stopped
+    mem_limit: 256m
+  migrate:
+    environment:
+      PGPASSWORD: ${POSTGRES_PASSWORD}
+      SVC_PASSWORD: ${SVC_PASSWORD:?missing in .env}
+  gateway:
+    ports: !reset []
+    mem_limit: 128m
+  caddy:
+    image: caddy:2-alpine
+    restart: unless-stopped
+    ports: ["80:80", "443:443"]
+    environment: { DOMAIN: "${DOMAIN}" }
+    volumes: ["./deploy/lightsail/Caddyfile:/etc/caddy/Caddyfile:ro", "caddydata:/data", "caddyconfig:/config"]
+    depends_on: [gateway]
+    mem_limit: 64m
+  identity:
+    <<: *limits
+    ports: !reset []
+    environment:
+      <<: *prod
+      SUPABASE_JWT_SECRET: ${SUPABASE_JWT_SECRET:-}
+      DATABASE_URL: postgres://svc_identity:${SVC_PASSWORD}@postgres:5432/prep404
+      HEALTH_TARGETS: "identity=http://identity:4141,content=http://content:4142,assessment=http://assessment:4143,battle=http://battle:4144,progress=http://progress:4145,ai=http://ai:4146,billing=http://billing:4147,community=http://community:4148"
+      STAFF_RESET_REDIRECT_URL: ${STAFF_RESET_REDIRECT_URL:-}
+  content:
+    <<: *limits
+    ports: !reset []
+    environment:
+      <<: *prod
+      SUPABASE_JWT_SECRET: ${SUPABASE_JWT_SECRET:-}
+      DATABASE_URL: postgres://svc_content:${SVC_PASSWORD}@postgres:5432/prep404
+  assessment:
+    <<: *limits
+    ports: !reset []
+    environment:
+      <<: *prod
+      SUPABASE_JWT_SECRET: ${SUPABASE_JWT_SECRET:-}
+      DATABASE_URL: postgres://svc_assessment:${SVC_PASSWORD}@postgres:5432/prep404
+  battle:
+    <<: *limits
+    ports: !reset []
+    environment:
+      <<: *prod
+      SUPABASE_JWT_SECRET: ${SUPABASE_JWT_SECRET:-}
+      DATABASE_URL: postgres://svc_battle:${SVC_PASSWORD}@postgres:5432/prep404
+  progress:
+    <<: *limits
+    ports: !reset []
+    environment:
+      <<: *prod
+      SUPABASE_JWT_SECRET: ${SUPABASE_JWT_SECRET:-}
+      DATABASE_URL: postgres://svc_progress:${SVC_PASSWORD}@postgres:5432/prep404
+  ai:
+    <<: *limits
+    ports: !reset []
+    environment:
+      <<: *prod
+      SUPABASE_JWT_SECRET: ${SUPABASE_JWT_SECRET:-}
+      DATABASE_URL: postgres://svc_ai:${SVC_PASSWORD}@postgres:5432/prep404
+      AI_MODEL: ${AI_MODEL:-qwen2.5:7b-instruct}
+  billing:
+    <<: *limits
+    ports: !reset []
+    environment:
+      <<: *prod
+      SUPABASE_JWT_SECRET: ${SUPABASE_JWT_SECRET:-}
+      DATABASE_URL: postgres://svc_billing:${SVC_PASSWORD}@postgres:5432/prep404
+      BILLING_WEBHOOK_SECRET_BKASH: ${BILLING_WEBHOOK_SECRET_BKASH:?missing in .env}
+      BILLING_WEBHOOK_SECRET_NAGAD: ${BILLING_WEBHOOK_SECRET_NAGAD:-}
+      BILLING_WEBHOOK_SECRET_SSLCOMMERZ: ${BILLING_WEBHOOK_SECRET_SSLCOMMERZ:-}
+      SSLCZ_STORE_ID: ${SSLCZ_STORE_ID:-}
+      SSLCZ_STORE_PASSWORD: ${SSLCZ_STORE_PASSWORD:-}
+      SSLCZ_SANDBOX: ${SSLCZ_SANDBOX:-true}
+      PAY_RESULT_URL: ${PAY_RESULT_URL:-https://pay.prep404.app/result}
+  community:
+    <<: *limits
+    ports: !reset []
+    environment:
+      <<: *prod
+      SUPABASE_JWT_SECRET: ${SUPABASE_JWT_SECRET:-}
+      DATABASE_URL: postgres://svc_community:${SVC_PASSWORD}@postgres:5432/prep404
+
+volumes: { pgdata: {}, redisdata: {}, caddydata: {}, caddyconfig: {} }

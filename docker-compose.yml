@@ -1,4 +1,4 @@
-# Local battle-test stack: real Postgres 17 + Redis 7 (AOF) + the 8 v2 services.
+# Local battle-test stack: real Postgres 17 + Redis 8 (AOF) + the 8 v2 services.
 x-svc: &svc
   build: .
   restart: unless-stopped
@@ -23,7 +23,7 @@ services:
     ports: ["127.0.0.1:55432:5432"]
     healthcheck: { test: ["CMD", "pg_isready", "-U", "postgres"], interval: 2s, retries: 30 }
   redis:
-    image: redis:7-alpine
+    image: redis:8-alpine
     command: ["redis-server", "--appendonly", "yes", "--appendfsync", "always"]   # acknowledged = on disk; Redis fsyncs once per batch
     ports: ["127.0.0.1:56379:6379"]
     healthcheck: { test: ["CMD", "redis-cli", "ping"], interval: 2s, retries: 30 }
@@ -35,7 +35,7 @@ services:
     entrypoint: ["sh", "/migrate.sh"]
 
   gateway:
-    image: nginx:1.27-alpine
+    image: nginx:1.30-alpine
     restart: unless-stopped
     ports: ["127.0.0.1:4140:4140"]
     volumes: ["./deploy/gateway.nginx.conf:/etc/nginx/nginx.conf:ro"]
