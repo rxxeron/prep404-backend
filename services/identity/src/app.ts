@@ -45,6 +45,13 @@ export const supabaseStaffClaim = (url: string, serviceKey: string, fetchImpl: t
     body: JSON.stringify({ app_metadata: { prep404_staff_role: role, prep404_staff_version: version } }), signal: AbortSignal.timeout(8000), redirect: 'error' });
   if (!r.ok) throw new Error(`supabase staff claim update failed: ${r.status}`);
 };
+export const supabaseVerifyEmail = (url: string, serviceKey: string, fetchImpl: typeof fetch = fetch) => async (userId: string, email: string): Promise<boolean> => {
+  const r = await fetchImpl(`${url.replace(/\/+$/, '')}/auth/v1/admin/users/${encodeURIComponent(userId)}`, {
+    headers: { apikey: serviceKey, authorization: `Bearer ${serviceKey}` }, signal: AbortSignal.timeout(8000), redirect: 'error' });
+  if (!r.ok) return false;
+  const u = await r.json() as { email?: string; email_confirmed_at?: string | null };
+  return !!u.email_confirmed_at && u.email?.toLowerCase() === email.toLowerCase();
+};
 export const supabaseRecover = (url: string, publicKey: string, redirectTo?: string) => async (email: string) => {
   const r = await fetch(`${url.replace(/\/+$/, '')}/auth/v1/recover${redirectTo ? `?redirect_to=${encodeURIComponent(redirectTo)}` : ''}`, {
     method: 'POST', headers: { apikey: publicKey, 'content-type': 'application/json' }, body: JSON.stringify({ email }), signal: AbortSignal.timeout(8000), redirect: 'error' });
@@ -55,6 +62,8 @@ export function createIdentity(deps: { db: Db; verify: Verifier; bus?: Bus; anon
   sendPasswordReset?: (email: string) => Promise<void>; serviceUrls?: Record<string, string>; fetchImpl?: typeof fetch; pii?: Pii;
   /** Writes the staff role into the user's Supabase app_metadata, so it is in their next token. */
   setStaffClaim?: (userId: string, role: string | null, version: number) => Promise<void>;
+  /** Confirms the user's auth-provider email is verified before granting a staff role by email. */
+  verifyEmail?: (userId: string, email: string) => Promise<boolean>;
   /** Redis: `staff:<userId>` is what every service checks a staff token against (see staffChecked). */
   kv?: Pick<KV, 'set'> }) {
   const { db } = deps;
@@ -226,9 +235,28 @@ export function createIdentity(deps: { db: Db; verify: Verifier; bus?: Bus; anon
     return reply.status(202).send({ status: 'deletion_scheduled' });
   });
 
+  const StaffRole = z.enum(['super_admin', 'admin', 'content_lead', 'question_setter', 'reviewer', 'support', 'finance', 'analyst']);
   app.put('/api/v2/management/staff/:userId', async (req) => {
-    const actor = staff(req, 'super_admin'); const { userId } = req.params as { userId: string };
-    const b = z.object({ role: z.enum(['super_admin', 'admin', 'content_lead', 'question_setter', 'reviewer', 'support', 'finance', 'analyst']), active: z.boolean().default(true) }).parse(req.body);
+    const actor = staff(req, 'super_admin'); const { userId } = z.object({ userId: z.string().uuid() }).parse(req.params);
+    const b = z.object({ role: StaffRole, active: z.boolean().default(true) }).parse(req.body);
+    return setStaff(actor.userId, userId, b);
+  });
+
+  /** Add staff by email. The person must have signed in to Prep404 once (so their account exists here); the
+   *  answer says so plainly rather than creating an account for them. */
+  app.post('/api/v2/management/staff', async (req, reply) => {
+    const actor = staff(req, 'super_admin');
+    const b = z.object({ email: z.string().trim().toLowerCase().email().max(254), role: StaffRole }).parse(req.body);
+    const { rows: [u] } = await db.query<any>(`SELECT id FROM users WHERE email_lookup = $1 AND status <> 'deleted'`, [pii.lookup(b.email, 'email')]);
+    if (!u) throw new AppError(404, 'not_signed_up', 'no Prep404 account uses that email yet; ask them to sign in once, then add them');
+    if (deps.verifyEmail && !(await deps.verifyEmail(u.id, b.email))) {
+      throw new AppError(403, 'email_unverified', 'that email is not verified on the user auth account');
+    }
+    return reply.status(201).send(await setStaff(actor.userId, u.id, { role: b.role, active: true }));
+  });
+
+  async function setStaff(actorId: string, userId: string, b: { role: z.infer<typeof StaffRole>; active: boolean }) {
+    const actor = { userId: actorId };
     return db.tx(async (q) => {
       const { rows: [before] } = await q.query<any>(`SELECT role, is_active FROM staff_members WHERE user_id = $1`, [userId]);
       await q.query(`INSERT INTO staff_members (user_id, role, is_active) VALUES ($1, $2, $3)
@@ -245,7 +273,7 @@ export function createIdentity(deps: { db: Db; verify: Verifier; bus?: Bus; anon
       await publishStaff(userId, out.tokenVersion, b.active).catch((e) => app.log.warn({ err: e }, 'staff state not published'));
       return out;
     });
-  });
+  }
 
   // ---------- app bootstrap + config ----------
   /** First call the app makes. Works signed out; a signed-in learner also gets their onboarding state. */
@@ -427,6 +455,25 @@ export function createIdentity(deps: { db: Db; verify: Verifier; bus?: Bus; anon
       ORDER BY r.status = 'open' DESC, r.created_at LIMIT $4`, [f.status, f.category ?? null, f.q ?? null, f.limit]);
     return { items: rows };
   });
+  /** Support opens a case for a learner (a phone call, a Facebook message, ...). It joins the learner's own list. */
+  app.post('/api/v2/management/support/cases', async (req, reply) => {
+    const me = staff(req, 'support', 'admin', 'finance');
+    const b = z.object({ userId: z.string().uuid(), category: z.enum(['payment', 'exam', 'account', 'content', 'bug', 'other']),
+      subject: z.string().trim().min(3).max(140), body: z.string().trim().min(10).max(4000), refId: z.string().max(80).optional(),
+      channel: z.enum(['phone', 'facebook', 'email', 'whatsapp', 'other']).default('other') }).parse(req.body);
+    const id = await db.tx(async (q) => {
+      const { rows: [u] } = await q.query(`SELECT 1 FROM users WHERE id = $1 AND status <> 'deleted' FOR UPDATE`, [b.userId]);
+      if (!u) throw notFound('learner');
+      const { rows: [r] } = await q.query<any>(`INSERT INTO support_requests (user_id, category, subject, body, ref_id, status, assigned_to)
+        VALUES ($1,$2,$3,$4,$5,'in_progress',$6) RETURNING id`, [b.userId, b.category, b.subject, b.body, b.refId ?? null, me.userId]);
+      await q.query(`INSERT INTO support_notes (request_id, author_id, from_staff, body, status_after) VALUES ($1,$2,true,$3,'in_progress')`,
+        [r.id, me.userId, `Opened by support (${b.channel}).`]);
+      await writeAudit(q, me.userId, 'support.case_create', 'support_request', r.id, { channel: b.channel, category: b.category }, req.ip);
+      return r.id as string;
+    });
+    return reply.status(201).send({ id, status: 'in_progress' });
+  });
+
   app.get('/api/v2/management/support/cases/:id', async (req) => {
     staff(req, 'support', 'admin', 'finance'); const { id } = z.object({ id: z.string().uuid() }).parse(req.params);
     const { rows: [r] } = await db.query<any>(`SELECT * FROM support_requests WHERE id = $1`, [id]);
@@ -453,6 +500,54 @@ export function createIdentity(deps: { db: Db; verify: Verifier; bus?: Bus; anon
   });
 
   /** Staff lookup of a learner by id or phone. Returns no contact details, only the last 4 phone digits. Every lookup is audited. */
+  /** Dashboard counts: learners in total, guests, new this week, onboarded. Aggregates only. */
+  app.get('/api/v2/management/stats', async (req) => {
+    staff(req, 'admin', 'super_admin', 'analyst', 'support', 'content_lead', 'finance');
+    const { rows: [r] } = await db.query<any>(`SELECT count(*) FILTER (WHERE NOT is_guest)::int learners, count(*) FILTER (WHERE is_guest)::int guests,
+        count(*) FILTER (WHERE NOT is_guest AND created_at > now() - interval '7 days')::int new_7d,
+        count(*) FILTER (WHERE status = 'suspended')::int suspended,
+        (SELECT count(*)::int FROM profiles p JOIN users u2 ON u2.id = p.user_id WHERE p.onboarded_at IS NOT NULL AND u2.status = 'active') onboarded,
+        (SELECT count(*)::int FROM support_requests WHERE status IN ('open', 'in_progress')) open_support
+      FROM users WHERE status <> 'deleted'`);
+    return r;
+  });
+
+  /** Learner directory, newest first. No search by name or email (support looks people up by id or phone only),
+   *  only the last 4 phone digits, and every page viewed is audited. */
+  /** How many learners target each institution and unit (their first choice and any choice). */
+  app.get('/api/v2/management/targets/summary', async (req) => {
+    staff(req, 'admin', 'content_lead', 'analyst', 'support');
+    const { rows } = await db.query(`SELECT c.institution_code, c.institution_kind, count(DISTINCT t.user_id)::int learners,
+        count(DISTINCT t.user_id) FILTER (WHERE t.priority = 1)::int first_choice,
+        jsonb_agg(DISTINCT c.unit_code) units
+      FROM academic_targets t JOIN catalog_units c ON c.unit_id = t.unit_id JOIN users u ON u.id = t.user_id AND u.status = 'active'
+      GROUP BY c.institution_code, c.institution_kind ORDER BY learners DESC`);
+    return { targets: rows };
+  });
+
+  /** Learner ids targeting an institution, for a targeted broadcast. Ids only: no contact details leave identity. */
+  app.get('/api/v2/management/targets/learners', async (req) => {
+    const me = staff(req, 'admin', 'super_admin');
+    const f = z.object({ institutionCode: z.string().regex(/^[A-Z0-9]{2,12}$/), firstChoiceOnly: z.enum(['true', 'false']).default('false').transform((v) => v === 'true') }).parse(req.query);
+    const { rows } = await db.query<any>(`SELECT DISTINCT t.user_id FROM academic_targets t JOIN catalog_units c ON c.unit_id = t.unit_id
+      JOIN users u ON u.id = t.user_id AND u.status = 'active' WHERE c.institution_code = $1 AND (NOT $2 OR t.priority = 1) LIMIT 20000`, [f.institutionCode, f.firstChoiceOnly]);
+    await db.tx((q) => writeAudit(q, me.userId, 'targets.learner_ids', 'institution', null, { institutionCode: f.institutionCode, count: rows.length }, req.ip));
+    return { userIds: rows.map((r) => r.user_id as string) };
+  });
+
+  app.get('/api/v2/management/learners', async (req) => {
+    const me = staff(req, 'support', 'admin', 'super_admin');
+    const f = z.object({ status: z.enum(['active', 'suspended']).optional(), guests: z.enum(['true', 'false']).default('false').transform((v) => v === 'true'),
+      limit: z.coerce.number().int().min(1).max(100).default(50), offset: z.coerce.number().int().min(0).max(100_000).default(0) }).parse(req.query);
+    const where = `u.status <> 'deleted' AND u.is_guest = $1 AND ($2::text IS NULL OR u.status = $2)`;
+    const { rows: [{ total }] } = await db.query<any>(`SELECT count(*)::int total FROM users u WHERE ${where}`, [f.guests, f.status ?? null]);
+    const { rows } = await db.query(`SELECT u.id, u.status, u.is_guest, u.created_at, u.phone_last4 phone_last_four, p.display_name, p.hsc_batch, p.district,
+        p.curriculum, p.onboarded_at FROM users u LEFT JOIN profiles p ON p.user_id = u.id WHERE ${where}
+      ORDER BY u.created_at DESC, u.id LIMIT $3 OFFSET $4`, [f.guests, f.status ?? null, f.limit, f.offset]);
+    await db.tx((q) => writeAudit(q, me.userId, 'learners.list_view', 'user', null, { offset: f.offset, rows: rows.length }, req.ip));
+    return { learners: rows, total };
+  });
+
   app.get('/api/v2/management/support/learners/lookup', async (req) => {
     const me = staff(req, 'support', 'admin', 'finance');
     const { q: raw } = z.object({ q: z.string().trim().min(4).max(60) }).parse(req.query);

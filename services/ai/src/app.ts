@@ -166,6 +166,42 @@ export function createAi(deps: { db: Db; bus: Bus; verify: Verifier; llm: Llm; t
     return { available: s.healthy > 0 };                     // no node URLs are exposed publicly
   });
 
+  /** Fleet nodes with health, for the admin panel. Base URLs are shown to staff only. */
+  app.get('/api/v2/management/ai/fleet', async (req) => {
+    staff(req, 'admin', 'super_admin');
+    const { rows } = await db.query(`SELECT id, base_url, priority, is_active, last_ok_at,
+        (is_active AND last_ok_at > $1::timestamptz - interval '5 minutes') healthy FROM fleet_nodes ORDER BY priority DESC, id`, [now()]);
+    return { nodes: rows, available: rows.some((r: any) => r.healthy) };
+  });
+
+  /** Drafts of new questions modelled on a seed question, written by the fleet model. Nothing is saved here: a setter
+   *  edits a draft and submits it through content, where it goes to review like any other question. */
+  app.post('/api/v2/management/ai/generate-variants', async (req) => {
+    const me = staff(req, 'question_setter', 'content_lead', 'reviewer');
+    const b = z.object({ seedStem: z.string().trim().min(5).max(4000), seedOptions: z.array(z.string().max(500)).max(6).optional(),
+      subjectName: z.string().trim().max(80).optional(), difficulty: z.enum(['easy', 'medium', 'hard']).default('medium'),
+      count: z.number().int().min(1).max(5).default(3), language: z.enum(['bn', 'en', 'mixed']).default('mixed') }).parse(req.body);
+    const prompt = [
+      `Write ${b.count} new multiple-choice questions for Bangladeshi university admission tests, modelled on the seed question below.`,
+      `Each must test the same idea with different numbers or context, at ${b.difficulty} difficulty${b.subjectName ? `, subject ${b.subjectName}` : ''}.`,
+      `Language: ${b.language === 'bn' ? 'Bangla' : b.language === 'en' ? 'English' : 'same as the seed'}. Use LaTeX between $ signs for maths.`,
+      'Each question has exactly 4 options and exactly one correct option. Work the answer out before writing it.',
+      'Reply with JSON only: {"variants":[{"stem":"...","options":[{"body":"...","isCorrect":true},...],"explanation":"..."}]}',
+      '', 'Seed question:', b.seedStem, ...(b.seedOptions?.length ? ['Seed options:', ...b.seedOptions.map((o, i) => `${String.fromCharCode(65 + i)}. ${o}`)] : []),
+    ].join('\n');
+    const out = await complete([{ role: 'user', content: prompt }] as any);
+    const Variant = z.object({ stem: z.string().min(5).max(4000), explanation: z.string().max(4000).default(''),
+      options: z.array(z.object({ body: z.string().min(1).max(500), isCorrect: z.boolean() })).length(4) })
+      .refine((v) => v.options.filter((o) => o.isCorrect).length === 1);
+    let raw: unknown = null;
+    try { const i = out.text.indexOf('{'), j = out.text.lastIndexOf('}'); raw = i >= 0 && j > i ? JSON.parse(out.text.slice(i, j + 1)) : null; } catch { raw = null; }
+    const list = Array.isArray((raw as any)?.variants) ? (raw as any).variants : [];
+    const variants = list.map((v: unknown) => Variant.safeParse(v)).filter((r: any) => r.success).map((r: any) => r.data).slice(0, b.count);
+    await db.tx((q) => audit(q, 'ai', me.userId, 'ai.generate_variants', 'question', null, { after: { asked: b.count, valid: variants.length, node: out.nodeId } }));
+    if (!variants.length) throw new AppError(502, 'bad_model_output', 'the model did not return usable questions; try again');
+    return { variants, dropped: list.length - variants.length, model: out.model };
+  });
+
   async function onEvent(e: EventEnvelope) {
     await consumeOnce(db, e, async (env, q) => {
       if (env.topic === BattleTopics.entitlementChanged) {

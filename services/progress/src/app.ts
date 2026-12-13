@@ -1,7 +1,7 @@
 // progress service: everything derived from learner activity. Fed only by events; never on the submit path.
 import { z } from 'zod';
 import type { Db, Queryable } from '../../../packages/platform/src/db.ts';
-import { consumeOnce, type Bus, type EventEnvelope } from '../../../packages/platform/src/events.ts';
+import { consumeOnce, audit, type Bus, type EventEnvelope } from '../../../packages/platform/src/events.ts';
 import { buildApp, user, staff, notFound, AppError, type Verifier } from '../../../packages/platform/src/http.ts';
 import { settingsStore, CONFIG_TOPIC } from '../../../packages/platform/src/settings.ts';
 import { newCard, review as fsrsReview, preview as fsrsPreview, Ratings, type Card } from './fsrs.ts';
@@ -400,7 +400,7 @@ export function createProgress(deps: { db: Db; bus: Bus; verify: Verifier; now?:
 
   app.get('/api/v2/me/notifications', async (req) => {
     const me = user(req);
-    const { rows } = await db.query(`SELECT id, kind, title, body, target_route, external_url, read_at, created_at FROM notifications WHERE user_id = $1 ORDER BY created_at DESC LIMIT 50`, [me.userId]);
+    const { rows } = await db.query(`SELECT id, kind, title, body, image_url, target_route, external_url, read_at, created_at FROM notifications WHERE user_id = $1 ORDER BY created_at DESC LIMIT 50`, [me.userId]);
     const { rows: [u] } = await db.query<any>(`SELECT count(*)::int n FROM notifications WHERE user_id = $1 AND read_at IS NULL`, [me.userId]);
     return { unread: u.n, items: rows };
   });
@@ -493,6 +493,69 @@ export function createProgress(deps: { db: Db; bus: Bus; verify: Verifier; now?:
   });
 
   /** Admin learning analytics. Aggregates only: no learner is identifiable. Questions need at least 20 answers. */
+  /** Dashboard activity: learners active today and this week, questions answered, exams graded. Aggregates only. */
+  app.get('/api/v2/management/activity-stats', async (req) => {
+    staff(req, 'admin', 'super_admin', 'analyst', 'support', 'content_lead', 'finance');
+    const today = new Intl.DateTimeFormat('en-CA', { timeZone: 'Asia/Dhaka' }).format(now());
+    const { rows: [r] } = await db.query<any>(`SELECT
+        count(DISTINCT user_id) FILTER (WHERE day = $1::date)::int active_today,
+        count(DISTINCT user_id) FILTER (WHERE day > $1::date - 7)::int active_7d,
+        coalesce(sum(questions) FILTER (WHERE day = $1::date), 0)::int questions_today,
+        coalesce(sum(questions) FILTER (WHERE day > $1::date - 7), 0)::int questions_7d,
+        (SELECT coalesce(sum(attempts_graded), 0)::bigint FROM learner_stats) attempts_graded
+      FROM daily_activity WHERE day > $1::date - 7`, [today]);
+    return { ...r, attempts_graded: Number(r.attempts_graded), day: today };
+  });
+
+  /** One learner's progress for support: totals and the last 30 days. Audited. */
+  app.get('/api/v2/management/learners/:userId/progress', async (req) => {
+    const me = staff(req, 'support', 'admin');
+    const { userId } = z.object({ userId: z.string().uuid() }).parse(req.params);
+    const { rows: [stats] } = await db.query(`SELECT xp_total, current_streak, longest_streak, last_active_day, attempts_graded, questions_answered, questions_correct
+      FROM learner_stats WHERE user_id = $1`, [userId]);
+    const { rows: days } = await db.query(`SELECT day, questions, correct, seconds, xp FROM daily_activity WHERE user_id = $1 ORDER BY day DESC LIMIT 30`, [userId]);
+    await db.tx((q) => audit(q, 'progress', me.userId, 'learner.progress_view', 'user', userId, { after: { days: days.length } }));
+    return { stats: stats ?? null, days };
+  });
+
+  /** In-app notification to every current learner. Recorded in broadcasts and the audit log. */
+  app.post('/api/v2/management/notifications/broadcast', { bodyLimit: 2 * 1024 * 1024 }, async (req, reply) => {
+    const me = staff(req, 'admin', 'super_admin');
+    const b = z.object({ title: z.string().trim().min(1).max(120), body: z.string().trim().min(1).max(1000),
+      targetRoute: z.string().regex(/^\/[A-Za-z0-9/_-]*$/).optional(), externalUrl: z.string().url().startsWith('https://').optional(),
+      imageUrl: z.string().url().startsWith('https://').max(500).optional(),
+      audience: z.enum(['all', 'active', 'users']).default('all'), activeDays: z.number().int().min(1).max(90).default(7),
+      userIds: z.array(z.string().uuid()).max(20_000).optional(), audienceLabel: z.string().trim().max(120).optional() })
+      .refine((x) => !(x.targetRoute && x.externalUrl), 'give a targetRoute or an externalUrl, not both')
+      .refine((x) => x.audience !== 'users' || (x.userIds?.length ?? 0) > 0, 'a users broadcast needs userIds').parse(req.body);
+    const label = b.audienceLabel ?? (b.audience === 'active' ? `active in the last ${b.activeDays} days` : b.audience === 'users' ? `${b.userIds!.length} chosen learners` : 'everyone');
+    const out = await db.tx(async (q) => {
+      const { rows: [bc] } = await q.query<any>(`INSERT INTO broadcasts (title, body, target_route, external_url, sent_by, recipients, audience, audience_label, image_url)
+        VALUES ($1, $2, $3, $4, $5, 0, $6, $7, $8) RETURNING id`, [b.title, b.body, b.targetRoute ?? null, b.externalUrl ?? null, me.userId, b.audience, label, b.imageUrl ?? null]);
+      // the audience is always a subset of known learners minus deleted ones
+      const { rows: sent } = await q.query(`INSERT INTO notifications (user_id, kind, title, body, target_route, external_url, image_url, dedupe_key)
+        SELECT s.user_id, 'broadcast', $1, $2, $3, $4, $8, 'broadcast:' || $5::text FROM learner_stats s
+        WHERE NOT EXISTS (SELECT 1 FROM deleted_users d WHERE d.user_id = s.user_id)
+          AND ($6 <> 'active' OR s.last_active_day >= (($9::timestamptz AT TIME ZONE 'Asia/Dhaka')::date - ($7::int - 1)))
+          AND ($6 <> 'users' OR s.user_id = ANY($10::uuid[]))
+        ON CONFLICT DO NOTHING RETURNING 1`,
+        [b.title, b.body, b.targetRoute ?? null, b.externalUrl ?? null, bc.id, b.audience, b.activeDays, b.imageUrl ?? null, now(), b.userIds ?? []]);
+      const rowCount = sent.length;
+      await q.query(`UPDATE broadcasts SET recipients = $2 WHERE id = $1`, [bc.id, rowCount]);
+      await audit(q, 'progress', me.userId, 'notification.broadcast', 'broadcast', bc.id, { after: { title: b.title, audience: label, recipients: rowCount } });
+      return { id: bc.id as string, recipients: rowCount, audience: label };
+    });
+    return reply.status(201).send(out);
+  });
+
+  app.get('/api/v2/management/notifications/history', async (req) => {
+    staff(req, 'admin', 'super_admin', 'support');
+    const { rows } = await db.query(`SELECT b.id, b.title, b.body, b.target_route, b.external_url, b.image_url, b.audience, b.audience_label, b.sent_by, b.recipients, b.created_at,
+        (SELECT count(*)::int FROM notifications n WHERE n.dedupe_key = 'broadcast:' || b.id::text AND n.read_at IS NOT NULL) read_count
+      FROM broadcasts b ORDER BY b.created_at DESC LIMIT 50`);
+    return { broadcasts: rows };
+  });
+
   app.get('/api/v2/management/analytics/learning', async (req, reply) => {
     staff(req, 'super_admin', 'admin', 'analyst', 'content_lead');
     const { days } = z.object({ days: z.coerce.number().int().min(1).max(90).default(14) }).parse(req.query);

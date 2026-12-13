@@ -1,5 +1,5 @@
 import { boot, onShutdown } from '../../../packages/platform/src/runtime.ts';
-import { createIdentity, supabaseAnonSignup, supabaseRecover, supabaseStaffClaim } from './app.ts';
+import { createIdentity, supabaseAnonSignup, supabaseRecover, supabaseStaffClaim, supabaseVerifyEmail } from './app.ts';
 
 const rt = boot('identity', { port: 4141, poolMax: 6 });
 const url = process.env.SUPABASE_URL, key = process.env.SUPABASE_PUBLISHABLE_KEY ?? process.env.SUPABASE_ANON_KEY;
@@ -11,6 +11,7 @@ const svc = createIdentity({ ...(rt as any), anonSignup: url && key ? supabaseAn
   guestMaxPerHour: Number(guestRaw),
   // the service-role key never leaves this service; without it staff roles are not synced (and a warning is logged)
   setStaffClaim: url && process.env.SUPABASE_SERVICE_ROLE_KEY ? supabaseStaffClaim(url, process.env.SUPABASE_SERVICE_ROLE_KEY) : undefined,
+  verifyEmail: url && process.env.SUPABASE_SERVICE_ROLE_KEY ? supabaseVerifyEmail(url, process.env.SUPABASE_SERVICE_ROLE_KEY) : undefined,
   sendPasswordReset: url && key ? supabaseRecover(url, key, process.env.STAFF_RESET_REDIRECT_URL) : undefined,
   serviceUrls: Object.fromEntries((process.env.HEALTH_TARGETS ?? '').split(',').filter(Boolean).map((p) => p.split('=') as [string, string])) });
 if (!process.env.SUPABASE_SERVICE_ROLE_KEY) svc.app.log.warn('SUPABASE_SERVICE_ROLE_KEY not set: staff role changes will not reach Supabase tokens');
