@@ -1,6 +1,6 @@
 # v2 schema redesign (proposal)
 
-Status: **proposal, waiting for approval.** Nothing has been rewritten yet.
+Status: **done.** The baseline below shipped in the merged v2 backend; `0010_teaching.sql` adds teachers and mentors (see the end of this page).
 
 The v1 Supabase database and v2's schema will both be rebuilt from scratch. v2's design is kept: one schema and login role per service, plus outbox, Redis Streams and inbox. This page lists what changes inside it.
 
@@ -118,3 +118,24 @@ The v1 Supabase database holds real learners' accounts, attempts and payments. T
 3. Apply the new baseline.
 
 None of these steps runs without your go-ahead.
+
+## Teachers and mentors (`0010_teaching.sql`, community schema)
+
+| Table | What it holds |
+|---|---|
+| `educators` | One row per user and role (`teacher` or `mentor`): profile, subjects, languages, and the staff decision (`pending` → `approved` / `rejected`; `approved` ↔ `suspended`). Nothing works until approved. |
+| `classes` | A teacher's class with an 8-character join code (no 0/O/1/I). Archived, never deleted, while the teacher exists. |
+| `class_members` | Students who joined with the code. `agreed_at` records that the student agreed to share this class's results. Status `active`, `left` or `removed`; a removed student can't rejoin. |
+| `exam_refs` | Copy of `exam.published` / `exam.cancelled`: the exams a teacher can assign. |
+| `assignments` | An exam, or practice on up to 20 topics with a question target, with open and due times. Cancelling the exam cancels the assignment. |
+| `assignment_results` | Per student and assignment, filled from `attempt.graded` / `practice.graded` while it is open. The first exam attempt counts; practice adds up to the target. `source_ids` makes a replayed event count once. |
+
+Privacy rules, because students are often minors:
+- A teacher sees a student only while the student is an active member, and only that class's assignment results.
+- Students join themselves with the code and must agree to share. Guests can't join or apply.
+- Leaving or being removed deletes that class's results.
+- Deleting an account deletes the student's memberships and results. Deleting a teacher deletes their classes, and the results in them.
+
+Mentor routes now accept mentoring staff or an approved mentor; suspending a mentor removes access at once.
+
+Limits are settings (`teaching.max_students_per_class` 200, `teaching.max_classes_per_teacher` 20, `teaching.max_open_assignments` 30).

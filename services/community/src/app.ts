@@ -6,6 +6,8 @@ import type { Db, Queryable } from '../../../packages/platform/src/db.ts';
 import { consumeOnce, audit, type Bus, type EventEnvelope } from '../../../packages/platform/src/events.ts';
 import { buildApp, user, staff, notFound, conflict, AppError, type Verifier } from '../../../packages/platform/src/http.ts';
 import { AttemptGraded, PracticeGraded, UserRegistered, ProfileChanged, UserDeleted, BattleFinished, Topics, BattleTopics } from '../../../packages/platform/src/contracts.ts';
+import { settingsStore, CONFIG_TOPIC } from '../../../packages/platform/src/settings.ts';
+import { teaching } from './teaching.ts';
 
 export const MAX_CIRCLES = 3, PEER_WINDOW = 150, CHALLENGE_WINDOW_SEC = 85, MENTOR_OPEN_LIMIT = 3;
 export type LevelBand = 'foundation' | 'core' | 'advanced';
@@ -28,12 +30,12 @@ const CONTACT = /[\w.+-]+@[\w.-]+\.[A-Za-z]{2,}|(?:\+?[8৮][8৮][0০]|[0০])
 export const hasContact = (t: string) => new RegExp(CONTACT.source).test(t);
 export const redactContact = (t: string) => t.replace(CONTACT, '[contact removed]');
 const noContact = (s: z.ZodString) => s.refine((v) => !hasContact(v), "please don't share phone numbers or emails; mentors reply here in the app");
-const MENTOR_ROLES = ['question_setter', 'reviewer', 'content_lead', 'admin', 'super_admin'] as const;
 const MOD_ROLES = ['admin', 'super_admin', 'support'] as const;
 const TRACKS = ['engineering', 'medical', 'du_science', 'du_business', 'du_arts', 'private_university', 'hsc'] as const;
 
 export function createCommunity(deps: { db: Db; bus: Bus; verify: Verifier; now?: () => Date }) {
   const { db } = deps; const now = deps.now ?? (() => new Date()); const app = buildApp('community', deps.verify);
+  const cfg = settingsStore(db); const teach = teaching(app, db, cfg, now);
 
   /** Per-learner lock + tombstone check: deletion and every projection write for that learner run one at a time, and
    *  nothing is written for a deleted learner. */
@@ -50,6 +52,9 @@ export function createCommunity(deps: { db: Db; bus: Bus; verify: Verifier; now?
   }
   async function onEvent(e: EventEnvelope) {
     await consumeOnce(db, e, async (env, q) => {
+      if (env.topic === CONFIG_TOPIC) return cfg.apply(q, env.payload);
+      if (env.topic === Topics.examPublished) return teach.onExam(q, 'published', env.payload);
+      if (env.topic === Topics.examCancelled) return teach.onExam(q, 'cancelled', env.payload);
       if (env.topic === Topics.userRegistered || env.topic === Topics.profileChanged) {
         const p = (env.topic === Topics.userRegistered ? UserRegistered : ProfileChanged).parse(env.payload);
         if (!(await live(q, p.userId))) return;
@@ -57,8 +62,10 @@ export function createCommunity(deps: { db: Db; bus: Bus; verify: Verifier; now?
           [p.userId, p.displayName]);
       } else if (env.topic === Topics.attemptGraded) {
         const p = AttemptGraded.parse(env.payload); await touch(q, p.userId, p.gradedAt, p.correct);
+        if (await live(q, p.userId)) await teach.onGraded(q, 'exam', p);
       } else if (env.topic === Topics.practiceGraded) {
         const p = PracticeGraded.parse(env.payload); await touch(q, p.userId, p.gradedAt, p.correct);
+        if (await live(q, p.userId)) await teach.onGraded(q, 'practice', p);
       } else if (env.topic === BattleTopics.battleFinished) {
         const p = BattleFinished.parse(env.payload);
         for (const pl of p.players) {
@@ -73,11 +80,12 @@ export function createCommunity(deps: { db: Db; bus: Bus; verify: Verifier; now?
         for (const t of ['circle_members', 'weekly_points', 'learners']) await q.query(`DELETE FROM ${t} WHERE user_id = $1`, [userId]);
         await q.query(`DELETE FROM challenges WHERE from_user_id = $1 OR to_user_id = $1`, [userId]);
         await q.query(`DELETE FROM mentor_requests WHERE learner_id = $1`, [userId]);
+        await teach.onUserDeleted(q, userId);
       }
     });
   }
   deps.bus.subscribe('community', [Topics.userRegistered, Topics.profileChanged, Topics.attemptGraded, Topics.practiceGraded,
-    BattleTopics.battleFinished, Topics.userDeleted], onEvent);
+    BattleTopics.battleFinished, Topics.userDeleted, Topics.examPublished, Topics.examCancelled, CONFIG_TOPIC], onEvent);
 
   const isMember = async (circleId: string, userId: string) =>
     (await db.query(`SELECT 1 FROM circle_members WHERE circle_id = $1 AND user_id = $2`, [circleId, userId])).rows.length > 0;
@@ -259,7 +267,7 @@ export function createCommunity(deps: { db: Db; bus: Bus; verify: Verifier; now?
   });
 
   app.get('/api/v2/management/mentor/requests', async (req) => {
-    const me = staff(req, ...MENTOR_ROLES);
+    const me = await teach.mentor(req);
     const f = z.object({ status: z.enum(['open', 'claimed', 'answered', 'closed']).optional(), mine: z.enum(['true', 'false']).default('false').transform((v) => v === 'true') }).parse(req.query);
     const { rows } = await db.query(`SELECT r.id, r.subject, r.status, r.question_id, r.language, r.context, r.mentor_id, r.created_at, r.updated_at,
         (SELECT count(*)::int FROM mentor_messages m WHERE m.request_id = r.id) messages
@@ -270,18 +278,18 @@ export function createCommunity(deps: { db: Db; bus: Bus; verify: Verifier; now?
     return { stats: s, items: rows };
   });
   app.get('/api/v2/management/mentor/requests/:id/messages', async (req) => {
-    staff(req, ...MENTOR_ROLES); const { id } = z.object({ id: z.string().uuid() }).parse(req.params);
+    await teach.mentor(req); const { id } = z.object({ id: z.string().uuid() }).parse(req.params);
     const { rows: [r] } = await db.query(`SELECT 1 FROM mentor_requests WHERE id = $1`, [id]); if (!r) throw notFound('request');
     return { messages: await thread(id) };
   });
   app.post('/api/v2/management/mentor/requests/:id/claim', async (req) => {
-    const me = staff(req, ...MENTOR_ROLES); const { id } = z.object({ id: z.string().uuid() }).parse(req.params);
+    const me = await teach.mentor(req); const { id } = z.object({ id: z.string().uuid() }).parse(req.params);
     const { rows: [r] } = await db.query(`UPDATE mentor_requests SET status = 'claimed', mentor_id = $2, updated_at = now() WHERE id = $1 AND status = 'open' RETURNING id`, [id, me.userId]);
     if (!r) throw conflict('not_open', 'already claimed or closed');
     return { status: 'claimed' };
   });
   app.post('/api/v2/management/mentor/requests/:id/reply', async (req, reply) => {
-    const me = staff(req, ...MENTOR_ROLES); const { id } = z.object({ id: z.string().uuid() }).parse(req.params);
+    const me = await teach.mentor(req); const { id } = z.object({ id: z.string().uuid() }).parse(req.params);
     const { body } = z.object({ body: z.string().trim().min(1).max(4000) }).parse(req.body);
     await db.tx(async (q) => {
       const { rows: [r] } = await q.query(`UPDATE mentor_requests SET status = 'answered', mentor_id = coalesce(mentor_id, $2), updated_at = now()
@@ -292,7 +300,7 @@ export function createCommunity(deps: { db: Db; bus: Bus; verify: Verifier; now?
     return reply.status(201).send({ status: 'answered' });
   });
   app.post('/api/v2/management/mentor/requests/:id/close', async (req) => {
-    const me = staff(req, ...MENTOR_ROLES); const { id } = z.object({ id: z.string().uuid() }).parse(req.params);
+    const me = await teach.mentor(req); const { id } = z.object({ id: z.string().uuid() }).parse(req.params);
     return db.tx(async (q) => {
       const { rows: [r] } = await q.query(`UPDATE mentor_requests SET status = 'closed', updated_at = now() WHERE id = $1 AND status <> 'closed' RETURNING id`, [id]);
       if (!r) throw conflict('closed', 'already closed');

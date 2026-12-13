@@ -18,6 +18,9 @@ export const SettingDefs = {
   'billing.coupon_max_percent': z.number().int().min(1).max(99),
   'billing.coupon_checks_per_min': z.number().int().min(1).max(100),
   'billing.min_payable_paisa': z.number().int().min(1).max(100_000),
+  'teaching.max_students_per_class': z.number().int().min(5).max(1000),
+  'teaching.max_classes_per_teacher': z.number().int().min(1).max(200),
+  'teaching.max_open_assignments': z.number().int().min(1).max(200),
   'billing.checkout_abandon_min': z.number().int().min(5).max(1440),
 } as const;
 export type SettingKey = keyof typeof SettingDefs;
