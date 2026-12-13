@@ -18,6 +18,12 @@ export const SettingDefs = {
   'billing.coupon_max_percent': z.number().int().min(1).max(99),
   'billing.coupon_checks_per_min': z.number().int().min(1).max(100),
   'billing.min_payable_paisa': z.number().int().min(1).max(100_000),
+  /** where learners send manual bKash / Nagad payments; shown on the pay site. Empty number = that wallet is off. */
+  'billing.manual_accounts': z.object({
+    bkashNumber: z.string().regex(/^(01[3-9]\d{8})?$/), bkashAccountType: z.enum(['personal', 'merchant', 'agent']),
+    nagadNumber: z.string().regex(/^(01[3-9]\d{8})?$/), nagadAccountType: z.enum(['personal', 'merchant', 'agent']),
+    instructions: z.string().max(500),
+  }),
   'teaching.max_students_per_class': z.number().int().min(5).max(1000),
   'teaching.max_classes_per_teacher': z.number().int().min(1).max(200),
   'teaching.max_open_assignments': z.number().int().min(1).max(200),

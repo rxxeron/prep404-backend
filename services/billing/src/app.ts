@@ -139,7 +139,8 @@ export function createBilling(deps: { db: Db; bus: Bus; verify: Verifier; webhoo
   app.get('/api/v2/billing/plans', async (_req, reply) => {
     reply.header('cache-control', 'public, max-age=60');
     const { rows } = await db.query(`SELECT code, name, price_paisa, period_days, features FROM plans WHERE is_active ORDER BY price_paisa`);
-    return { plans: rows };
+    // the pay site needs where to send manual payments, and whether online (SSLCommerz) checkout is on
+    return { plans: rows, manualAccounts: await cfg.get('billing.manual_accounts'), onlineAvailable: !!deps.sslcommerz };
   });
 
   app.get('/api/v2/billing/me', async (req) => {
