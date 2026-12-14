@@ -23,4 +23,8 @@ for s in identity content assessment battle progress billing ai community; do
     $P -c "ALTER ROLE svc_$s LOGIN"
   fi
 done
+# VIEWER_PASSWORD (optional): lets the read-only db_viewer role (0013) log in, for the pgweb database viewer.
+if [ -n "${VIEWER_PASSWORD:-}" ]; then
+  echo "ALTER ROLE db_viewer LOGIN PASSWORD :'pw'" | $P -v pw="$VIEWER_PASSWORD"
+fi
 echo "migrations done"
