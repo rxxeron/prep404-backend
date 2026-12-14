@@ -23,8 +23,7 @@ ssh-keygen -t ed25519 -N "" -f ~/.ssh/github_deploy && cat ~/.ssh/github_deploy.
 Add that public key on GitHub → repo **Settings → Deploy keys** (read-only, leave "write" unticked). Then:
 ```bash
 printf 'Host github.com\n  IdentityFile ~/.ssh/github_deploy\n' >> ~/.ssh/config
-git clone --filter=blob:none --sparse git@github.com:rxxeron/prep404.git && cd prep404
-git sparse-checkout set microservices/prep404-core-v2 && cd microservices/prep404-core-v2
+git clone git@github.com:rxxeron/prep404-backend.git && cd prep404-backend
 ```
 
 ## 4. Set up and start
@@ -40,11 +39,11 @@ data cannot be read again.
 ## 5. Backups
 - Lightsail console → instance → **Snapshots → Enable automatic snapshots** (whole disk, daily).
 - Database dumps every night: `sudo crontab -e` and add
-  `15 3 * * * bash /home/ubuntu/prep404/microservices/prep404-core-v2/deploy/lightsail/backup.sh`
+  `15 3 * * * bash /home/ubuntu/prep404-backend/deploy/lightsail/backup.sh`
 
 ## Updating
 ```bash
-cd ~/prep404 && git pull && cd microservices/prep404-core-v2 && sudo bash deploy/lightsail/deploy.sh
+cd ~/prep404-backend && git pull && sudo bash deploy/lightsail/deploy.sh
 ```
 
 ## Why Postgres and Redis have no TLS here

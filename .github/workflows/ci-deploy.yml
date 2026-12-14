@@ -1,0 +1,91 @@
+name: CI & Lightsail Deploy
+
+on:
+  pull_request:
+    branches: ["main"]
+  push:
+    branches: ["main"]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: "backend-${{ github.ref }}"
+  cancel-in-progress: false
+
+jobs:
+  verify:
+    name: Typecheck, PGlite e2e tests & nginx gateway lint
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: "24"
+          cache: npm
+          cache-dependency-path: package-lock.json
+      - run: npm ci --ignore-scripts
+      - run: ./node_modules/.bin/tsc -p tsconfig.json --noEmit
+      - run: npm test
+      - name: Validate nginx gateway config
+        run: |
+          docker run --rm \
+            --add-host identity:127.0.0.1 \
+            --add-host content:127.0.0.1 \
+            --add-host assessment:127.0.0.1 \
+            --add-host battle:127.0.0.1 \
+            --add-host progress:127.0.0.1 \
+            --add-host ai:127.0.0.1 \
+            --add-host billing:127.0.0.1 \
+            --add-host community:127.0.0.1 \
+            -v "$PWD/deploy/gateway.nginx.conf:/etc/nginx/nginx.conf:ro" \
+            nginx:1.30-alpine nginx -t
+
+  deploy-lightsail:
+    name: Deploy core-v2 to AWS Lightsail
+    needs: verify
+    if: github.event_name == 'push' || github.event_name == 'workflow_dispatch'
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check Lightsail SSH secrets
+        id: check
+        env:
+          HAS_KEY: ${{ secrets.LIGHTSAIL_SSH_KEY != '' }}
+          HAS_KNOWN_HOSTS: ${{ secrets.LIGHTSAIL_KNOWN_HOSTS != '' }}
+        run: |
+          if [ "$HAS_KEY" != "true" ] || [ "$HAS_KNOWN_HOSTS" != "true" ]; then
+            echo "LIGHTSAIL_SSH_KEY or LIGHTSAIL_KNOWN_HOSTS secret is not configured yet; skipping remote deploy."
+            echo "ready=false" >> "$GITHUB_OUTPUT"
+          else
+            echo "ready=true" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Deploy over SSH
+        if: steps.check.outputs.ready == 'true'
+        env:
+          SSH_KEY: ${{ secrets.LIGHTSAIL_SSH_KEY }}
+          SSH_KNOWN_HOSTS: ${{ secrets.LIGHTSAIL_KNOWN_HOSTS }}
+          SSH_HOST: ${{ secrets.LIGHTSAIL_HOST || '3.107.118.29' }}
+          SSH_USER: ${{ secrets.LIGHTSAIL_USER || 'ubuntu' }}
+          DEPLOY_SHA: ${{ github.sha }}
+        run: |
+          install -m 700 -d ~/.ssh
+          printf '%s\n' "$SSH_KEY" > ~/.ssh/id_deploy
+          chmod 600 ~/.ssh/id_deploy
+          printf '%s\n' "$SSH_KNOWN_HOSTS" > ~/.ssh/known_hosts
+          chmod 600 ~/.ssh/known_hosts
+          ssh -i ~/.ssh/id_deploy -o BatchMode=yes -o StrictHostKeyChecking=yes "$SSH_USER@$SSH_HOST" \
+            "cd ~/prep404-backend && git fetch origin main && git checkout main && git merge --ff-only '$DEPLOY_SHA' && sudo bash deploy/lightsail/deploy.sh"
+
+      - name: Verify live API health
+        if: steps.check.outputs.ready == 'true'
+        run: |
+          for i in 1 2 3 4 5; do
+            if curl --proto '=https' --tlsv1.2 -fsS --connect-timeout 5 --max-time 10 https://api.prep404.app/health; then
+              exit 0
+            fi
+            sleep 5
+          done
+          echo "API health check failed after deploy"
+          exit 1
