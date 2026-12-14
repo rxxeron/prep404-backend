@@ -592,6 +592,71 @@ export function createIdentity(deps: { db: Db; verify: Verifier; bus?: Bus; anon
     return { userIds: rows.map((r) => r.user_id as string) };
   });
 
+  /** Resolve learners by emails, userIds, HSC batch year, or target institution for cohort benefit assignment. */
+  app.post('/api/v2/management/learners/resolve', async (req) => {
+    const me = requirePermission(req, ['billing', 'learners'], 'finance', 'admin', 'super_admin');
+    const b = z.object({
+      emails: z.array(z.string().email()).max(200).optional(),
+      userIds: z.array(z.string().uuid()).max(200).optional(),
+      hscBatch: z.number().int().min(2020).max(2040).optional(),
+      institutionCode: z.string().regex(/^[A-Z0-9]{2,12}$/).optional(),
+      limit: z.number().int().min(1).max(500).default(200),
+    }).parse(req.body ?? {});
+
+    const matches = new Map<string, { userId: string; displayName: string | null; hscBatch: number | null; email?: string }>();
+    const unmatchedEmails: string[] = [];
+
+    if (b.emails?.length) {
+      for (const rawEmail of b.emails) {
+        const cleanEmail = rawEmail.trim().toLowerCase();
+        const { rows: [u] } = await db.query<any>(
+          `SELECT u.id, p.display_name, p.hsc_batch
+             FROM users u LEFT JOIN profiles p ON p.user_id = u.id
+            WHERE u.email_lookup = $1 AND u.status = 'active' LIMIT 1`,
+          [pii.lookup(cleanEmail, 'email')],
+        );
+        if (u) matches.set(u.id, { userId: u.id, displayName: u.display_name ?? null, hscBatch: u.hsc_batch ?? null, email: cleanEmail });
+        else unmatchedEmails.push(cleanEmail);
+      }
+    }
+
+    if (b.userIds?.length) {
+      const { rows } = await db.query<any>(
+        `SELECT u.id, p.display_name, p.hsc_batch
+           FROM users u LEFT JOIN profiles p ON p.user_id = u.id
+          WHERE u.id = ANY($1::uuid[]) AND u.status = 'active'`,
+        [b.userIds],
+      );
+      for (const u of rows) {
+        if (!matches.has(u.id)) matches.set(u.id, { userId: u.id, displayName: u.display_name ?? null, hscBatch: u.hsc_batch ?? null });
+      }
+    }
+
+    if (b.hscBatch !== undefined || b.institutionCode !== undefined) {
+      const { rows } = await db.query<any>(
+        `SELECT DISTINCT u.id, p.display_name, p.hsc_batch
+           FROM users u
+           JOIN profiles p ON p.user_id = u.id
+           LEFT JOIN academic_targets t ON t.user_id = u.id
+           LEFT JOIN catalog_units c ON c.unit_id = t.unit_id
+          WHERE u.status = 'active' AND NOT u.is_guest
+            AND ($1::smallint IS NULL OR p.hsc_batch = $1)
+            AND ($2::text IS NULL OR c.institution_code = $2)
+          LIMIT $3`,
+        [b.hscBatch ?? null, b.institutionCode ?? null, b.limit],
+      );
+      for (const u of rows) {
+        if (!matches.has(u.id)) matches.set(u.id, { userId: u.id, displayName: u.display_name ?? null, hscBatch: u.hsc_batch ?? null });
+      }
+    }
+
+    const list = [...matches.values()].slice(0, b.limit);
+    await db.tx((q) =>
+      writeAudit(q, me.userId, 'learners.resolve', 'cohort', null, { count: list.length, hscBatch: b.hscBatch ?? null, institutionCode: b.institutionCode ?? null }, req.ip),
+    );
+    return { userIds: list.map((m) => m.userId), matches: list, unmatchedEmails };
+  });
+
   app.get('/api/v2/management/learners', async (req) => {
     const me = staff(req, 'support', 'admin', 'super_admin');
     const f = z.object({ status: z.enum(['active', 'suspended']).optional(), guests: z.enum(['true', 'false']).default('false').transform((v) => v === 'true'),
