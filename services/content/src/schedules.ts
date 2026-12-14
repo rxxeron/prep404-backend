@@ -5,7 +5,7 @@ import { z } from 'zod';
 import type { FastifyInstance } from 'fastify';
 import type { Db, Queryable } from '../../../packages/platform/src/db.ts';
 import { audit } from '../../../packages/platform/src/events.ts';
-import { staff, notFound, AppError } from '../../../packages/platform/src/http.ts';
+import { requirePermission, notFound, AppError } from '../../../packages/platform/src/http.ts';
 
 const ROLES = ['content_lead', 'admin'] as const;
 const SYSTEM = '00000000-0000-0000-0000-000000000000';     // created_by for exams the scheduler makes
@@ -75,13 +75,13 @@ export function schedules(app: FastifyInstance, deps: { db: Db; publish: Publish
   }
 
   app.get('/api/v2/management/exam-categories', async (req) => {
-    staff(req, ...ROLES, 'question_setter', 'reviewer', 'support', 'analyst');
+    requirePermission(req, ['exams', 'blueprints', 'stats'], ...ROLES, 'question_setter', 'reviewer', 'support', 'analyst');
     const { rows } = await db.query(`SELECT slug, name, placement, is_ranked, max_attempts, sort_order FROM exam_categories ORDER BY sort_order, name`);
     return { categories: rows };
   });
 
   app.put('/api/v2/management/exam-categories/:slug', async (req) => {
-    const me = staff(req, ...ROLES); const slug = z.string().regex(/^[a-z0-9_]{2,40}$/).parse((req.params as any).slug);
+    const me = requirePermission(req, 'exams', ...ROLES); const slug = z.string().regex(/^[a-z0-9_]{2,40}$/).parse((req.params as any).slug);
     const b = z.object({ name: z.string().trim().min(2).max(80), placement: z.enum(['home_hero', 'arena', 'catalog', 'hidden']),
       isRanked: z.boolean().default(true), maxAttempts: z.number().int().min(1).max(20).default(1), sortOrder: z.number().int().min(0).max(1000).default(0) }).parse(req.body);
     return db.tx(async (t) => {
@@ -94,7 +94,7 @@ export function schedules(app: FastifyInstance, deps: { db: Db; publish: Publish
   });
 
   app.get('/api/v2/management/exam-schedules', async (req) => {
-    staff(req, ...ROLES, 'support', 'analyst');
+    requirePermission(req, ['exams', 'stats'], ...ROLES, 'support', 'analyst');
     const { rows } = await db.query(`SELECT r.*, (SELECT count(*)::int FROM exams e WHERE e.schedule_rule_id = r.id) exams_made,
         (SELECT min(e.opens_at) FROM exams e WHERE e.schedule_rule_id = r.id AND e.opens_at > $1) next_opens_at
       FROM exam_schedule_rules r ORDER BY r.is_active DESC, r.window_start`, [now()]);
@@ -120,19 +120,19 @@ export function schedules(app: FastifyInstance, deps: { db: Db; publish: Publish
   };
 
   app.post('/api/v2/management/exam-schedules', async (req, reply) => {
-    const me = staff(req, ...ROLES); const b = Rule.parse(req.body); await checkRefs(b);
+    const me = requirePermission(req, 'exams', ...ROLES); const b = Rule.parse(req.body); await checkRefs(b);
     const id = await db.tx(async (t) => { const id = await writeRule(t, null, b); await audit(t, 'content', me.userId, 'exam_schedule.create', 'exam_schedule', id, { after: b }); return id; });
     return reply.status(201).send({ id });
   });
 
   /** Changes apply to exams made from now on; exams already published keep their window (reschedule those one by one). */
   app.put('/api/v2/management/exam-schedules/:id', async (req) => {
-    const me = staff(req, ...ROLES); const { id } = z.object({ id: z.string().uuid() }).parse(req.params); const b = Rule.parse(req.body); await checkRefs(b);
+    const me = requirePermission(req, 'exams', ...ROLES); const { id } = z.object({ id: z.string().uuid() }).parse(req.params); const b = Rule.parse(req.body); await checkRefs(b);
     return db.tx(async (t) => { await writeRule(t, id, b); await audit(t, 'content', me.userId, 'exam_schedule.update', 'exam_schedule', id, { after: b }); return { id }; });
   });
 
   app.post('/api/v2/management/exam-schedules/:id/pause', async (req) => {
-    const me = staff(req, ...ROLES); const { id } = z.object({ id: z.string().uuid() }).parse(req.params);
+    const me = requirePermission(req, 'exams', ...ROLES); const { id } = z.object({ id: z.string().uuid() }).parse(req.params);
     const { paused } = z.object({ paused: z.boolean() }).parse(req.body);
     return db.tx(async (t) => {
       const { rows } = await t.query(`UPDATE exam_schedule_rules SET is_active = $2 WHERE id = $1 RETURNING id`, [id, !paused]);
@@ -143,7 +143,7 @@ export function schedules(app: FastifyInstance, deps: { db: Db; publish: Publish
   });
 
   app.post('/api/v2/management/exam-schedules/:id/generate', async (req) => {
-    const me = staff(req, ...ROLES); const { id } = z.object({ id: z.string().uuid() }).parse(req.params);
+    const me = requirePermission(req, 'exams', ...ROLES); const { id } = z.object({ id: z.string().uuid() }).parse(req.params);
     const out = await generate(id);
     await db.tx((t) => audit(t, 'content', me.userId, 'exam_schedule.generate', 'exam_schedule', id, { after: { created: out.created.length, skipped: out.skipped.length } }));
     return out;
@@ -151,7 +151,7 @@ export function schedules(app: FastifyInstance, deps: { db: Db; publish: Publish
 
   /** Everything on the calendar between two days (default: the next 14), drafts included for staff. */
   app.get('/api/v2/management/exam-calendar', async (req) => {
-    staff(req, ...ROLES, 'question_setter', 'reviewer', 'support', 'analyst');
+    requirePermission(req, ['exams', 'blueprints', 'stats'], ...ROLES, 'question_setter', 'reviewer', 'support', 'analyst');
     const f = z.object({ from: z.string().datetime({ offset: true }).optional(), to: z.string().datetime({ offset: true }).optional() }).parse(req.query);
     const from = f.from ?? now().toISOString(); const to = f.to ?? new Date(new Date(from).getTime() + 14 * 86_400_000).toISOString();
     if (new Date(to) <= new Date(from) || new Date(to).getTime() - new Date(from).getTime() > 92 * 86_400_000) throw new AppError(400, 'bad_range', 'choose up to 92 days, with to after from');

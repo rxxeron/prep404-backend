@@ -4,7 +4,7 @@ import { z } from 'zod';
 import { createHash } from 'node:crypto';
 import type { Db, Queryable } from '../../../packages/platform/src/db.ts';
 import { emit, consumeOnce, type Bus, type EventEnvelope } from '../../../packages/platform/src/events.ts';
-import { buildApp, user, staff, notFound, conflict, AppError, type Verifier } from '../../../packages/platform/src/http.ts';
+import { buildApp, user, staff, requirePermission, STAFF_PERMISSIONS, normalizePermissions, resolveStaffPermissions, notFound, conflict, AppError, type Verifier, type StaffPermission } from '../../../packages/platform/src/http.ts';
 import { Topics, StaffAudited, CatalogChanged } from '../../../packages/platform/src/contracts.ts';
 import { SettingDefs, isSettingKey, ConfigChanged, CONFIG_TOPIC } from '../../../packages/platform/src/settings.ts';
 import type { KV } from '../../../packages/platform/src/kv.ts';
@@ -65,10 +65,24 @@ export function createIdentity(deps: { db: Db; verify: Verifier; bus?: Bus; anon
   /** Confirms the user's auth-provider email is verified before granting a staff role by email. */
   verifyEmail?: (userId: string, email: string) => Promise<boolean>;
   /** Redis: `staff:<userId>` is what every service checks a staff token against (see staffChecked). */
-  kv?: Pick<KV, 'set'> }) {
+  kv?: Pick<KV, 'set'> & Partial<Pick<KV, 'get'>> }) {
   const { db } = deps;
-  /** Publish the current staff state for revocation checks. Written after commit; also rebuilt by syncStaffState(). */
-  const publishStaff = async (userId: string, v: number, active: boolean) => { await deps.kv?.set(`staff:${userId}`, JSON.stringify({ v, active })); }; const pii = deps.pii ?? piiFromEnv(); const app = buildApp('identity', deps.verify);
+  /** Publish the current staff state for revocation checks. Ignore older versions if a newer token_version is already in Redis. */
+  const publishStaff = async (userId: string, v: number, active: boolean, permissions?: StaffPermission[] | null) => {
+    const key = `staff:${userId}`;
+    if (deps.kv?.get) {
+      const existing = await deps.kv.get(key);
+      if (existing) {
+        try {
+          const parsed = JSON.parse(existing) as { v?: number };
+          if (typeof parsed.v === 'number' && parsed.v > v) return;
+        } catch {
+          // Malformed cached entry; overwrite safely with valid snapshot
+        }
+      }
+    }
+    await deps.kv?.set(key, JSON.stringify({ v, active, ...(permissions ? { permissions } : {}) }));
+  }; const pii = deps.pii ?? piiFromEnv(); const app = buildApp('identity', deps.verify);
   const guestMax = deps.guestMaxPerHour ?? 5;
 
   /** "Explore as guest": a Supabase anonymous user. Server-side so it can be limited per network. Linking an email or
@@ -236,9 +250,14 @@ export function createIdentity(deps: { db: Db; verify: Verifier; bus?: Bus; anon
   });
 
   const StaffRole = z.enum(['super_admin', 'admin', 'content_lead', 'question_setter', 'reviewer', 'support', 'finance', 'analyst']);
+  const StaffPermissionSchema = z.enum(STAFF_PERMISSIONS);
   app.put('/api/v2/management/staff/:userId', async (req) => {
     const actor = staff(req, 'super_admin'); const { userId } = z.object({ userId: z.string().uuid() }).parse(req.params);
-    const b = z.object({ role: StaffRole, active: z.boolean().default(true) }).parse(req.body);
+    const b = z.object({
+      role: StaffRole,
+      active: z.boolean().default(true),
+      permissions: z.array(StaffPermissionSchema).nullable().optional(),
+    }).parse(req.body);
     return setStaff(actor.userId, userId, b);
   });
 
@@ -246,34 +265,74 @@ export function createIdentity(deps: { db: Db; verify: Verifier; bus?: Bus; anon
    *  answer says so plainly rather than creating an account for them. */
   app.post('/api/v2/management/staff', async (req, reply) => {
     const actor = staff(req, 'super_admin');
-    const b = z.object({ email: z.string().trim().toLowerCase().email().max(254), role: StaffRole }).parse(req.body);
+    const b = z.object({
+      email: z.string().trim().toLowerCase().email().max(254),
+      role: StaffRole,
+      permissions: z.array(StaffPermissionSchema).nullable().optional(),
+    }).parse(req.body);
     const { rows: [u] } = await db.query<any>(`SELECT id FROM users WHERE email_lookup = $1 AND status <> 'deleted'`, [pii.lookup(b.email, 'email')]);
     if (!u) throw new AppError(404, 'not_signed_up', 'no Prep404 account uses that email yet; ask them to sign in once, then add them');
     if (deps.verifyEmail && !(await deps.verifyEmail(u.id, b.email))) {
       throw new AppError(403, 'email_unverified', 'that email is not verified on the user auth account');
     }
-    return reply.status(201).send(await setStaff(actor.userId, u.id, { role: b.role, active: true }));
+    return reply.status(201).send(await setStaff(actor.userId, u.id, { role: b.role, active: true, permissions: b.permissions }));
   });
 
-  async function setStaff(actorId: string, userId: string, b: { role: z.infer<typeof StaffRole>; active: boolean }) {
+  async function setStaff(actorId: string, userId: string, b: { role: z.infer<typeof StaffRole>; active: boolean; permissions?: StaffPermission[] | null }) {
     const actor = { userId: actorId };
     return db.tx(async (q) => {
-      const { rows: [before] } = await q.query<any>(`SELECT role, is_active FROM staff_members WHERE user_id = $1`, [userId]);
-      await q.query(`INSERT INTO staff_members (user_id, role, is_active) VALUES ($1, $2, $3)
-        ON CONFLICT (user_id) DO UPDATE SET role = EXCLUDED.role, is_active = EXCLUDED.is_active, token_version = staff_members.token_version + 1`, [userId, b.role, b.active]);
+      const { rows: [before] } = await q.query<any>(`SELECT role, is_active, permissions FROM staff_members WHERE user_id = $1 FOR UPDATE`, [userId]);
+      const nextPerms = b.permissions === undefined
+        ? (before && before.role === b.role ? normalizePermissions(before.permissions) : null)
+        : (b.permissions === null ? null : normalizePermissions(b.permissions));
+      await q.query(`INSERT INTO staff_members (user_id, role, is_active, permissions) VALUES ($1, $2, $3, $4)
+        ON CONFLICT (user_id) DO UPDATE SET role = EXCLUDED.role, is_active = EXCLUDED.is_active, permissions = EXCLUDED.permissions, token_version = staff_members.token_version + 1`,
+        [userId, b.role, b.active, nextPerms]);
       const { rows: [{ token_version }] } = await q.query<any>(`SELECT token_version FROM staff_members WHERE user_id = $1`, [userId]);
       await q.query(`INSERT INTO audit_log (actor_id, action, target_type, target_id, before, after) VALUES ($1, 'staff.upsert', 'user', $2, $3, $4)`,
-        [actor.userId, userId, before ? JSON.stringify(before) : null, JSON.stringify(b)]);
+        [actor.userId, userId, before ? JSON.stringify(before) : null, JSON.stringify({ role: b.role, active: b.active, permissions: nextPerms })]);
       // the role claim is pushed to Supabase app_metadata by the staff-claims consumer of this event
       await emit(q, 'staff.role_changed', userId, { userId, role: b.active ? b.role : null });
-      return { userId, ...b, tokenVersion: token_version as number };
+      return {
+        userId,
+        role: b.role,
+        active: b.active,
+        permissions: nextPerms,
+        effectivePermissions: resolveStaffPermissions(b.active ? b.role : null, nextPerms),
+        tokenVersion: token_version as number,
+      };
     }).then(async (out) => {
       // after commit: older tokens stop carrying the role at once (every service checks staff:<id>); if Redis is
       // down, staff checks fail closed until the consumer or the start-up sync writes it
-      await publishStaff(userId, out.tokenVersion, b.active).catch((e) => app.log.warn({ err: e }, 'staff state not published'));
+      await publishStaff(userId, out.tokenVersion, b.active, out.permissions).catch((e) => app.log.warn({ err: e }, 'staff state not published'));
       return out;
     });
   }
+
+  app.get('/api/v2/staff/me', async (req) => {
+    const me = user(req);
+    const { rows: [s] } = await db.query<any>(
+      `SELECT s.role, s.is_active, s.permissions, s.token_version, u.email_enc, p.display_name
+         FROM staff_members s JOIN users u ON u.id = s.user_id LEFT JOIN profiles p ON p.user_id = s.user_id
+        WHERE s.user_id = $1`,
+      [me.userId],
+    );
+    if (!s || !s.is_active) {
+      return { userId: me.userId, isStaff: false, role: null, isActive: false, permissions: [], hasCustomPermissions: false };
+    }
+    const custom = normalizePermissions(s.permissions);
+    return {
+      userId: me.userId,
+      isStaff: true,
+      role: s.role,
+      isActive: s.is_active,
+      email: pii.open(s.email_enc, 'email'),
+      displayName: s.display_name ?? null,
+      permissions: resolveStaffPermissions(s.role, custom),
+      customPermissions: custom,
+      hasCustomPermissions: custom !== null,
+    };
+  });
 
   // ---------- app bootstrap + config ----------
   /** First call the app makes. Works signed out; a signed-in learner also gets their onboarding state. */
@@ -324,8 +383,8 @@ export function createIdentity(deps: { db: Db; verify: Verifier; bus?: Bus; anon
         // the current row, not the event's copy: two quick changes may arrive out of order, the last state wins.
         // A failed call throws, the event is not marked done, and the bus retries it.
         const userId = (env.payload as any).userId as string;
-        const { rows: [s] } = await q.query<any>(`SELECT role, is_active, token_version FROM staff_members WHERE user_id = $1`, [userId]);
-        if (s) await publishStaff(userId, s.token_version, s.is_active);
+        const { rows: [s] } = await q.query<any>(`SELECT role, is_active, token_version, permissions FROM staff_members WHERE user_id = $1`, [userId]);
+        if (s) await publishStaff(userId, s.token_version, s.is_active, normalizePermissions(s.permissions));
         if (!deps.setStaffClaim) return;
         await deps.setStaffClaim(userId, s?.is_active ? s.role : null, s?.token_version ?? 0);
         return;
@@ -373,11 +432,21 @@ export function createIdentity(deps: { db: Db; verify: Verifier; bus?: Bus; anon
 
   // ---------- staff ----------
   app.get('/api/v2/management/staff', async (req) => {
-    staff(req, 'super_admin', 'admin');
-    const { rows } = await db.query<any>(`SELECT s.user_id, s.role, s.is_active, s.created_at, u.email_enc, p.display_name,
+    requirePermission(req, 'staff_admin', 'super_admin', 'admin');
+    const { rows } = await db.query<any>(`SELECT s.user_id, s.role, s.is_active, s.permissions, s.created_at, u.email_enc, p.display_name,
         (SELECT max(at) FROM audit_log a WHERE a.actor_id = s.user_id) last_action_at
       FROM staff_members s JOIN users u ON u.id = s.user_id LEFT JOIN profiles p ON p.user_id = s.user_id ORDER BY s.is_active DESC, s.role, p.display_name, s.user_id`);
-    return { items: rows.map(({ email_enc, ...r }) => ({ ...r, email: pii.open(email_enc, 'email') })) };
+    return {
+      items: rows.map(({ email_enc, permissions, ...r }) => {
+        const custom = normalizePermissions(permissions);
+        return {
+          ...r,
+          permissions: custom,
+          effective_permissions: resolveStaffPermissions(r.is_active ? r.role : null, custom),
+          email: pii.open(email_enc, 'email'),
+        };
+      }),
+    };
   });
   app.post('/api/v2/management/staff/:userId/reset-password', async (req) => {
     const actor = staff(req, 'super_admin'); const { userId } = z.object({ userId: z.string().uuid() }).parse(req.params);
@@ -502,7 +571,7 @@ export function createIdentity(deps: { db: Db; verify: Verifier; bus?: Bus; anon
   /** Staff lookup of a learner by id or phone. Returns no contact details, only the last 4 phone digits. Every lookup is audited. */
   /** Dashboard counts: learners in total, guests, new this week, onboarded. Aggregates only. */
   app.get('/api/v2/management/stats', async (req) => {
-    staff(req, 'admin', 'super_admin', 'analyst', 'support', 'content_lead', 'finance');
+    requirePermission(req, 'stats', 'admin', 'super_admin', 'analyst', 'support', 'content_lead', 'finance');
     const { rows: [r] } = await db.query<any>(`SELECT count(*) FILTER (WHERE NOT is_guest)::int learners, count(*) FILTER (WHERE is_guest)::int guests,
         count(*) FILTER (WHERE NOT is_guest AND created_at > now() - interval '7 days')::int new_7d,
         count(*) FILTER (WHERE status = 'suspended')::int suspended,
@@ -516,7 +585,7 @@ export function createIdentity(deps: { db: Db; verify: Verifier; bus?: Bus; anon
    *  only the last 4 phone digits, and every page viewed is audited. */
   /** How many learners target each institution and unit (their first choice and any choice). */
   app.get('/api/v2/management/targets/summary', async (req) => {
-    staff(req, 'admin', 'content_lead', 'analyst', 'support');
+    requirePermission(req, ['stats', 'learners', 'blueprints'], 'admin', 'content_lead', 'analyst', 'support');
     const { rows } = await db.query(`SELECT c.institution_code, c.institution_kind, count(DISTINCT t.user_id)::int learners,
         count(DISTINCT t.user_id) FILTER (WHERE t.priority = 1)::int first_choice,
         jsonb_agg(DISTINCT c.unit_code) units
@@ -585,8 +654,8 @@ export function createIdentity(deps: { db: Db; verify: Verifier; bus?: Bus; anon
 
   /** Rebuild every staff:<id> entry from the database (identity start, or after Redis lost data). */
   async function syncStaffState() {
-    const { rows } = await db.query<any>(`SELECT user_id, token_version, is_active FROM staff_members`);
-    for (const r of rows) await publishStaff(r.user_id, r.token_version, r.is_active);
+    const { rows } = await db.query<any>(`SELECT user_id, token_version, is_active, permissions FROM staff_members`);
+    for (const r of rows) await publishStaff(r.user_id, r.token_version, r.is_active, normalizePermissions(r.permissions));
     return rows.length;
   }
   return { app, onEvent, syncStaffState };

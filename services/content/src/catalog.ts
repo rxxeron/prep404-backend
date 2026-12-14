@@ -6,7 +6,7 @@ import { z } from 'zod';
 import type { FastifyInstance } from 'fastify';
 import type { Db, Queryable } from '../../../packages/platform/src/db.ts';
 import { emit, audit } from '../../../packages/platform/src/events.ts';
-import { staff, notFound, AppError } from '../../../packages/platform/src/http.ts';
+import { requirePermission, notFound, AppError } from '../../../packages/platform/src/http.ts';
 import { CatalogChanged, Topics } from '../../../packages/platform/src/contracts.ts';
 
 const CATALOG_ROLES = ['content_lead', 'admin', 'super_admin'] as const;
@@ -37,8 +37,8 @@ export function catalog(app: FastifyInstance, deps: { db: Db }) {
           'source', u.exam_date_source) ORDER BY u.code) FROM admission_units u WHERE u.institution_id = i.id AND u.is_active), '[]') units,
         coalesce((SELECT json_agg(json_build_object('slug', p.slug, 'name', p.name, 'degree', p.degree, 'track', p.track, 'durationYears', p.duration_years,
           'totalCredits', p.total_credits) ORDER BY p.track, p.name) FROM programs p WHERE p.institution_id = i.id AND p.is_active), '[]') programs,
-        coalesce((SELECT json_agg(json_build_object('label', c.label, 'applicationsOpen', c.applications_open, 'applicationsClose', c.applications_close,
-          'examDate', c.exam_date, 'applicationFeePaisa', c.application_fee_paisa, 'source', c.source_url) ORDER BY coalesce(c.applications_close, c.exam_date))
+        coalesce((SELECT json_agg(json_build_object('label', c.label, 'semester', c.semester, 'applicationsOpen', c.applications_open, 'applicationsClose', c.applications_close,
+          'examDate', c.exam_date, 'applicationFeePaisa', c.application_fee_paisa, 'source', c.source_url, 'requirements', c.requirements, 'questionTypes', c.question_types) ORDER BY coalesce(c.applications_close, c.exam_date))
           FROM admission_cycles c WHERE c.institution_id = i.id AND coalesce(c.exam_date, c.applications_close, current_date) >= current_date - 30), '[]') admission_cycles
       FROM institutions i WHERE i.is_active ORDER BY i.name`);
     return { institutions: rows };
@@ -97,7 +97,7 @@ export function catalog(app: FastifyInstance, deps: { db: Db }) {
   });
 
   app.put('/api/v2/management/catalog/institutions/:code', async (req) => {
-    const me = staff(req, ...CATALOG_ROLES);
+    const me = requirePermission(req, 'blueprints', ...CATALOG_ROLES);
     const code = z.string().regex(/^[A-Za-z0-9]{2,12}$/).parse((req.params as any).code).toUpperCase();
     const b = z.object({ name: z.string().trim().min(2).max(160),
       kind: z.enum(['public_university', 'engineering', 'medical', 'private_university', 'college', 'school']),
@@ -115,7 +115,7 @@ export function catalog(app: FastifyInstance, deps: { db: Db }) {
   });
 
   app.put('/api/v2/management/catalog/institutions/:code/units/:unit', async (req) => {
-    const me = staff(req, ...CATALOG_ROLES); const p = req.params as { code: string; unit: string };
+    const me = requirePermission(req, 'blueprints', ...CATALOG_ROLES); const p = req.params as { code: string; unit: string };
     const unit = z.string().regex(/^[A-Za-z0-9_-]{1,12}$/).parse(p.unit).toUpperCase();
     const b = z.object({ name: z.string().trim().min(1).max(160), examFormat: z.record(z.unknown()).default({}),
       examDate: day.optional(), examDateSource: z.string().regex(OFFICIAL, 'use the official university page (.edu / .ac.bd)').optional(),
@@ -134,7 +134,7 @@ export function catalog(app: FastifyInstance, deps: { db: Db }) {
   });
 
   app.put('/api/v2/management/catalog/institutions/:code/programs/:slug', async (req) => {
-    const me = staff(req, ...CATALOG_ROLES); const { code, slug } = req.params as { code: string; slug: string };
+    const me = requirePermission(req, 'blueprints', ...CATALOG_ROLES); const { code, slug } = req.params as { code: string; slug: string };
     const b = z.object({ name: z.string().trim().min(2).max(120), degree: z.enum(['bachelor', 'diploma', 'masters']),
       track: z.enum(['engineering', 'science', 'business', 'arts', 'medical', 'law', 'other']), durationYears: z.number().min(1).max(7).optional(),
       totalCredits: z.number().int().min(1).max(300).optional(), isActive: z.boolean().default(true) }).parse(req.body);
@@ -151,18 +151,30 @@ export function catalog(app: FastifyInstance, deps: { db: Db }) {
   });
 
   app.put('/api/v2/management/catalog/institutions/:code/cycles', async (req) => {
-    const me = staff(req, ...CATALOG_ROLES); const { code } = req.params as { code: string };
-    const b = z.object({ label: z.string().trim().min(3).max(40), applicationsOpen: day.optional(), applicationsClose: day.optional(), examDate: day.optional(),
+    const me = requirePermission(req, 'blueprints', ...CATALOG_ROLES); const { code } = req.params as { code: string };
+    const b = z.object({
+      label: z.string().trim().min(3).max(40),
+      semester: z.string().trim().max(40).optional(),
+      applicationsOpen: day.optional(),
+      applicationsClose: day.optional(),
+      examDate: day.optional(),
       applicationFeePaisa: z.number().int().min(0).max(10_000_000).optional(),
-      sourceUrl: z.string().url().regex(OFFICIAL, 'use the official university page (.edu / .ac.bd)') }).parse(req.body);
+      sourceUrl: z.string().url().regex(OFFICIAL, 'use the official university page (.edu / .ac.bd)'),
+      requirements: z.record(z.unknown()).default({}),
+      questionTypes: z.array(z.object({
+        type: z.string().trim().min(1).max(40),
+        count: z.number().int().min(0).max(300).optional(),
+        marks: z.number().min(0).max(500).optional(),
+      })).max(12).default([]),
+    }).parse(req.body);
     if (b.applicationsOpen && b.applicationsClose && b.applicationsClose < b.applicationsOpen) throw new AppError(400, 'invalid_dates', 'applications close before they open');
     return db.tx(async (q) => {
       const id = await instId(q, code);
-      const { rows: [c] } = await q.query<any>(`INSERT INTO admission_cycles (institution_id, label, applications_open, applications_close, exam_date, application_fee_paisa, source_url, updated_by)
-        VALUES ($1,$2,$3,$4,$5,$6,$7,$8) ON CONFLICT (institution_id, label) DO UPDATE SET applications_open = EXCLUDED.applications_open,
+      const { rows: [c] } = await q.query<any>(`INSERT INTO admission_cycles (institution_id, label, semester, applications_open, applications_close, exam_date, application_fee_paisa, source_url, requirements, question_types, updated_by)
+        VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11) ON CONFLICT (institution_id, label) DO UPDATE SET semester = EXCLUDED.semester, applications_open = EXCLUDED.applications_open,
           applications_close = EXCLUDED.applications_close, exam_date = EXCLUDED.exam_date, application_fee_paisa = EXCLUDED.application_fee_paisa,
-          source_url = EXCLUDED.source_url, updated_by = EXCLUDED.updated_by, updated_at = now() RETURNING id`,
-        [id, b.label, b.applicationsOpen ?? null, b.applicationsClose ?? null, b.examDate ?? null, b.applicationFeePaisa ?? null, b.sourceUrl, me.userId]);
+          source_url = EXCLUDED.source_url, requirements = EXCLUDED.requirements, question_types = EXCLUDED.question_types, updated_by = EXCLUDED.updated_by, updated_at = now() RETURNING id`,
+        [id, b.label, b.semester ?? null, b.applicationsOpen ?? null, b.applicationsClose ?? null, b.examDate ?? null, b.applicationFeePaisa ?? null, b.sourceUrl, JSON.stringify(b.requirements), JSON.stringify(b.questionTypes), me.userId]);
       await audit(q, 'content', me.userId, 'catalog.cycle_upsert', 'admission_cycle', c.id, { after: b });
       return { id: c.id, label: b.label };
     });
