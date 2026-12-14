@@ -7,5 +7,7 @@ cd "$(dirname "$0")/../.."
 C="docker compose -f docker-compose.yml -f docker-compose.prod.yml"
 $C build
 $C up -d --remove-orphans
+# Recreate gateway and caddy so bind-mounted config updates (new git inodes) always take effect.
+$C up -d --no-deps --force-recreate gateway caddy
 $C ps
 echo "health: curl -s https://\$(grep ^DOMAIN= .env | cut -d= -f2)/health"
