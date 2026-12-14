@@ -5,7 +5,7 @@
 	reverse_proxy gateway:4140
 }
 
-# Read-only database viewer (pgweb). DB_DOMAIN is db.<DOMAIN>; it needs its own DNS record, and Cloudflare Access
+# Read-only database viewer (pgweb). DB_DOMAIN comes from .env (e.g. db.prep404.app); it needs its own DNS record, and Cloudflare Access
 # in front of it. pgweb asks for its own login too.
 {$DB_DOMAIN} {
 	encode gzip
