@@ -4,3 +4,15 @@
 	encode gzip
 	reverse_proxy gateway:4140
 }
+
+# Read-only database viewer (pgweb). DB_DOMAIN is db.<DOMAIN>; it needs its own DNS record, and Cloudflare Access
+# in front of it. pgweb asks for its own login too.
+{$DB_DOMAIN} {
+	encode gzip
+	header {
+		X-Robots-Tag "noindex, nofollow"
+		X-Frame-Options "SAMEORIGIN"
+		Referrer-Policy "no-referrer"
+	}
+	reverse_proxy pgweb:8081
+}

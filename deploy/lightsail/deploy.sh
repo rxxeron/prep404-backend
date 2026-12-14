@@ -4,6 +4,10 @@
 set -euo pipefail
 cd "$(dirname "$0")/../.."
 [[ -f .env ]] || { echo "no .env: run deploy/lightsail/setup.sh first"; exit 1; }
+# Secrets added after first setup: append any that an older .env lacks (values never printed).
+add_secret() { grep -q "^$1=" .env || { umask 077; echo "$1=$(openssl rand -hex 24)" >> .env; echo "added $1 to .env"; }; }
+add_secret VIEWER_PASSWORD
+add_secret DBVIEW_PASSWORD
 C="docker compose -f docker-compose.yml -f docker-compose.prod.yml"
 $C build
 $C up -d --remove-orphans

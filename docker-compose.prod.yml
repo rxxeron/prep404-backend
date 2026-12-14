@@ -51,6 +51,25 @@ services:
     environment:
       PGPASSWORD: ${POSTGRES_PASSWORD}
       SVC_PASSWORD: ${SVC_PASSWORD:?missing in .env}
+      VIEWER_PASSWORD: ${VIEWER_PASSWORD:?run deploy/lightsail/deploy.sh to add it to .env}
+  # Read-only database viewer at db.<DOMAIN> (behind Caddy). Three locks: the db_viewer role can only SELECT and its
+  # sessions are read-only (migration 0013), pgweb runs --readonly and --lock-session, and a login (DBVIEW_USER /
+  # DBVIEW_PASSWORD in .env) is required. Put Cloudflare Access in front as well.
+  pgweb:
+    image: sosedoff/pgweb:0.16.2
+    restart: unless-stopped
+    command:
+      - --bind=0.0.0.0
+      - --listen=8081
+      - --readonly
+      - --lock-session
+      - --skip-open
+      - --url=postgres://db_viewer:${VIEWER_PASSWORD}@postgres:5432/prep404?sslmode=disable
+      - --auth-user=${DBVIEW_USER:-admin}
+      - --auth-pass=${DBVIEW_PASSWORD:?run deploy/lightsail/deploy.sh to add it to .env}
+    depends_on: { migrate: { condition: service_completed_successfully } }
+    mem_limit: 96m
+    logging: { driver: json-file, options: { max-size: 10m, max-file: "3" } }
   gateway:
     ports: !reset []
     mem_limit: 128m
@@ -58,9 +77,9 @@ services:
     image: caddy:2-alpine
     restart: unless-stopped
     ports: ["80:80", "443:443"]
-    environment: { DOMAIN: "${DOMAIN}" }
+    environment: { DOMAIN: "${DOMAIN}", DB_DOMAIN: "db.${DOMAIN}" }
     volumes: ["./deploy/lightsail/Caddyfile:/etc/caddy/Caddyfile:ro", "caddydata:/data", "caddyconfig:/config"]
-    depends_on: [gateway]
+    depends_on: [gateway, pgweb]
     mem_limit: 64m
   identity:
     <<: *limits

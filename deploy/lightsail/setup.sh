@@ -37,6 +37,9 @@ else
 DOMAIN=$DOMAIN
 POSTGRES_PASSWORD=$(hex)
 SVC_PASSWORD=$(hex)
+VIEWER_PASSWORD=$(hex)
+# login for the database viewer at db.$DOMAIN (user: admin)
+DBVIEW_PASSWORD=$(hex)
 PII_KEYS=k1:$(b64)
 PII_LOOKUP_KEY=$(b64)
 BILLING_WEBHOOK_SECRET_BKASH=$(hex)
