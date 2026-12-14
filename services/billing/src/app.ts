@@ -15,10 +15,15 @@ const WebhookBody = z.object({
   status: z.enum(['succeeded', 'failed']), amountPaisa: z.number().int().positive(),
 });
 
+function toEpochMs(v: unknown): number {
+  return v instanceof Date ? v.getTime() : new Date(String(v)).getTime();
+}
+
 function registrationWindowStatus(opensAt: unknown, closesAt: unknown, at: Date): 'always_open' | 'upcoming' | 'open' | 'closed' {
   if (!opensAt && !closesAt) return 'always_open';
-  if (opensAt && at < new Date(String(opensAt))) return 'upcoming';
-  if (closesAt && at > new Date(String(closesAt))) return 'closed';
+  const ms = at.getTime();
+  if (opensAt && ms < toEpochMs(opensAt)) return 'upcoming';
+  if (closesAt && ms > toEpochMs(closesAt)) return 'closed';
   return 'open';
 }
 
@@ -104,14 +109,16 @@ export function createBilling(deps: { db: Db; bus: Bus; verify: Verifier; webhoo
       const benefitStart = new Date(Math.min(at.getTime(), new Date(c.starts_at).getTime()));
       const benefitEnd = new Date(Math.max(new Date(c.ends_at).getTime(), subEndsAt.getTime(), benefitStart.getTime() + 60_000));
       await q.query(
-        `INSERT INTO cohort_memberships (cohort_code, user_id, status, source, benefit_starts_at, benefit_ends_at, updated_at)
-         VALUES ($1, $2, 'active', 'plan_checkout', $3, $4, $5)
+        `INSERT INTO cohort_memberships (cohort_code, user_id, status, source, benefit_starts_at, benefit_ends_at, custom_features, updated_at)
+         VALUES ($1, $2, 'active', 'plan_checkout', $3, $4, NULL, $5)
          ON CONFLICT (cohort_code, user_id) DO UPDATE SET
            status = 'active',
            source = CASE WHEN cohort_memberships.status = 'active' THEN cohort_memberships.source ELSE 'plan_checkout' END,
+           custom_features = CASE WHEN cohort_memberships.status = 'active' AND cohort_memberships.source = 'staff_assigned' THEN cohort_memberships.custom_features ELSE NULL END,
            benefit_starts_at = LEAST(cohort_memberships.benefit_starts_at, EXCLUDED.benefit_starts_at),
            benefit_ends_at = GREATEST(cohort_memberships.benefit_ends_at, EXCLUDED.benefit_ends_at),
-           updated_at = EXCLUDED.updated_at`,
+           updated_at = EXCLUDED.updated_at
+         WHERE NOT (cohort_memberships.status = 'revoked' AND cohort_memberships.source = 'staff_assigned')`,
         [c.code, p.user_id, benefitStart, benefitEnd, at],
       );
     }
@@ -273,9 +280,20 @@ export function createBilling(deps: { db: Db; bus: Bus; verify: Verifier; webhoo
     return db.tx(async (q) => {
       const { rows: [c] } = await q.query<any>(`SELECT * FROM cohorts WHERE code = $1 AND is_active FOR UPDATE`, [code]);
       if (!c) throw notFound('cohort');
+      if (c.plan_code) {
+        await q.query(`SELECT 1 FROM plans WHERE code = $1 FOR SHARE`, [c.plan_code]);
+      }
       const status = registrationWindowStatus(c.registration_opens_at, c.registration_closes_at, at);
       if (status === 'upcoming') throw conflict('registration_not_open', 'cohort registration has not opened yet');
       if (status === 'closed') throw conflict('registration_closed', 'cohort registration deadline has passed');
+
+      const { rows: [existing] } = await q.query<any>(
+        `SELECT status, source FROM cohort_memberships WHERE cohort_code = $1 AND user_id = $2 FOR UPDATE`,
+        [code, me.userId],
+      );
+      if (existing?.status === 'revoked' && existing?.source === 'staff_assigned') {
+        throw new AppError(403, 'membership_revoked', 'staff revoked access to this cohort');
+      }
 
       if (!c.allow_free_self_enroll) {
         if (!c.plan_code) throw new AppError(403, 'invite_only', 'this cohort requires staff assignment');
@@ -299,25 +317,47 @@ export function createBilling(deps: { db: Db; bus: Bus; verify: Verifier; webhoo
 
       const benefitStart = new Date(Math.min(at.getTime(), new Date(c.starts_at).getTime()));
       const benefitEnd = new Date(Math.max(new Date(c.ends_at).getTime(), benefitStart.getTime() + 60_000));
-      await q.query(
-        `INSERT INTO cohort_memberships (cohort_code, user_id, status, source, benefit_starts_at, benefit_ends_at, updated_at)
-         VALUES ($1, $2, 'active', 'self_registered', $3, $4, $5)
+      const { rows: [saved] } = await q.query<any>(
+        `INSERT INTO cohort_memberships (cohort_code, user_id, status, source, benefit_starts_at, benefit_ends_at, custom_features, updated_at)
+         VALUES ($1, $2, 'active', 'self_registered', $3, $4, NULL, $5)
          ON CONFLICT (cohort_code, user_id) DO UPDATE SET
            status = 'active',
-           benefit_starts_at = LEAST(cohort_memberships.benefit_starts_at, EXCLUDED.benefit_starts_at),
-           benefit_ends_at = GREATEST(cohort_memberships.benefit_ends_at, EXCLUDED.benefit_ends_at),
-           updated_at = EXCLUDED.updated_at`,
+           source = CASE WHEN cohort_memberships.status = 'active' THEN cohort_memberships.source ELSE 'self_registered' END,
+           custom_features = CASE WHEN cohort_memberships.status = 'active' AND cohort_memberships.source = 'staff_assigned' THEN cohort_memberships.custom_features ELSE NULL END,
+           benefit_starts_at = CASE WHEN cohort_memberships.status = 'active' THEN LEAST(cohort_memberships.benefit_starts_at, EXCLUDED.benefit_starts_at) ELSE EXCLUDED.benefit_starts_at END,
+           benefit_ends_at = CASE WHEN cohort_memberships.status = 'active' THEN GREATEST(cohort_memberships.benefit_ends_at, EXCLUDED.benefit_ends_at) ELSE EXCLUDED.benefit_ends_at END,
+           updated_at = EXCLUDED.updated_at
+         RETURNING benefit_starts_at, benefit_ends_at`,
         [code, me.userId, benefitStart, benefitEnd, at],
       );
       const ent = await entitlements(q, me.userId);
       await emit(q, BattleTopics.entitlementChanged, me.userId, ent);
-      return { enrolled: true, cohortCode: code, benefitStartsAt: benefitStart.toISOString(), benefitEndsAt: benefitEnd.toISOString(), entitlements: ent };
+      return {
+        enrolled: true,
+        cohortCode: code,
+        benefitStartsAt: new Date(saved.benefit_starts_at).toISOString(),
+        benefitEndsAt: new Date(saved.benefit_ends_at).toISOString(),
+        entitlements: ent,
+      };
     });
   });
 
   app.get('/api/v2/billing/me', async (req) => {
     const me = user(req);
-    const ent = await entitlements(db, me.userId);
+    const at = now();
+    const ent = await db.tx(async (q) => {
+      const { rows: activated } = await q.query(
+        `UPDATE cohort_memberships SET updated_at = $2
+          WHERE user_id = $1 AND status = 'active'
+            AND benefit_starts_at <= $2 AND benefit_ends_at > $2
+            AND updated_at < benefit_starts_at
+          RETURNING id`,
+        [me.userId, at],
+      );
+      const snap = await entitlements(q, me.userId);
+      if (activated.length > 0) await emit(q, BattleTopics.entitlementChanged, me.userId, snap);
+      return snap;
+    });
     const { rows } = await db.query(`SELECT id, plan_code, provider, amount_paisa, list_price_paisa, discount_paisa, coupon_code, status, created_at
       FROM payments WHERE user_id = $1 ORDER BY created_at DESC LIMIT 20`, [me.userId]);
     const { rows: cohorts } = await db.query<any>(
@@ -425,8 +465,14 @@ export function createBilling(deps: { db: Db; bus: Bus; verify: Verifier; webhoo
   app.post('/api/v2/billing/cancel', async (req) => {
     const me = user(req); z.object({ confirm: z.literal(true) }).parse(req.body);
     return db.tx(async (q) => {
-      const { rows: cut } = await q.query(`UPDATE subscriptions SET cancelled_at = $2 WHERE user_id = $1 AND cancelled_at IS NULL AND ends_at > $2 RETURNING id`, [me.userId, now()]);
+      const at = now();
+      const { rows: cut } = await q.query(`UPDATE subscriptions SET cancelled_at = $2 WHERE user_id = $1 AND cancelled_at IS NULL AND ends_at > $2 RETURNING id`, [me.userId, at]);
       if (!cut.length) throw notFound('active subscription');
+      await q.query(
+        `UPDATE cohort_memberships SET status = 'revoked', updated_at = $2
+          WHERE user_id = $1 AND source = 'plan_checkout' AND status = 'active'`,
+        [me.userId, at],
+      );
       const ent = await entitlements(q, me.userId);
       await emit(q, BattleTopics.entitlementChanged, me.userId, ent);
       return { cancelled: cut.length, entitlements: ent };
@@ -585,6 +631,10 @@ export function createBilling(deps: { db: Db; bus: Bus; verify: Verifier; webhoo
       throw new AppError(400, 'invalid_window', 'registrationClosesAt must be after registrationOpensAt');
     }
     return db.tx(async (q) => {
+      if (b.batchCode) {
+        const { rows: [bt] } = await q.query(`SELECT 1 FROM batches WHERE code = $1`, [b.batchCode]);
+        if (!bt) throw new AppError(400, 'unknown_batch', `batch "${b.batchCode}" does not exist`);
+      }
       const { rows: [before] } = await q.query<any>(`SELECT * FROM plans WHERE code = $1 FOR UPDATE`, [code]);
       if (before && Number(before.period_days) !== b.periodDays) {
         const { rows: [open] } = await q.query(`SELECT 1 FROM payments WHERE plan_code = $1 AND status IN ('pending', 'under_review') LIMIT 1`, [code]);
@@ -631,7 +681,7 @@ export function createBilling(deps: { db: Db; bus: Bus; verify: Verifier; webhoo
               WHERE c.plan_code = $1 AND cm.status = 'active' AND cm.benefit_ends_at > $2`,
             [code, now()],
           );
-          const affected = [...new Set([...subs.map((s) => s.user_id), ...cUsers.map((c) => c.user_id)])];
+          const affected = [...new Set([...subs.map((s) => s.user_id), ...cUsers.map((c) => c.user_id)])].sort((a, b) => a.localeCompare(b));
           for (const uid of affected) await emit(q, BattleTopics.entitlementChanged, uid, await entitlements(q, uid));
         }
       }
@@ -735,7 +785,7 @@ export function createBilling(deps: { db: Db; bus: Bus; verify: Verifier; webhoo
         if (!bt) throw new AppError(400, 'unknown_batch', `batch "${b.batchCode}" does not exist`);
       }
       if (b.planCode) {
-        const { rows: [pl] } = await q.query(`SELECT 1 FROM plans WHERE code = $1`, [b.planCode]);
+        const { rows: [pl] } = await q.query(`SELECT 1 FROM plans WHERE code = $1 FOR SHARE`, [b.planCode]);
         if (!pl) throw new AppError(400, 'unknown_plan', `plan "${b.planCode}" does not exist`);
       }
       const { rows: [before] } = await q.query<any>(`SELECT * FROM cohorts WHERE code = $1 FOR UPDATE`, [code]);
@@ -780,7 +830,7 @@ export function createBilling(deps: { db: Db; bus: Bus; verify: Verifier; webhoo
       );
       if (before) {
         const { rows: members } = await q.query<{ user_id: string }>(
-          `SELECT DISTINCT user_id FROM cohort_memberships WHERE cohort_code = $1 AND status = 'active' AND benefit_ends_at > $2`,
+          `SELECT DISTINCT user_id FROM cohort_memberships WHERE cohort_code = $1 AND status = 'active' AND benefit_ends_at > $2 ORDER BY user_id`,
           [code, now()],
         );
         for (const m of members) await emit(q, BattleTopics.entitlementChanged, m.user_id, await entitlements(q, m.user_id));
@@ -793,13 +843,21 @@ export function createBilling(deps: { db: Db; bus: Bus; verify: Verifier; webhoo
   app.get('/api/v2/management/billing/cohorts/:code/members', async (req) => {
     requirePermission(req, ['billing', 'learners', 'stats'], 'finance', 'admin', 'super_admin');
     const code = CodeSlug.parse((req.params as any).code);
+    const f = z.object({
+      limit: z.coerce.number().int().min(1).max(1000).default(500),
+      offset: z.coerce.number().int().min(0).max(100_000).default(0),
+    }).parse(req.query ?? {});
+    const { rows: [{ total }] } = await db.query<any>(
+      `SELECT count(*)::int total FROM cohort_memberships WHERE cohort_code = $1`,
+      [code],
+    );
     const { rows } = await db.query(
       `SELECT cm.id, cm.cohort_code, cm.user_id, cm.status, cm.source, cm.benefit_starts_at, cm.benefit_ends_at,
               cm.custom_features, cm.assigned_by, cm.notes, cm.created_at, cm.updated_at
-         FROM cohort_memberships cm WHERE cm.cohort_code = $1 ORDER BY cm.created_at DESC LIMIT 500`,
-      [code],
+         FROM cohort_memberships cm WHERE cm.cohort_code = $1 ORDER BY cm.created_at DESC, cm.id DESC LIMIT $2 OFFSET $3`,
+      [code, f.limit, f.offset],
     );
-    return { members: rows };
+    return { members: rows, total };
   });
 
   app.post('/api/v2/management/billing/cohorts/:code/members', async (req) => {
@@ -812,7 +870,7 @@ export function createBilling(deps: { db: Db; bus: Bus; verify: Verifier; webhoo
       customFeatures: z.array(FeatureCode).max(20).optional().nullable(),
       notes: z.string().trim().max(300).optional(),
     }).parse(req.body);
-    const uniqueUsers = [...new Set(b.userIds)];
+    const uniqueUsers = [...new Set(b.userIds.map((id) => id.toLowerCase()))].sort((a, c) => a.localeCompare(c));
     const at = now();
     return db.tx(async (q) => {
       const { rows: [c] } = await q.query<any>(`SELECT * FROM cohorts WHERE code = $1 FOR UPDATE`, [code]);

@@ -627,8 +627,11 @@ export function createIdentity(deps: { db: Db; verify: Verifier; bus?: Bus; anon
             WHERE u.email_lookup = $1 AND u.status = 'active' LIMIT 1`,
           [pii.lookup(cleanEmail, 'email')],
         );
-        if (u) matches.set(u.id, { userId: u.id, displayName: u.display_name ?? null, hscBatch: u.hsc_batch ?? null, email: cleanEmail });
-        else unmatchedEmails.push(cleanEmail);
+        if (u && (!deps.verifyEmail || (await deps.verifyEmail(u.id, cleanEmail)))) {
+          matches.set(u.id, { userId: u.id, displayName: u.display_name ?? null, hscBatch: u.hsc_batch ?? null, email: cleanEmail });
+        } else {
+          unmatchedEmails.push(cleanEmail);
+        }
       }
     }
 

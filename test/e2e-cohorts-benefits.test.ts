@@ -179,16 +179,18 @@ test('batches, plans registration windows, cohorts self-enrollment, staff benefi
   // Seat cap enforcement: Learner 2 gets 409 cohort_full
   const fullReg = await call(billing.app, 'POST', '/api/v2/billing/cohorts/eng-2027-alpha/register', l2Tok, {});
   assert.equal(fullReg.status, 409);
+  assert.equal(fullReg.body.error, 'cohort_full');
 
   // Pump entitlement event to AI service and confirm learner 1 has 200 daily limit
   await pump();
   const { rows: [entAi] } = await dbs.ai.query<any>(`SELECT features FROM entitlements WHERE user_id = $1`, [LEARNER_1]);
   assert.ok(entAi?.features.includes('ai_tutor'));
 
-  // Advance past deadline -> closed registration returns 409
+  // Advance past deadline -> closed registration returns 409 registration_closed
   clock += 5_000_000;
   const closedReg = await call(billing.app, 'POST', '/api/v2/billing/cohorts/eng-2027-alpha/register', l3Tok, {});
   assert.equal(closedReg.status, 409);
+  assert.equal(closedReg.body.error, 'registration_closed');
 
   // 3. Staff resolves learners by email + hscBatch 2027 and places Learner 2 into cohort with custom benefits
   const resolved = await call(identity.app, 'POST', '/api/v2/management/learners/resolve', adminTok, {
@@ -199,7 +201,7 @@ test('batches, plans registration windows, cohorts self-enrollment, staff benefi
   assert.deepEqual(resolved.body.unmatchedEmails, ['missing@prep404.app']);
 
   const assignRes = await call(billing.app, 'POST', '/api/v2/management/billing/cohorts/eng-2027-alpha/members', adminTok, {
-    userIds: resolved.body.userIds,
+    userIds: [...resolved.body.userIds, resolved.body.userIds[0].toUpperCase()],
     customFeatures: ['ai_tutor', 'live_exams'],
     notes: 'Scholarship seat assigned by admin',
   });

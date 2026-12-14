@@ -9,23 +9,6 @@ ALTER TABLE plans
   ADD COLUMN IF NOT EXISTS benefit_notes text,
   ADD COLUMN IF NOT EXISTS updated_at timestamptz NOT NULL DEFAULT now();
 
-DO $$
-BEGIN
-  IF NOT EXISTS (
-    SELECT 1 FROM pg_constraint
-    WHERE conname = 'plans_registration_window_chk'
-      AND conrelid = 'billing.plans'::regclass
-  ) THEN
-    ALTER TABLE plans
-      ADD CONSTRAINT plans_registration_window_chk
-      CHECK (
-        registration_opens_at IS NULL
-        OR registration_closes_at IS NULL
-        OR registration_closes_at > registration_opens_at
-      );
-  END IF;
-END $$;
-
 CREATE TABLE IF NOT EXISTS batches (
   code         text PRIMARY KEY CHECK (code ~ '^[A-Za-z0-9_-]{2,40}$'),
   name         text NOT NULL CHECK (length(trim(name)) BETWEEN 2 AND 100),
@@ -44,6 +27,32 @@ INSERT INTO batches (code, name, target_year, kind, description, is_active) VALU
   ('ADMISSION_2027', 'Admission 2027', 2027, 'admission', 'Public & engineering admission candidates', true),
   ('PRIVATE_UNI_27', 'Private University 2027', 2027, 'private_university', 'NSU, BRACU, AIUB, IUB & EWU intakes', true)
 ON CONFLICT (code) DO NOTHING;
+
+DO $$
+BEGIN
+  IF NOT EXISTS (
+    SELECT 1 FROM pg_constraint
+    WHERE conname = 'plans_registration_window_chk'
+      AND conrelid = 'billing.plans'::regclass
+  ) THEN
+    ALTER TABLE plans
+      ADD CONSTRAINT plans_registration_window_chk
+      CHECK (
+        registration_opens_at IS NULL
+        OR registration_closes_at IS NULL
+        OR registration_closes_at > registration_opens_at
+      );
+  END IF;
+  IF NOT EXISTS (
+    SELECT 1 FROM pg_constraint
+    WHERE conname = 'plans_batch_code_fk'
+      AND conrelid = 'billing.plans'::regclass
+  ) THEN
+    ALTER TABLE plans
+      ADD CONSTRAINT plans_batch_code_fk
+      FOREIGN KEY (batch_code) REFERENCES billing.batches(code);
+  END IF;
+END $$;
 
 CREATE TABLE IF NOT EXISTS cohorts (
   code                    text PRIMARY KEY CHECK (code ~ '^[a-z0-9_-]{2,48}$'),
