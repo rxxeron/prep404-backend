@@ -52,7 +52,7 @@ services:
       PGPASSWORD: ${POSTGRES_PASSWORD}
       SVC_PASSWORD: ${SVC_PASSWORD:?missing in .env}
       VIEWER_PASSWORD: ${VIEWER_PASSWORD:?run deploy/lightsail/deploy.sh to add it to .env}
-  # Read-only database viewer at db.<DOMAIN> (behind Caddy). Three locks: the db_viewer role can only SELECT and its
+  # Read-only database viewer at DB_DOMAIN (behind Caddy). Three locks: the db_viewer role can only SELECT and its
   # sessions are read-only (migration 0013), pgweb runs --readonly and --lock-session, and a login (DBVIEW_USER /
   # DBVIEW_PASSWORD in .env) is required. Put Cloudflare Access in front as well.
   pgweb:
@@ -77,7 +77,7 @@ services:
     image: caddy:2-alpine
     restart: unless-stopped
     ports: ["80:80", "443:443"]
-    environment: { DOMAIN: "${DOMAIN}", DB_DOMAIN: "db.${DOMAIN}" }
+    environment: { DOMAIN: "${DOMAIN}", DB_DOMAIN: "${DB_DOMAIN:?set DB_DOMAIN in .env, e.g. db.example.com}" }
     volumes: ["./deploy/lightsail/Caddyfile:/etc/caddy/Caddyfile:ro", "caddydata:/data", "caddyconfig:/config"]
     depends_on: [gateway, pgweb]
     mem_limit: 64m

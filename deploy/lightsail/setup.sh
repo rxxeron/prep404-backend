@@ -35,6 +35,7 @@ else
 # Made by setup.sh on $(date -u +%F). BACK THIS FILE UP somewhere safe (password manager).
 # Losing PII_KEYS / PII_LOOKUP_KEY means stored emails and phone numbers can never be decrypted.
 DOMAIN=$DOMAIN
+DB_DOMAIN=db.${DOMAIN#*.}
 POSTGRES_PASSWORD=$(hex)
 SVC_PASSWORD=$(hex)
 VIEWER_PASSWORD=$(hex)

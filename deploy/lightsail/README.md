@@ -41,14 +41,14 @@ data cannot be read again.
 - Database dumps every night: `sudo crontab -e` and add
   `15 3 * * * bash /home/ubuntu/prep404-backend/deploy/lightsail/backup.sh`
 
-## 6. Database viewer (read-only, at `db.<DOMAIN>`)
+## 6. Database viewer (read-only, at `DB_DOMAIN`, e.g. `db.prep404.app`)
 A browser view of every table, like Supabase's table editor but read-only. It runs [pgweb](https://github.com/sosedoff/pgweb)
 as the `db_viewer` role (migration 0013), which can only SELECT. No edits are possible from it.
 1. **DNS:** in Cloudflare add an `A` record `db` → the static IP. Keep it **DNS only (grey cloud)** until Caddy has its
-   certificate (open `https://db.<DOMAIN>` once), then switch it to **Proxied (orange)**.
-2. **Cloudflare Access:** Zero Trust → Access → Applications → add a self-hosted app for `db.<DOMAIN>`, allowing only your email.
+   certificate (open `https://<DB_DOMAIN>` once), then switch it to **Proxied (orange)**.
+2. **Cloudflare Access:** Zero Trust → Access → Applications → add a self-hosted app for `DB_DOMAIN`, allowing only your email.
 3. **Login:** pgweb also asks for a username and password: `admin`, and the `DBVIEW_PASSWORD` line from `.env`
-   (`sudo grep ^DBVIEW_PASSWORD= .env`). `deploy.sh` adds `VIEWER_PASSWORD` and `DBVIEW_PASSWORD` to an older `.env` on its own.
+   (`sudo grep ^DBVIEW_PASSWORD= .env`). `deploy.sh` adds `VIEWER_PASSWORD`, `DBVIEW_PASSWORD` and `DB_DOMAIN` (db.<parent of DOMAIN>) to an older `.env` on its own.
 
 Emails and phone numbers show as ciphertext there: they are encrypted with `PII_KEYS`, which the viewer never has.
 
