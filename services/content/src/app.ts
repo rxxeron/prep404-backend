@@ -4,7 +4,7 @@ import { z } from 'zod';
 import { createHash } from 'node:crypto';
 import type { Db, Queryable } from '../../../packages/platform/src/db.ts';
 import { emit, audit } from '../../../packages/platform/src/events.ts';
-import { buildApp, staff, notFound, conflict, AppError, type Verifier } from '../../../packages/platform/src/http.ts';
+import { buildApp, requirePermission, notFound, conflict, AppError, type Verifier } from '../../../packages/platform/src/http.ts';
 import { ExamPublished, QuestionApproved, QuestionWithdrawn, BlueprintPublished, Topics } from '../../../packages/platform/src/contracts.ts';
 import { catalog } from './catalog.ts';
 import { contentAdmin } from './admin.ts';
@@ -27,6 +27,8 @@ const ExamIn = z.object({
   negativeMark: z.number().min(0).default(0.25), shuffleOptions: z.boolean().default(false), isPublic: z.boolean().default(false),
   questionIds: z.array(z.string().uuid()).min(1).max(300).optional(),
   blueprintCode: z.string().regex(/^[a-z0-9][a-z0-9_-]{1,62}$/).optional(),     // dynamic paper: drawn per learner
+  topicIds: z.array(z.number().int().positive()).min(1).max(100).optional(),    // curated topics paper
+  questionCount: z.number().int().min(1).max(300).optional(),
 });
 
 const normalise = (s: string) => s.normalize('NFKC').replace(/\s+/g, ' ').trim().toLowerCase();
@@ -81,7 +83,7 @@ export function createContent(deps: { db: Db; verify: Verifier; now?: () => Date
   catalog(app, { db }); contentAdmin(app, { db });
 
   app.post('/api/v2/management/questions', async (req, reply) => {
-    const me = staff(req, 'content_lead', 'question_setter'); const q = QuestionIn.parse(req.body);
+    const me = requirePermission(req, 'questions', 'content_lead', 'question_setter'); const q = QuestionIn.parse(req.body);
     const hash = contentHash(q);
     const id = await db.tx(async (t) => {
       const { rows } = await t.query<{ id: string }>(
@@ -116,7 +118,7 @@ export function createContent(deps: { db: Db; verify: Verifier; now?: () => Date
 
   // ---------- question review queue, detail and edit (staff) ----------
   app.get('/api/v2/management/questions/review-queue', async (req) => {
-    staff(req, ...CONTENT_ROLES);
+    requirePermission(req, 'questions', ...CONTENT_ROLES);
     const f = z.object({ status: z.enum(['draft', 'in_review', 'rejected']).default('in_review'), topicId: z.coerce.number().int().optional(),
       limit: z.coerce.number().int().min(1).max(100).default(25), after: z.string().optional() }).parse(req.query);
     const [afterAt, afterId] = f.after ? Buffer.from(f.after, 'base64url').toString().split('|') : [null, null];
@@ -130,7 +132,7 @@ export function createContent(deps: { db: Db; verify: Verifier; now?: () => Date
   });
 
   app.get('/api/v2/management/questions/:id', async (req) => {
-    staff(req, ...CONTENT_ROLES); const { id } = z.object({ id: z.string().uuid() }).parse(req.params);
+    requirePermission(req, 'questions', ...CONTENT_ROLES); const { id } = z.object({ id: z.string().uuid() }).parse(req.params);
     const { rows: [q] } = await db.query<any>(`${QUESTION_DETAIL} WHERE q.id = $1`, [id]);
     if (!q) throw notFound('question');
     const { rows: reviews } = await db.query(`SELECT reviewer_id, decision, note, at FROM question_reviews WHERE question_id = $1 ORDER BY at DESC LIMIT 20`, [id]);
@@ -141,7 +143,7 @@ export function createContent(deps: { db: Db; verify: Verifier; now?: () => Date
   /** Edit saves the old version to question_revisions, bumps the version and sends the question back to review.
    *  A question in a scheduled or live exam is locked: its paper was already sent to assessment. */
   app.put('/api/v2/management/questions/:id', async (req) => {
-    const me = staff(req, 'content_lead', 'question_setter'); const { id } = z.object({ id: z.string().uuid() }).parse(req.params);
+    const me = requirePermission(req, 'questions', 'content_lead', 'question_setter'); const { id } = z.object({ id: z.string().uuid() }).parse(req.params);
     const q = QuestionIn.extend({ note: z.string().max(500).optional() }).parse(req.body);
     return db.tx(async (t) => {
       const { rows: [cur] } = await t.query<any>(`${QUESTION_DETAIL} WHERE q.id = $1 FOR UPDATE OF q`, [id]);
@@ -167,7 +169,7 @@ export function createContent(deps: { db: Db; verify: Verifier; now?: () => Date
   /** Re-sends approved questions to the practice bank: a backfill after a v1 import, or to rebuild assessment's copy.
    *  Batched by id so a large bank is sent over several calls; consumers ignore versions they already hold. */
   app.post('/api/v2/management/questions/republish', async (req) => {
-    staff(req, 'content_lead');
+    requirePermission(req, 'questions', 'content_lead');
     const b = z.object({ after: z.string().uuid().optional(), limit: z.number().int().min(1).max(2_000).default(500) }).parse(req.body ?? {});
     return db.tx(async (t) => {
       const { rows } = await t.query<{ id: string }>(`SELECT id FROM questions WHERE status = 'approved' AND approved_version IS NOT NULL
@@ -180,19 +182,31 @@ export function createContent(deps: { db: Db; verify: Verifier; now?: () => Date
   // ---------- blueprints: paper layouts per unit (battle formats, dynamic papers) ----------
   const MAX_PAPER = 300;                               // assessment's limit on one paper (exam_projection.item_count)
   const items_over = (r: { rows: { n: number }[] }) => r.rows[0].n > MAX_PAPER;
-  const BlueprintIn = z.object({ name: z.string().min(2).max(120), institutionCode: z.string().max(20).nullish(), unitCode: z.string().max(20).nullish(),
+  const BlueprintIn = z.object({
+    name: z.string().min(2).max(120),
+    institutionCode: z.string().max(20).nullish(),
+    unitCode: z.string().max(20).nullish(),
+    description: z.string().trim().max(1_000).nullish(),
+    semester: z.string().trim().max(40).nullish(),
+    requirements: z.record(z.unknown()).default({}),
+    questionTypes: z.array(z.object({
+      type: z.string().trim().min(1).max(40),
+      count: z.number().int().min(0).max(300).optional(),
+      marks: z.number().min(0).max(500).optional(),
+    })).max(12).default([]),
     sections: z.array(z.object({ subjectCode: z.string().min(1).max(40), count: z.number().int().min(1).max(100) })).min(1).max(12)
       .refine((xs) => new Set(xs.map((x) => x.subjectCode)).size === xs.length, 'each subject once')
       .refine((xs) => xs.reduce((n, x) => n + x.count, 0) <= MAX_PAPER, `a paper has at most ${MAX_PAPER} questions`),
-    isActive: z.boolean().default(true) });
-  const BLUEPRINT_SELECT = `SELECT b.code, b.name, b.unit_id, b.is_active, b.version, b.updated_by, b.updated_at, i.code institution_code, u.code unit_code,
+    isActive: z.boolean().default(true),
+  });
+  const BLUEPRINT_SELECT = `SELECT b.code, b.name, b.description, b.semester, b.requirements, b.question_types, b.unit_id, b.is_active, b.version, b.updated_by, b.updated_at, i.code institution_code, u.code unit_code,
       (SELECT json_agg(json_build_object('subjectCode', s.code, 'count', x.count) ORDER BY x.position) FROM blueprint_sections x JOIN subjects s ON s.id = x.subject_id
         WHERE x.blueprint_code = b.code) sections
     FROM blueprints b LEFT JOIN admission_units u ON u.id = b.unit_id LEFT JOIN institutions i ON i.id = u.institution_id`;
   const parseSections = (v: any) => (typeof v === 'string' ? JSON.parse(v) : v ?? []) as { subjectCode: string; count: number }[];
 
   app.get('/api/v2/management/blueprints', async (req) => {
-    staff(req, ...CONTENT_ROLES, 'admin');
+    requirePermission(req, ['blueprints', 'exams', 'stats'], ...CONTENT_ROLES, 'admin');
     const { rows } = await db.query<any>(`SELECT x.*, (SELECT json_object_agg(s.code, (SELECT count(*)::int FROM questions q JOIN topics tp ON tp.id = q.topic_id
         JOIN chapters c ON c.id = tp.chapter_id WHERE c.subject_id = s.id AND q.approved_version IS NOT NULL))
         FROM blueprint_sections bs JOIN subjects s ON s.id = bs.subject_id WHERE bs.blueprint_code = x.code) approved_by_subject
@@ -201,7 +215,7 @@ export function createContent(deps: { db: Db; verify: Verifier; now?: () => Date
   });
 
   app.put('/api/v2/management/blueprints/:code', async (req) => {
-    const me = staff(req, 'content_lead', 'admin');
+    const me = requirePermission(req, 'blueprints', 'content_lead', 'admin');
     const { code } = z.object({ code: z.string().regex(/^[a-z0-9][a-z0-9_-]{1,62}$/) }).parse(req.params);
     const b = BlueprintIn.parse(req.body);
     return db.tx(async (t) => {
@@ -215,9 +229,11 @@ export function createContent(deps: { db: Db; verify: Verifier; now?: () => Date
         if (!u) throw new AppError(400, 'unknown_unit', 'no such admission unit in the catalog; add it first');
         unitId = u.id;
       }
-      await t.query(`INSERT INTO blueprints (code, name, unit_id, is_active, updated_by) VALUES ($1,$2,$3,$4,$5)
-        ON CONFLICT (code) DO UPDATE SET name = EXCLUDED.name, unit_id = EXCLUDED.unit_id, is_active = EXCLUDED.is_active,
-          updated_by = EXCLUDED.updated_by, version = blueprints.version + 1, updated_at = now()`, [code, b.name, unitId, b.isActive, me.userId]);
+      await t.query(`INSERT INTO blueprints (code, name, description, semester, requirements, question_types, unit_id, is_active, updated_by) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9)
+        ON CONFLICT (code) DO UPDATE SET name = EXCLUDED.name, description = EXCLUDED.description, semester = EXCLUDED.semester,
+          requirements = EXCLUDED.requirements, question_types = EXCLUDED.question_types, unit_id = EXCLUDED.unit_id,
+          is_active = EXCLUDED.is_active, updated_by = EXCLUDED.updated_by, version = blueprints.version + 1, updated_at = now()`,
+        [code, b.name, b.description ?? null, b.semester ?? null, JSON.stringify(b.requirements), JSON.stringify(b.questionTypes), unitId, b.isActive, me.userId]);
       await t.query(`DELETE FROM blueprint_sections WHERE blueprint_code = $1`, [code]);
       for (const [i, x] of b.sections.entries())
         await t.query(`INSERT INTO blueprint_sections VALUES ($1, $2, $3, $4)`, [code, i + 1, known.find((k) => k.code === x.subjectCode)!.id, x.count]);
@@ -230,7 +246,7 @@ export function createContent(deps: { db: Db; verify: Verifier; now?: () => Date
   });
 
   app.post('/api/v2/management/questions/:id/review', async (req) => {
-    const me = staff(req, 'content_lead', 'reviewer'); const { id } = req.params as { id: string };
+    const me = requirePermission(req, 'questions', 'content_lead', 'reviewer'); const { id } = req.params as { id: string };
     // the reviewer names the version they read; a save in between makes this a conflict, not an approval of unseen text
     const b = z.object({ decision: z.enum(['approve', 'reject', 'request_changes']), version: z.number().int().min(1),
       note: z.string().max(2_000).optional() }).parse(req.body);
@@ -248,18 +264,32 @@ export function createContent(deps: { db: Db; verify: Verifier; now?: () => Date
   });
 
   app.post('/api/v2/management/exams', async (req, reply) => {
-    const me = staff(req, 'content_lead', 'admin'); const e = ExamIn.parse(req.body);
-    if (Boolean(e.questionIds) === Boolean(e.blueprintCode)) throw new AppError(400, 'paper_source', 'give either questionIds (fixed paper) or blueprintCode (dynamic paper)');
+    const me = requirePermission(req, 'exams', 'content_lead', 'admin'); const e = ExamIn.parse(req.body);
+    const sources = [Boolean(e.questionIds), Boolean(e.blueprintCode), Boolean(e.topicIds)].filter(Boolean).length;
+    if (sources !== 1) throw new AppError(400, 'paper_source', 'give exactly one of questionIds (fixed paper), blueprintCode (dynamic paper), or topicIds (curated topics)');
     if (new Date(e.closesAt) <= new Date(e.opensAt)) throw new AppError(400, 'invalid_window', 'closesAt must be after opensAt');
     const id = await db.tx(async (t) => {
+      let pickedIds = e.questionIds ?? [];
+      if (e.topicIds) {
+        const want = e.questionCount ?? 30;
+        const { rows: pool } = await t.query<{ id: string }>(
+          `SELECT id FROM questions WHERE topic_id = ANY($1::int[]) AND status = 'approved' AND kind = 'mcq' AND approved_version IS NOT NULL ORDER BY random() LIMIT $2`,
+          [e.topicIds, want],
+        );
+        if (!pool.length) throw conflict('not_enough_questions', 'no approved MCQ questions found for the curated topics');
+        if (e.questionCount && pool.length < e.questionCount) {
+          throw conflict('not_enough_questions', `requested ${e.questionCount} approved questions in curated topics, found ${pool.length}`);
+        }
+        pickedIds = pool.map((r) => r.id);
+      }
       const { rows } = await t.query<{ id: string }>(
         `INSERT INTO exams (slug, title, category_slug, institution_code, unit_code, opens_at, closes_at, duration_sec,
-           marks_per_correct, negative_mark, shuffle_options, created_by, is_public, blueprint_code)
-         VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14) RETURNING id`,
+           marks_per_correct, negative_mark, shuffle_options, created_by, is_public, blueprint_code, curated_topic_ids)
+         VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15) RETURNING id`,
         [e.slug, e.title, e.categorySlug, e.institutionCode ?? null, e.unitCode ?? null, e.opensAt, e.closesAt, e.durationSec,
-         e.marksPerCorrect, e.negativeMark, e.shuffleOptions, me.userId, e.isPublic, e.blueprintCode ?? null]);
+         e.marksPerCorrect, e.negativeMark, e.shuffleOptions, me.userId, e.isPublic, e.blueprintCode ?? null, e.topicIds ?? []]);
       await t.query(`INSERT INTO exam_sections VALUES ($1, 1, 'All')`, [rows[0].id]);
-      for (const [i, qid] of (e.questionIds ?? []).entries()) await t.query(`INSERT INTO exam_items (exam_id, position, section_pos, question_id) VALUES ($1, $2, 1, $3)`, [rows[0].id, i + 1, qid]);
+      for (const [i, qid] of pickedIds.entries()) await t.query(`INSERT INTO exam_items (exam_id, position, section_pos, question_id) VALUES ($1, $2, 1, $3)`, [rows[0].id, i + 1, qid]);
       return rows[0].id;
     });
     return reply.status(201).send({ id, status: 'draft' });
@@ -317,14 +347,14 @@ export function createContent(deps: { db: Db; verify: Verifier; now?: () => Date
   }
 
   app.post('/api/v2/management/exams/:id/publish', async (req) => {
-    staff(req, 'content_lead', 'admin'); const { id } = req.params as { id: string };
+    requirePermission(req, 'exams', 'content_lead', 'admin'); const { id } = req.params as { id: string };
     return db.tx((t) => publishExam(t, id, { statuses: ['draft', 'scheduled'] }));
   });
 
   /** Move an exam's window. Once it has opened, only the close time can change, and never to the past. In-progress
    *  attempts keep the deadline they started with. */
   app.post('/api/v2/management/exams/:id/reschedule', async (req) => {
-    const me = staff(req, 'content_lead', 'admin'); const { id } = z.object({ id: z.string().uuid() }).parse(req.params);
+    const me = requirePermission(req, 'exams', 'content_lead', 'admin'); const { id } = z.object({ id: z.string().uuid() }).parse(req.params);
     const b = z.object({ opensAt: z.string().datetime({ offset: true }), closesAt: z.string().datetime({ offset: true }), reason: z.string().trim().min(3).max(500) }).parse(req.body);
     const opens = new Date(b.opensAt), closes = new Date(b.closesAt);
     if (closes <= opens) throw new AppError(400, 'bad_window', 'closesAt must be after opensAt');
@@ -346,7 +376,7 @@ export function createContent(deps: { db: Db; verify: Verifier; now?: () => Date
   // ---------- exam incidents (leaks, wrong keys, outages) ----------
   const CONTACT = /(\+?88)?01[3-9]\d{8}|[\w.+-]+@[\w-]+\.[\w.]+/;
   app.post('/api/v2/management/exams/:id/incidents', async (req, reply) => {
-    const me = staff(req, 'content_lead', 'admin', 'support'); const { id } = z.object({ id: z.string().uuid() }).parse(req.params);
+    const me = requirePermission(req, ['audit', 'exams', 'support'], 'content_lead', 'admin', 'support'); const { id } = z.object({ id: z.string().uuid() }).parse(req.params);
     const b = z.object({ kind: z.enum(['leak', 'wrong_key', 'outage', 'cheating', 'other']), severity: z.enum(['low', 'medium', 'high']),
       description: z.string().trim().min(3).max(2000) }).parse(req.body);
     const i = await db.tx(async (t) => {
@@ -359,7 +389,7 @@ export function createContent(deps: { db: Db; verify: Verifier; now?: () => Date
     return reply.status(201).send(i);                 // only after the commit
   });
   app.get('/api/v2/management/exam-incidents', async (req) => {
-    staff(req, 'content_lead', 'admin', 'support', 'analyst');
+    requirePermission(req, ['audit', 'exams', 'stats', 'support'], 'content_lead', 'admin', 'support', 'analyst');
     const f = z.object({ status: z.enum(['all', 'open', 'acknowledged', 'resolved']).default('all'), examId: z.string().uuid().optional(),
       limit: z.coerce.number().int().min(1).max(200).default(50) }).parse(req.query);
     const { rows } = await db.query(`SELECT i.*, e.slug exam_slug, e.title exam_title FROM exam_incidents i JOIN exams e ON e.id = i.exam_id
@@ -367,7 +397,7 @@ export function createContent(deps: { db: Db; verify: Verifier; now?: () => Date
     return { items: rows };
   });
   app.post('/api/v2/management/exam-incidents/:id/status', async (req) => {
-    const me = staff(req, 'content_lead', 'admin', 'support'); const { id } = z.object({ id: z.coerce.number().int().positive() }).parse(req.params);
+    const me = requirePermission(req, ['audit', 'exams', 'support'], 'content_lead', 'admin', 'support'); const { id } = z.object({ id: z.coerce.number().int().positive() }).parse(req.params);
     const b = z.object({ status: z.enum(['acknowledged', 'resolved']),
       note: z.string().trim().min(3).max(1000).refine((v) => !CONTACT.test(v), 'do not include phone numbers or email addresses') }).parse(req.body);
     return db.tx(async (t) => {
@@ -381,7 +411,7 @@ export function createContent(deps: { db: Db; verify: Verifier; now?: () => Date
 
   /** Question-bank coverage: approved MCQs per topic, and how many full papers each blueprint can make today. */
   app.get('/api/v2/management/coverage', async (req) => {
-    staff(req, ...CONTENT_ROLES, 'admin', 'analyst');
+    requirePermission(req, ['stats', 'exams', 'blueprints', 'questions'], ...CONTENT_ROLES, 'admin', 'analyst');
     const { rows: topics } = await db.query<any>(`SELECT s.code subject_code, c.code chapter_code, t.id topic_id, t.code topic_code, t.name topic_name,
         count(q.id) FILTER (WHERE q.status = 'approved')::int approved, count(q.id) FILTER (WHERE q.status = 'in_review')::int in_review,
         count(q.id) FILTER (WHERE q.status = 'approved' AND q.difficulty = 'easy')::int easy,
@@ -402,7 +432,7 @@ export function createContent(deps: { db: Db; verify: Verifier; now?: () => Date
   });
 
   app.post('/api/v2/management/exams/:id/cancel', async (req) => {
-    staff(req, 'content_lead', 'admin'); const { id } = req.params as { id: string };
+    requirePermission(req, 'exams', 'content_lead', 'admin'); const { id } = req.params as { id: string };
     const { reason } = z.object({ reason: z.string().min(3).max(500) }).parse(req.body);
     return db.tx(async (t) => {
       const { rows } = await t.query<any>(`UPDATE exams SET status = 'cancelled' WHERE id = $1 AND status IN ('scheduled', 'live') RETURNING id, version`, [id]);

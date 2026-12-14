@@ -12,8 +12,61 @@ export const conflict = (code: string, msg: string) => new AppError(409, code, m
 export const forbidden = (msg = 'forbidden') => new AppError(403, 'forbidden', msg);
 
 export type StaffRole = 'super_admin' | 'admin' | 'content_lead' | 'question_setter' | 'reviewer' | 'support' | 'finance' | 'analyst';
+
+export const STAFF_PERMISSIONS = [
+  'questions',
+  'blueprints',
+  'exams',
+  'stats',
+  'classrooms',
+  'learners',
+  'support',
+  'billing',
+  'audit',
+  'staff_admin',
+] as const;
+export type StaffPermission = (typeof STAFF_PERMISSIONS)[number];
+
+const VALID_PERMISSIONS = new Set<string>(STAFF_PERMISSIONS);
+
+export const DEFAULT_ROLE_PERMISSIONS: Record<StaffRole, readonly StaffPermission[]> = {
+  super_admin: STAFF_PERMISSIONS,
+  admin: ['questions', 'blueprints', 'exams', 'stats', 'classrooms', 'learners', 'support', 'billing', 'audit'],
+  content_lead: ['questions', 'blueprints', 'exams', 'stats', 'learners'],
+  question_setter: ['questions'],
+  reviewer: ['questions', 'stats'],
+  support: ['support', 'learners', 'billing', 'stats'],
+  finance: ['billing', 'support', 'stats'],
+  analyst: ['stats', 'blueprints', 'exams', 'learners'],
+};
+
+export function normalizePermissions(raw: unknown): StaffPermission[] | null {
+  if (!Array.isArray(raw)) return null;
+  const out: StaffPermission[] = [];
+  for (const item of raw) {
+    if (typeof item === 'string' && VALID_PERMISSIONS.has(item) && !out.includes(item as StaffPermission)) {
+      out.push(item as StaffPermission);
+    }
+  }
+  return out;
+}
+
+export function resolveStaffPermissions(role: StaffRole | null, custom?: readonly StaffPermission[] | null): StaffPermission[] {
+  if (!role) return [];
+  if (role === 'super_admin') return [...STAFF_PERMISSIONS];
+  if (custom) return [...new Set(custom)];
+  return [...(DEFAULT_ROLE_PERMISSIONS[role] ?? [])];
+}
+
 /** isGuest: a Supabase anonymous user ("Explore as guest"). Same user id after the guest links an email or phone. */
-export interface Principal { userId: string; staffRole: StaffRole | null; isGuest?: boolean; staffVersion?: number }
+export interface Principal {
+  userId: string;
+  staffRole: StaffRole | null;
+  staffPermissions?: StaffPermission[];
+  hasExplicitPermissions?: boolean;
+  isGuest?: boolean;
+  staffVersion?: number;
+}
 
 export type Verifier = (token: string) => Promise<Principal>;
 
@@ -41,10 +94,16 @@ export function staffChecked(verify: Verifier, get: (key: string) => Promise<str
   return async (token) => {
     const p = await verify(token);
     if (!p.staffRole) return p;
-    let cur: { v: number; active: boolean } | null = null;
+    let cur: { v: number; active: boolean; permissions?: unknown } | null = null;
     try { const raw = await get(`staff:${p.userId}`); cur = raw ? JSON.parse(raw) : null; } catch { cur = null; }
     const ok = !!cur && cur.active && p.staffVersion !== undefined && p.staffVersion >= cur.v;
-    return ok ? p : { ...p, staffRole: null };
+    if (!cur || !ok) return { ...p, staffRole: null, staffPermissions: [], hasExplicitPermissions: false };
+    const custom = normalizePermissions(cur.permissions);
+    return {
+      ...p,
+      hasExplicitPermissions: custom !== null,
+      staffPermissions: resolveStaffPermissions(p.staffRole, custom),
+    };
   };
 }
 
@@ -94,5 +153,26 @@ export function staff(req: FastifyRequest, ...roles: StaffRole[]): Principal {
   const p = user(req);
   if (!p.staffRole || (p.staffRole !== 'super_admin' && !roles.includes(p.staffRole))) throw forbidden('staff role required');
   return p;
+}
+
+/** Authorizes super_admin, any active staff explicitly granted `permission` (or listed `permissions`),
+ *  or legacy role defaults when explicit per-user permissions have not overridden the member's access. */
+export function requirePermission(req: FastifyRequest, permissions: StaffPermission | readonly StaffPermission[], ...roles: StaffRole[]): Principal {
+  const p = user(req);
+  if (!p.staffRole) throw forbidden('staff role required');
+  if (p.staffRole === 'super_admin') return p;
+  const required = Array.isArray(permissions) ? permissions : [permissions];
+  if (p.hasExplicitPermissions) {
+    const granted = p.staffPermissions ?? [];
+    if (required.some((perm) => granted.includes(perm))) return p;
+    throw forbidden('required staff permission missing');
+  }
+  if (roles.length > 0) {
+    if (roles.includes(p.staffRole)) return p;
+    throw forbidden('staff role required');
+  }
+  const defaultPerms = DEFAULT_ROLE_PERMISSIONS[p.staffRole] ?? [];
+  if (required.some((perm) => defaultPerms.includes(perm))) return p;
+  throw forbidden('staff permission required');
 }
 export const parse = <S extends ZodTypeAny>(schema: S, v: unknown): z.infer<S> => schema.parse(v);

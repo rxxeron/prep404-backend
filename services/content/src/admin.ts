@@ -4,7 +4,7 @@ import { z } from 'zod';
 import type { FastifyInstance } from 'fastify';
 import type { Db } from '../../../packages/platform/src/db.ts';
 import { audit } from '../../../packages/platform/src/events.ts';
-import { staff, notFound, conflict, AppError } from '../../../packages/platform/src/http.ts';
+import { requirePermission, notFound, conflict, AppError } from '../../../packages/platform/src/http.ts';
 
 const CONTENT_ROLES = ['content_lead', 'question_setter', 'reviewer'] as const;
 const EXAM_ROLES = ['content_lead', 'admin'] as const;
@@ -33,7 +33,7 @@ export function contentAdmin(app: FastifyInstance, deps: { db: Db }) {
 
   /** Headline numbers for the admin home: the bank, the calendar and each subject's live questions. */
   app.get('/api/v2/management/content-stats', async (req) => {
-    staff(req, 'content_lead', 'admin', 'question_setter', 'reviewer', 'support', 'analyst');
+    requirePermission(req, ['stats', 'questions', 'blueprints', 'exams'], 'content_lead', 'admin', 'question_setter', 'reviewer', 'support', 'analyst');
     const at = new Date();
     const { rows: [t] } = await db.query<any>(`SELECT count(*)::int total_questions,
         count(*) FILTER (WHERE approved_version IS NOT NULL AND status <> 'retired')::int live_questions,
@@ -50,7 +50,7 @@ export function contentAdmin(app: FastifyInstance, deps: { db: Db }) {
   });
 
   app.get('/api/v2/management/questions', async (req) => {
-    staff(req, ...CONTENT_ROLES, 'admin');
+    requirePermission(req, 'questions', ...CONTENT_ROLES, 'admin');
     const f = BankQuery.parse(req.query);
     const where = `($1::int IS NULL OR s.id = $1) AND ($2::int IS NULL OR q.topic_id = $2) AND ($3::text IS NULL OR q.difficulty::text = $3)
       AND ($4::text IS NULL OR q.status::text = $4) AND ($5::text IS NULL OR q.stem ILIKE $5)`;
@@ -68,7 +68,7 @@ export function contentAdmin(app: FastifyInstance, deps: { db: Db }) {
   });
 
   app.get('/api/v2/management/exams', async (req) => {
-    staff(req, ...EXAM_ROLES, 'support', 'analyst');
+    requirePermission(req, ['exams', 'stats'], ...EXAM_ROLES, 'support', 'analyst');
     const f = z.object({ status: z.enum(['draft', 'scheduled', 'live', 'closed', 'cancelled']).optional(),
       limit: z.coerce.number().int().min(1).max(200).default(50), offset: z.coerce.number().int().min(0).default(0) }).parse(req.query);
     const { rows } = await db.query(`SELECT * FROM (
@@ -88,7 +88,7 @@ export function contentAdmin(app: FastifyInstance, deps: { db: Db }) {
   });
 
   app.get('/api/v2/management/exams/:id', async (req) => {
-    staff(req, ...EXAM_ROLES, 'support', 'analyst'); const { id } = uuid.parse(req.params);
+    requirePermission(req, ['exams', 'stats'], ...EXAM_ROLES, 'support', 'analyst'); const { id } = uuid.parse(req.params);
     const { rows: [exam] } = await db.query<any>(`SELECT * FROM exams WHERE id = $1`, [id]);
     if (!exam) throw notFound('exam');
     const { rows: questions } = await db.query(`SELECT i.position, i.version pinned_version, q.id, q.stem, q.difficulty, q.status, q.approved_version,
@@ -100,7 +100,7 @@ export function contentAdmin(app: FastifyInstance, deps: { db: Db }) {
 
   /** Only a draft changes here. A scheduled exam changes through reschedule, so learners never see a paper move under them. */
   app.put('/api/v2/management/exams/:id', async (req) => {
-    const me = staff(req, ...EXAM_ROLES); const { id } = uuid.parse(req.params); const b = ExamEdit.parse(req.body);
+    const me = requirePermission(req, 'exams', ...EXAM_ROLES); const { id } = uuid.parse(req.params); const b = ExamEdit.parse(req.body);
     return db.tx(async (t) => {
       const { rows: [ex] } = await t.query<any>(`SELECT status, blueprint_code, opens_at, closes_at FROM exams WHERE id = $1 FOR UPDATE`, [id]);
       if (!ex) throw notFound('exam');
@@ -125,14 +125,14 @@ export function contentAdmin(app: FastifyInstance, deps: { db: Db }) {
 
   // ---------- catalog management: everything, including inactive rows ----------
   app.get('/api/v2/management/catalog/institutions', async (req) => {
-    staff(req, ...CATALOG_ROLES);
+    requirePermission(req, ['blueprints', 'exams'], ...CATALOG_ROLES);
     const { rows } = await db.query(`SELECT i.id, i.code, i.name, i.kind, i.website, i.admission_url, i.campus, i.logo_url, i.is_active, i.updated_at,
         coalesce((SELECT json_agg(json_build_object('id', u.id, 'code', u.code, 'name', u.name, 'examFormat', u.exam_format, 'examDate', u.exam_date,
           'examDateSource', u.exam_date_source, 'isActive', u.is_active) ORDER BY u.code) FROM admission_units u WHERE u.institution_id = i.id), '[]') units,
         coalesce((SELECT json_agg(json_build_object('id', p.id, 'slug', p.slug, 'name', p.name, 'degree', p.degree, 'track', p.track,
           'durationYears', p.duration_years, 'totalCredits', p.total_credits, 'isActive', p.is_active) ORDER BY p.name) FROM programs p WHERE p.institution_id = i.id), '[]') programs,
-        coalesce((SELECT json_agg(json_build_object('id', c.id, 'label', c.label, 'applicationsOpen', c.applications_open, 'applicationsClose', c.applications_close,
-          'examDate', c.exam_date, 'applicationFeePaisa', c.application_fee_paisa, 'sourceUrl', c.source_url) ORDER BY c.label)
+        coalesce((SELECT json_agg(json_build_object('id', c.id, 'label', c.label, 'semester', c.semester, 'applicationsOpen', c.applications_open, 'applicationsClose', c.applications_close,
+          'examDate', c.exam_date, 'applicationFeePaisa', c.application_fee_paisa, 'sourceUrl', c.source_url, 'requirements', c.requirements, 'questionTypes', c.question_types) ORDER BY c.label)
           FROM admission_cycles c WHERE c.institution_id = i.id), '[]') cycles
       FROM institutions i ORDER BY i.name`);
     return { institutions: rows };
@@ -141,7 +141,7 @@ export function contentAdmin(app: FastifyInstance, deps: { db: Db }) {
   /** Units and programs are switched off (PUT with isActive: false), never deleted: targets and exams point at them.
    *  A cycle holds only dates, so it can be removed. */
   app.delete('/api/v2/management/catalog/institutions/:code/cycles/:label', async (req) => {
-    const me = staff(req, ...CATALOG_ROLES);
+    const me = requirePermission(req, 'blueprints', ...CATALOG_ROLES);
     const { code, label } = z.object({ code: z.string(), label: z.string().min(1).max(40) }).parse(req.params);
     return db.tx(async (t) => {
       const { rows: [c] } = await t.query<any>(`DELETE FROM admission_cycles c USING institutions i
