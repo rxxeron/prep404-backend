@@ -619,19 +619,40 @@ export function createIdentity(deps: { db: Db; verify: Verifier; bus?: Bus; anon
     const unmatchedEmails: string[] = [];
 
     if (b.emails?.length) {
-      for (const rawEmail of b.emails) {
-        const cleanEmail = rawEmail.trim().toLowerCase();
-        const { rows: [u] } = await db.query<any>(
-          `SELECT u.id, p.display_name, p.hsc_batch
-             FROM users u LEFT JOIN profiles p ON p.user_id = u.id
-            WHERE u.email_lookup = $1 AND u.status = 'active' LIMIT 1`,
-          [pii.lookup(cleanEmail, 'email')],
-        );
-        if (u && (!deps.verifyEmail || (await deps.verifyEmail(u.id, cleanEmail)))) {
-          matches.set(u.id, { userId: u.id, displayName: u.display_name ?? null, hscBatch: u.hsc_batch ?? null, email: cleanEmail });
-        } else {
-          unmatchedEmails.push(cleanEmail);
-        }
+      const normalizedEmails = [...new Set(b.emails.map((e) => e.trim().toLowerCase()))];
+      const lookMap = new Map<string, string>();
+      const lookups: Buffer[] = [];
+      for (const em of normalizedEmails) {
+        const lk = pii.lookup(em, 'email');
+        if (!lk) continue;
+        lookMap.set(lk.toString('hex'), em);
+        lookups.push(lk);
+      }
+      const { rows } = lookups.length
+        ? await db.query<any>(
+            `SELECT u.id, u.email_lookup, p.display_name, p.hsc_batch
+               FROM users u LEFT JOIN profiles p ON p.user_id = u.id
+              WHERE u.email_lookup = ANY($1::bytea[]) AND u.status = 'active'`,
+            [lookups],
+          )
+        : { rows: [] };
+      const foundByEmail = new Map<string, { userId: string; displayName: string | null; hscBatch: number | null; email: string }>();
+      for (const u of rows) {
+        if (!u.email_lookup) continue;
+        const em = lookMap.get(Buffer.from(u.email_lookup).toString('hex'));
+        if (em) foundByEmail.set(em, { userId: u.id, displayName: u.display_name ?? null, hscBatch: u.hsc_batch ?? null, email: em });
+      }
+      const verifiedResults = await Promise.all(
+        normalizedEmails.map(async (em) => {
+          const hit = foundByEmail.get(em);
+          if (!hit) return { em, hit: null };
+          if (deps.verifyEmail && !(await deps.verifyEmail(hit.userId, em))) return { em, hit: null };
+          return { em, hit };
+        }),
+      );
+      for (const { em, hit } of verifiedResults) {
+        if (hit) matches.set(hit.userId, hit);
+        else unmatchedEmails.push(em);
       }
     }
 
