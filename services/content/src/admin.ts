@@ -88,7 +88,7 @@ export function contentAdmin(app: FastifyInstance, deps: { db: Db }) {
   });
 
   app.get('/api/v2/management/exams/:id', async (req) => {
-    requirePermission(req, ['exams', 'stats'], ...EXAM_ROLES, 'support', 'analyst'); const { id } = uuid.parse(req.params);
+    requirePermission(req, ['exams', 'questions'], ...EXAM_ROLES); const { id } = uuid.parse(req.params);
     const { rows: [exam] } = await db.query<any>(`SELECT * FROM exams WHERE id = $1`, [id]);
     if (!exam) throw notFound('exam');
     const { rows: questions } = await db.query(`SELECT i.position, i.version pinned_version, q.id, q.stem, q.difficulty, q.status, q.approved_version,

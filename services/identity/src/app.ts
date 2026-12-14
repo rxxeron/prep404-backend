@@ -65,11 +65,23 @@ export function createIdentity(deps: { db: Db; verify: Verifier; bus?: Bus; anon
   /** Confirms the user's auth-provider email is verified before granting a staff role by email. */
   verifyEmail?: (userId: string, email: string) => Promise<boolean>;
   /** Redis: `staff:<userId>` is what every service checks a staff token against (see staffChecked). */
-  kv?: Pick<KV, 'set'> }) {
+  kv?: Pick<KV, 'set'> & Partial<Pick<KV, 'get'>> }) {
   const { db } = deps;
-  /** Publish the current staff state for revocation checks. Written after commit; also rebuilt by syncStaffState(). */
+  /** Publish the current staff state for revocation checks. Ignore older versions if a newer token_version is already in Redis. */
   const publishStaff = async (userId: string, v: number, active: boolean, permissions?: StaffPermission[] | null) => {
-    await deps.kv?.set(`staff:${userId}`, JSON.stringify({ v, active, ...(permissions ? { permissions } : {}) }));
+    const key = `staff:${userId}`;
+    if (deps.kv?.get) {
+      const existing = await deps.kv.get(key);
+      if (existing) {
+        try {
+          const parsed = JSON.parse(existing) as { v?: number };
+          if (typeof parsed.v === 'number' && parsed.v > v) return;
+        } catch {
+          // Malformed cached entry; overwrite safely with valid snapshot
+        }
+      }
+    }
+    await deps.kv?.set(key, JSON.stringify({ v, active, ...(permissions ? { permissions } : {}) }));
   }; const pii = deps.pii ?? piiFromEnv(); const app = buildApp('identity', deps.verify);
   const guestMax = deps.guestMaxPerHour ?? 5;
 
@@ -269,7 +281,7 @@ export function createIdentity(deps: { db: Db; verify: Verifier; bus?: Bus; anon
   async function setStaff(actorId: string, userId: string, b: { role: z.infer<typeof StaffRole>; active: boolean; permissions?: StaffPermission[] | null }) {
     const actor = { userId: actorId };
     return db.tx(async (q) => {
-      const { rows: [before] } = await q.query<any>(`SELECT role, is_active, permissions FROM staff_members WHERE user_id = $1`, [userId]);
+      const { rows: [before] } = await q.query<any>(`SELECT role, is_active, permissions FROM staff_members WHERE user_id = $1 FOR UPDATE`, [userId]);
       const nextPerms = b.permissions === undefined
         ? (before && before.role === b.role ? normalizePermissions(before.permissions) : null)
         : (b.permissions === null ? null : normalizePermissions(b.permissions));
