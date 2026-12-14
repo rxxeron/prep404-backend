@@ -9,7 +9,7 @@ add_secret() { grep -q "^$1=" .env || { umask 077; echo "$1=$(openssl rand -hex 
 add_secret VIEWER_PASSWORD
 add_secret DBVIEW_PASSWORD
 # viewer host: db.<parent of DOMAIN>, e.g. api.prep404.app -> db.prep404.app (edit .env to change)
-grep -q "^DB_DOMAIN=" .env || { d=$(grep ^DOMAIN= .env | cut -d= -f2); echo "DB_DOMAIN=db.${d#*.}" >> .env; echo "added DB_DOMAIN to .env"; }
+grep -q "^DB_DOMAIN=" .env || { d=$(grep ^DOMAIN= .env | cut -d= -f2 | tr -d "'\""); echo "DB_DOMAIN=db.${d#*.}" >> .env; echo "added DB_DOMAIN to .env"; }
 C="docker compose -f docker-compose.yml -f docker-compose.prod.yml"
 $C build
 $C up -d --remove-orphans
