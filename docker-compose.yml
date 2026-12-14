@@ -1,3 +1,5 @@
+# Project name pinned: the server's volumes (pgdata, redisdata, caddy certs) are named after it. Never change it.
+name: prep404-core-v2
 # Local battle-test stack: real Postgres 17 + Redis 8 (AOF) + the 8 v2 services.
 x-svc: &svc
   build: .
