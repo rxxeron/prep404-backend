@@ -535,33 +535,68 @@ export function createBilling(deps: { db: Db; bus: Bus; verify: Verifier; webhoo
   });
 
   // ---------- SMS forwarder (wallet phone) ----------
-  app.post('/api/v2/billing/sms/ingest', async (req) => {
+  // Receiving-wallet phones (the Prep404 Receiver app). A device proves itself with its token; a signed request also carries
+  // x-device-timestamp (ms) and x-device-signature = hex HMAC-SHA256(key: SHA-256(token), `${timestamp}\n${raw body}`).
+  // Once a device has sent one valid signed request it is marked signed_only, and from then on unsigned or stale requests
+  // are refused, so a leaked token alone can't post SMS for it.
+  const SIGNATURE_WINDOW_MS = 5 * 60_000;
+  async function smsDevice(req: any, raw: string) {
     const token = String(req.headers['x-device-token'] ?? '');
     if (token.length < 20) throw new AppError(401, 'unauthenticated', 'device token required');
-    const b = z.object({ sender: z.string().min(1).max(40), body: z.string().min(1).max(1000),
-      receivedAt: z.string().datetime({ offset: true }).optional(), batteryPct: z.number().int().min(0).max(100).optional() }).parse(req.body);
-    const { rows: [dev] } = await db.query<any>(`UPDATE sms_devices SET last_seen_at = $2, battery_pct = coalesce($3, battery_pct)
-      WHERE token_hash = $1 AND is_active RETURNING id, wallet`, [hashDeviceToken(token), now(), b.batteryPct ?? null]);
+    const hash = hashDeviceToken(token);
+    const { rows: [dev] } = await db.query<any>(`SELECT id, label, wallet, signed_only FROM sms_devices WHERE token_hash = $1 AND is_active`, [hash]);
     if (!dev) throw new AppError(401, 'unauthenticated', 'unknown or disabled device');
-    const sms = parsePaymentSms(b.sender, b.body);
-    if (!sms) return { accepted: false, reason: 'not_a_payment_sms' };
-    if (sms.wallet !== dev.wallet) return { accepted: false, reason: 'wrong_wallet_for_device' };
-    return db.tx(async (q) => {
-      await q.query(`SELECT 1 FROM sms_devices WHERE id = $1 FOR UPDATE`, [dev.id]);          // keep the balance chain in order
-      const { rows: [prev] } = await q.query<any>(`SELECT balance_paisa FROM sms_inbox WHERE device_id = $1 AND wallet = $2 AND balance_paisa IS NOT NULL
-        ORDER BY seq DESC LIMIT 1`, [dev.id, sms.wallet]);
-      const chain = balanceChainOk(prev ? Number(prev.balance_paisa) : null, sms.amountPaisa, sms.balancePaisa);
-      const { rows: [ins] } = await q.query<any>(`INSERT INTO sms_inbox (device_id, wallet, sender_number, amount_paisa, trx_id, balance_paisa, balance_chain_ok, received_at, raw_text)
-        VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9) ON CONFLICT (wallet, trx_id) DO NOTHING RETURNING id`,
-        [dev.id, sms.wallet, sms.senderNumber, sms.amountPaisa, sms.trxId, sms.balancePaisa, chain, b.receivedAt ?? now(), b.body]);
-      if (!ins) return { accepted: true, duplicate: true };
-      return { accepted: true, trxId: sms.trxId, balanceChainOk: chain, matchedPaymentId: await matchSms(q, ins.id) };
+    const ts = String(req.headers['x-device-timestamp'] ?? ''), sig = String(req.headers['x-device-signature'] ?? '');
+    if (!ts && !sig) {
+      if (dev.signed_only) throw new AppError(401, 'signature_required', 'this device must sign its requests');
+      return dev;
+    }
+    const at = Number(ts);
+    if (!/^\d{10,16}$/.test(ts) || Math.abs(now().getTime() - at) > SIGNATURE_WINDOW_MS) throw new AppError(401, 'stale_request', 'request time is missing or too far from server time');
+    const expected = createHmac('sha256', hash).update(`${ts}\n${raw}`).digest('hex');
+    if (!(sig.length === expected.length && timingSafeEqual(Buffer.from(sig), Buffer.from(expected)))) throw new AppError(401, 'bad_signature', 'request signature does not match');
+    if (!dev.signed_only) await db.query(`UPDATE sms_devices SET signed_only = true WHERE id = $1`, [dev.id]);
+    return dev;
+  }
+  const SmsIngest = z.object({ sender: z.string().min(1).max(40), body: z.string().min(1).max(1000),
+    receivedAt: z.string().datetime({ offset: true }).optional(), batteryPct: z.number().int().min(0).max(100).optional() });
+  void app.register(async (s) => {
+    // raw body: the signature covers the exact bytes the phone sent
+    s.addContentTypeParser('application/json', { parseAs: 'string' }, (_req, body, done) => done(null, body));
+    s.post('/api/v2/billing/sms/ingest', async (req) => {
+      const raw = String(req.body ?? '');
+      const dev = await smsDevice(req, raw);
+      let json: unknown; try { json = JSON.parse(raw); } catch { throw new AppError(400, 'bad_json', 'body is not JSON'); }
+      const b = SmsIngest.parse(json);
+      await db.query(`UPDATE sms_devices SET last_seen_at = $2, battery_pct = coalesce($3, battery_pct) WHERE id = $1`, [dev.id, now(), b.batteryPct ?? null]);
+      const sms = parsePaymentSms(b.sender, b.body);
+      if (!sms) return { accepted: false, reason: 'not_a_payment_sms' };
+      if (sms.wallet !== dev.wallet) return { accepted: false, reason: 'wrong_wallet_for_device' };
+      return db.tx(async (q) => {
+        await q.query(`SELECT 1 FROM sms_devices WHERE id = $1 FOR UPDATE`, [dev.id]);          // keep the balance chain in order
+        const { rows: [prev] } = await q.query<any>(`SELECT balance_paisa FROM sms_inbox WHERE device_id = $1 AND wallet = $2 AND balance_paisa IS NOT NULL
+          ORDER BY seq DESC LIMIT 1`, [dev.id, sms.wallet]);
+        const chain = balanceChainOk(prev ? Number(prev.balance_paisa) : null, sms.amountPaisa, sms.balancePaisa);
+        const { rows: [ins] } = await q.query<any>(`INSERT INTO sms_inbox (device_id, wallet, sender_number, amount_paisa, trx_id, balance_paisa, balance_chain_ok, received_at, raw_text)
+          VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9) ON CONFLICT (wallet, trx_id) DO NOTHING RETURNING id`,
+          [dev.id, sms.wallet, sms.senderNumber, sms.amountPaisa, sms.trxId, sms.balancePaisa, chain, b.receivedAt ?? now(), b.body]);
+        if (!ins) return { accepted: true, duplicate: true, trxId: sms.trxId };
+        return { accepted: true, trxId: sms.trxId, balanceChainOk: chain, matchedPaymentId: await matchSms(q, ins.id) };
+      });
     });
+  });
+  /** The phone's own recent SMS and whether each has been matched to a payment yet. No learner or payment details. */
+  app.get('/api/v2/billing/sms/recent', async (req) => {
+    const dev = await smsDevice(req, '');
+    const { rows } = await db.query<any>(`SELECT trx_id, amount_paisa, received_at, balance_chain_ok, matched_payment_id IS NOT NULL matched, matched_at
+      FROM sms_inbox WHERE device_id = $1 ORDER BY seq DESC LIMIT 50`, [dev.id]);
+    return { device: { label: dev.label, wallet: dev.wallet }, sms: rows.map((r) => ({ trxId: r.trx_id, amountPaisa: Number(r.amount_paisa),
+      receivedAt: r.received_at, balanceChainOk: r.balance_chain_ok, matched: r.matched, matchedAt: r.matched_at })) };
   });
 
   app.get('/api/v2/management/billing/sms-devices', async (req) => {
     staff(req, 'finance', 'admin');
-    const { rows } = await db.query(`SELECT d.id, d.label, d.wallet, d.wallet_number, d.is_active, d.last_seen_at, d.battery_pct,
+    const { rows } = await db.query(`SELECT d.id, d.label, d.wallet, d.wallet_number, d.is_active, d.signed_only, d.last_seen_at, d.battery_pct,
         (SELECT balance_paisa FROM sms_inbox s WHERE s.device_id = d.id AND s.balance_paisa IS NOT NULL ORDER BY seq DESC LIMIT 1) last_balance_paisa,
         (SELECT count(*)::int FROM sms_inbox s WHERE s.device_id = d.id AND s.balance_chain_ok = false) broken_chain_count
       FROM sms_devices d ORDER BY d.created_at`);

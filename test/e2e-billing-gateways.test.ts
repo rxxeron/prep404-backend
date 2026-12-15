@@ -2,7 +2,7 @@
 import { test, before } from 'node:test';
 import assert from 'node:assert/strict';
 import { readdirSync, readFileSync } from 'node:fs';
-import { randomUUID } from 'node:crypto';
+import { randomUUID, createHash, createHmac } from 'node:crypto';
 import { PGlite } from '@electric-sql/pglite';
 import { btree_gist } from '@electric-sql/pglite/contrib/btree_gist';
 import { SignJWT, jwtVerify } from 'jose';
@@ -152,6 +152,33 @@ test('sms auto-match: device token, balance chain, TrxID reuse, SMS before or af
   assert.equal(devs.body.devices[0].broken_chain_count, 1); assert.ok(!JSON.stringify(devs.body).includes(dev.body.token), 'token never shown again');
   await call(billing.app, 'POST', `/api/v2/management/billing/sms-devices/${dev.body.id}/disable`, admin);
   assert.equal((await call(billing.app, 'POST', '/api/v2/billing/sms/ingest', undefined, sms('EEEE5555', '1.00', '1.00'), dt)).status, 401);
+});
+
+test('receiver phone: signed requests, signed-only after the first, stale or forged refused, recent list without learner data', async () => {
+  const dev = await call(billing.app, 'POST', '/api/v2/management/billing/sms-devices', admin, { label: 'Nagad phone', wallet: 'nagad', walletNumber: '01722222222' });
+  const token: string = dev.body.token; const key = createHash('sha256').update(token).digest();
+  const signed = (raw: string, ts = String(clock)) => ({ 'x-device-token': token, 'x-device-timestamp': ts,
+    'x-device-signature': createHmac('sha256', key).update(`${ts}\n${raw}`).digest('hex'), 'content-type': 'application/json' });
+  const msg = (trx: string) => JSON.stringify({ sender: 'NAGAD', body: `Money Received. Amount: Tk 299.00 Sender: 01812555019 Ref: x TxnID: ${trx} Balance: Tk 299.00`, batteryPct: 80 });
+  // unsigned still works until the device has signed once (older forwarders)
+  assert.equal((await call(billing.app, 'GET', '/api/v2/billing/sms/recent', undefined, undefined, { 'x-device-token': token })).status, 200);
+  const raw = msg('N7777777');
+  const ok = await call(billing.app, 'POST', '/api/v2/billing/sms/ingest', undefined, raw, signed(raw));
+  assert.deepEqual([ok.status, ok.body.accepted, ok.body.trxId], [200, true, 'N7777777']);
+  assert.equal((await call(billing.app, 'POST', '/api/v2/billing/sms/ingest', undefined, raw, signed(raw))).body.duplicate, true, 'a resend is harmless');
+  const raw2 = msg('N8888888');
+  const unsigned = await call(billing.app, 'POST', '/api/v2/billing/sms/ingest', undefined, raw2, { 'x-device-token': token, 'content-type': 'application/json' });
+  assert.deepEqual([unsigned.status, unsigned.body.error], [401, 'signature_required']);
+  const forged = { ...signed(msg('N9999999')) };
+  assert.equal((await call(billing.app, 'POST', '/api/v2/billing/sms/ingest', undefined, raw2, forged)).body.error, 'bad_signature', 'signature covers the body');
+  assert.equal((await call(billing.app, 'POST', '/api/v2/billing/sms/ingest', undefined, raw2, signed(raw2, String(clock - 10 * 60_000)))).body.error, 'stale_request');
+  assert.equal((await call(billing.app, 'POST', '/api/v2/billing/sms/ingest', undefined, raw2, { ...signed(raw2), 'x-device-token': 'p404sms_not_a_real_device_token' })).status, 401);
+  const recent = await call(billing.app, 'GET', '/api/v2/billing/sms/recent', undefined, undefined, signed(''));
+  assert.equal(recent.status, 200); assert.equal(recent.body.device.wallet, 'nagad');
+  assert.deepEqual(recent.body.sms.map((x: any) => [x.trxId, x.amountPaisa, x.matched]), [['N7777777', 29900, false]]);
+  assert.ok(!JSON.stringify(recent.body).includes('01812555019'), 'no payer numbers or payment ids go back to the phone');
+  const devs = (await call(billing.app, 'GET', '/api/v2/management/billing/sms-devices', fin)).body.devices;
+  assert.equal(devs.find((d: any) => d.id === dev.body.id).signed_only, true);
 });
 
 test('cancel: needs confirm, ends paid access now, back to free', async () => {
