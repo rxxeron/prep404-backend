@@ -139,4 +139,35 @@ test('PUT /api/v2/me/profile accepts full Flutter onboarding payload and GET /ap
   assert.equal(me.profile.hscInstitution, 'NOTRE DAME COLLEGE');
   assert.equal(me.profile.sscInstitution, 'VIQARUNNISA NOON SCHOOL & COLLEGE');
   assert.deepEqual(me.profile.targetSelections, payload.targetSelections);
+
+  for (const [label, phoneInput] of [
+    ['10-digit missing zero', '1712345678'],
+    ['double zero after 880', '+880 017-1234-5678'],
+    ['Bangla numerals', '০১৭১২৩৪৫৬৭৮'],
+    ['international E.164', '+1 415 555 1234'],
+  ]) {
+    const r = await identity.app.inject({
+      method: 'PUT',
+      url: '/api/v2/me/profile',
+      headers: { authorization: `Bearer ${learnerTok}`, 'content-type': 'application/json' },
+      payload: {
+        ...payload,
+        name: 'A'.repeat(59) + '🚀' + 'B'.repeat(10),
+        districtName: 'D'.repeat(59) + '🚀',
+        phone: phoneInput,
+        collegeId: null,
+        analyticsConsent: null,
+        locale: null,
+      },
+    });
+    assert.equal(r.statusCode, 200, `expected 200 for ${label}, got ${r.body}`);
+  }
+
+  const badPhone = await identity.app.inject({
+    method: 'PUT',
+    url: '/api/v2/me/profile',
+    headers: { authorization: `Bearer ${learnerTok}`, 'content-type': 'application/json' },
+    payload: { ...payload, phone: 'not-a-phone' },
+  });
+  assert.equal(badPhone.statusCode, 400);
 });
