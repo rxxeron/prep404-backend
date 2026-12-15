@@ -30,15 +30,115 @@ export function catalog(app: FastifyInstance, deps: { db: Db }) {
     if (!i) throw notFound('institution'); return i.id as string;
   };
 
-  app.get('/api/v2/catalog/institutions', async (_req, reply) => {
+  app.get('/api/v2/catalog/institutions', async (req, reply) => {
+    const qp = z.object({
+      q: z.string().trim().max(120).optional(),
+      medium: z.string().trim().max(24).optional(),
+      isCollege: z.enum(['true', 'false']).optional(),
+      board: z.string().trim().max(80).optional(),
+      limit: z.coerce.number().int().min(1).max(250).default(50),
+    }).parse(req.query);
+
+    const escapeLike = (s: string) => s.replace(/[\\%_]/g, (c) => `\\${c}`);
+    const medium = qp.medium?.toLowerCase();
+
+    if (medium === 'english') {
+      reply.header('cache-control', 'public, max-age=300');
+      const params: unknown[] = [];
+      const clauses = ['is_active = true'];
+      const board = (qp.board ?? '').toLowerCase();
+      if (board.includes('cambridge')) clauses.push('is_cambridge = true');
+      else if (board.includes('edexcel')) clauses.push('is_edexcel = true');
+      else if (board.includes('ib') || board.includes('baccalaureate')) clauses.push('is_ib = true');
+      if (qp.isCollege === 'true') clauses.push('is_college = true');
+      else if (qp.isCollege === 'false') clauses.push('is_school = true');
+
+      const q = qp.q ?? '';
+      if (q.length >= 2) {
+        const pattern = `%${escapeLike(q).split(/\s+/).filter(Boolean).join('%')}%`;
+        params.push(pattern);
+        clauses.push(`(name ILIKE $${params.length} ESCAPE '\\' OR area ILIKE $${params.length} ESCAPE '\\' OR district ILIKE $${params.length} ESCAPE '\\')`);
+      }
+      params.push(qp.limit);
+      const { rows } = await db.query(
+        `SELECT id, name, district, area, institution_type, board_type, is_college, is_school, is_cambridge, is_edexcel, is_ib, website, email
+           FROM english_medium_institutions
+          WHERE ${clauses.join(' AND ')}
+          ORDER BY name ASC
+          LIMIT $${params.length}`,
+        params,
+      );
+      return { institutions: rows };
+    }
+
+    if (medium === 'hsc' || medium === 'bangla' || qp.isCollege !== undefined) {
+      reply.header('cache-control', 'public, max-age=300');
+      const params: unknown[] = [];
+      const clauses = ['is_active = true'];
+      if (qp.isCollege === 'true') clauses.push('(is_college = true OR is_madrasa = true)');
+      else if (qp.isCollege === 'false') clauses.push('(is_school = true OR is_madrasa = true)');
+
+      const q = qp.q ?? '';
+      let orderClause = 'ORDER BY name_en ASC';
+      if (q.length >= 2) {
+        if (/^\d+$/.test(q)) {
+          params.push(`${escapeLike(q)}%`);
+          clauses.push(`eiin ILIKE $${params.length} ESCAPE '\\'`);
+        } else {
+          const pattern = `%${escapeLike(q).split(/\s+/).filter(Boolean).join('%')}%`;
+          const prefixPattern = `${escapeLike(q)}%`;
+          const isBangla = /[\u0980-\u09FF]/.test(q);
+          params.push(pattern, prefixPattern);
+          if (isBangla) {
+            clauses.push(`name_bn ILIKE $${params.length - 1} ESCAPE '\\'`);
+            orderClause = `ORDER BY (name_bn ILIKE $${params.length} ESCAPE '\\') DESC, name_en ASC`;
+          } else {
+            clauses.push(`name_en ILIKE $${params.length - 1} ESCAPE '\\'`);
+            orderClause = `ORDER BY (name_en ILIKE $${params.length} ESCAPE '\\') DESC, name_en ASC`;
+          }
+        }
+      }
+      params.push(qp.limit);
+      const { rows } = await db.query(
+        `SELECT id, eiin, name_en, name_bn, is_college, is_school, is_madrasa,
+                COALESCE(thana_name, '') AS area, COALESCE(district_name, '') AS district
+           FROM educational_institutions
+          WHERE ${clauses.join(' AND ')}
+          ${orderClause}
+          LIMIT $${params.length}`,
+        params,
+      );
+      return { institutions: rows };
+    }
+
     reply.header('cache-control', 'public, max-age=300');
-    const { rows } = await db.query(`SELECT i.id, i.code, i.name, i.kind, i.logo_url, i.theme, i.website, i.admission_url, i.campus,
-        coalesce((SELECT json_agg(json_build_object('id', u.id, 'code', u.code, 'name', u.name, 'examFormat', u.exam_format, 'examDate', u.exam_date,
+    const { rows } = await db.query(`SELECT i.id, i.code, COALESCE(i.slug, lower(i.code)) AS slug, i.name, i.name AS full_name,
+        COALESCE(i.short_name, i.code) AS short_name, i.kind, i.logo_url, i.theme, i.website, i.admission_url,
+        i.campus, COALESCE(i.campus, 'Dhaka, Bangladesh') AS campus_location,
+        i.exam_format_type, COALESCE(i.exam_pattern_summary, '') AS exam_pattern_summary,
+        i.theme_gradient_hex, i.accent_color_hex, i.default_department_label,
+        coalesce((SELECT json_agg(json_build_object('id', u.id, 'code', u.code, 'short_code', u.code, 'name', u.name, 'examFormat', u.exam_format, 'examDate', u.exam_date,
           'source', u.exam_date_source) ORDER BY u.code) FROM admission_units u WHERE u.institution_id = i.id AND u.is_active), '[]') units,
-        coalesce((SELECT json_agg(json_build_object('slug', p.slug, 'name', p.name, 'degree', p.degree, 'track', p.track, 'durationYears', p.duration_years,
-          'totalCredits', p.total_credits) ORDER BY p.track, p.name) FROM programs p WHERE p.institution_id = i.id AND p.is_active), '[]') programs,
-        coalesce((SELECT json_agg(json_build_object('label', c.label, 'semester', c.semester, 'applicationsOpen', c.applications_open, 'applicationsClose', c.applications_close,
-          'examDate', c.exam_date, 'applicationFeePaisa', c.application_fee_paisa, 'source', c.source_url, 'requirements', c.requirements, 'questionTypes', c.question_types) ORDER BY coalesce(c.applications_close, c.exam_date))
+        coalesce((SELECT json_agg(json_build_object('id', u.id, 'code', u.code, 'short_code', u.code, 'name', u.name) ORDER BY u.code)
+          FROM admission_units u WHERE u.institution_id = i.id AND u.is_active), '[]') academic_units,
+        coalesce((SELECT json_agg(json_build_object('id', p.id, 'slug', p.slug, 'name', p.name, 'degree', p.degree, 'track', p.track,
+          'track_category', COALESCE(p.track_category, p.track), 'academic_unit_id', p.academic_unit_id,
+          'durationYears', p.duration_years, 'totalCredits', p.total_credits) ORDER BY p.track, p.name)
+          FROM programs p WHERE p.institution_id = i.id AND p.is_active), '[]') programs,
+        coalesce((SELECT json_agg(json_build_object('id', c.id, 'label', c.label, 'semester', c.semester,
+          'season', COALESCE(c.season, split_part(c.label, ' ', 1)),
+          'academic_year', COALESCE(c.academic_year, 2027),
+          'slot_number', COALESCE(c.slot_number, 1),
+          'slot_title', COALESCE(c.slot_title, c.label),
+          'applicationsOpen', c.applications_open, 'applicationsClose', c.applications_close,
+          'application_deadline', c.applications_close,
+          'examDate', c.exam_date, 'exam_date', c.exam_date,
+          'exam_time', COALESCE(c.exam_time, ''),
+          'applicationFeePaisa', c.application_fee_paisa,
+          'application_fee', COALESCE(c.application_fee, CASE WHEN c.application_fee_paisa IS NOT NULL THEN 'BDT ' || (c.application_fee_paisa / 100)::text ELSE 'TBA' END),
+          'venue', COALESCE(c.venue, ''), 'notes', COALESCE(c.notes, ''), 'status', COALESCE(c.status, 'upcoming'),
+          'source', c.source_url, 'requirements', c.requirements, 'questionTypes', c.question_types)
+          ORDER BY coalesce(c.slot_number, 1), coalesce(c.applications_close, c.exam_date))
           FROM admission_cycles c WHERE c.institution_id = i.id AND coalesce(c.exam_date, c.applications_close, current_date) >= current_date - 30), '[]') admission_cycles
       FROM institutions i WHERE i.is_active ORDER BY i.name`);
     return { institutions: rows };
