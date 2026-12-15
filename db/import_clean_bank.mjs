@@ -516,8 +516,6 @@ async function cmdImport(inFile) {
 
     const nowMs = Date.now();
     for (const ex of examDefs) {
-      const { rows: [existing] } = await client.query(`SELECT id FROM content.exams WHERE slug = $1`, [ex.slug]);
-      if (existing) continue;
       const { rows: [bpRow] } = await client.query(
         `SELECT b.code, (SELECT json_agg(json_build_object('subjectCode', s.code, 'count', x.count) ORDER BY x.position)
            FROM content.blueprint_sections x JOIN content.subjects s ON s.id = x.subject_id WHERE x.blueprint_code = b.code) AS sections
@@ -529,6 +527,16 @@ async function cmdImport(inFile) {
       const itemCount = sections.reduce((sum, s) => sum + Number(s.count), 0);
       const opensAt = new Date(nowMs + ex.offHours * 3600_000).toISOString();
       const closesAt = new Date(nowMs + (ex.offHours + ex.durHours) * 3600_000).toISOString();
+      const { rows: [existing] } = await client.query(
+        `SELECT id FROM content.exams
+         WHERE slug = $1
+            OR (category_slug = $2 AND coalesce(institution_code, '') = coalesce($3, '')
+                AND status IN ('scheduled', 'live')
+                AND tstzrange(opens_at, closes_at, '[)') && tstzrange($4::timestamptz, $5::timestamptz, '[)'))
+         LIMIT 1`,
+        [ex.slug, ex.category, ex.inst, opensAt, closesAt],
+      );
+      if (existing) continue;
       const examId = deterministicUuid(`exam:${ex.slug}`);
 
       await client.query(
