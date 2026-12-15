@@ -79,7 +79,7 @@ services:
     ports: ["80:80", "443:443"]
     environment: { DOMAIN: "${DOMAIN}", DB_DOMAIN: "${DB_DOMAIN:?set DB_DOMAIN in .env, e.g. db.example.com}" }
     volumes: ["./deploy/lightsail/Caddyfile:/etc/caddy/Caddyfile:ro", "caddydata:/data", "caddyconfig:/config"]
-    depends_on: [gateway, pgweb]
+    depends_on: [gateway, pgweb, identity]
     mem_limit: 64m
   identity:
     <<: *limits
@@ -90,6 +90,10 @@ services:
       DATABASE_URL: postgres://svc_identity:${SVC_PASSWORD}@postgres:5432/prep404
       HEALTH_TARGETS: "identity=http://identity:4141,content=http://content:4142,assessment=http://assessment:4143,battle=http://battle:4144,progress=http://progress:4145,ai=http://ai:4146,billing=http://billing:4147,community=http://community:4148"
       STAFF_RESET_REDIRECT_URL: ${STAFF_RESET_REDIRECT_URL:-}
+      DB_DOMAIN: ${DB_DOMAIN:-}
+      DBVIEW_USER: ${DBVIEW_USER:-admin}
+      DBVIEW_PASSWORD: ${DBVIEW_PASSWORD:-}
+      DBVIEW_COOKIE_SECRET: ${DBVIEW_COOKIE_SECRET:-}
   content:
     <<: *limits
     ports: !reset []

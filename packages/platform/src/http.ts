@@ -66,6 +66,7 @@ export interface Principal {
   hasExplicitPermissions?: boolean;
   isGuest?: boolean;
   staffVersion?: number;
+  isGoogleOAuth?: boolean;
 }
 
 export type Verifier = (token: string) => Promise<Principal>;
@@ -83,8 +84,22 @@ export function toPrincipal(p: JWTPayload): Principal {
   if (!p.sub) throw new AppError(401, 'unauthenticated', 'token has no subject');
   const meta = (p as any).app_metadata ?? {};
   const role = meta.prep404_staff_role ?? null;    // set by identity via Supabase admin API
+  const providers = Array.isArray(meta.providers)
+    ? (meta.providers as unknown[]).filter((x): x is string => typeof x === 'string')
+    : [];
+  const amrList = Array.isArray((p as any).amr)
+    ? ((p as any).amr as Array<{ method?: string; provider?: string }>)
+    : null;
+  const hasGoogleIdentity =
+    meta.provider === 'google' ||
+    providers.includes('google') ||
+    Boolean(amrList?.some((a) => a?.provider === 'google'));
+  const isGoogleOAuth =
+    hasGoogleIdentity &&
+    (!amrList || amrList.some((a) => a?.method === 'oauth' || a?.provider === 'google'));
   return { userId: p.sub, staffRole: role, isGuest: (p as any).is_anonymous === true,
-    staffVersion: Number.isInteger(meta.prep404_staff_version) ? meta.prep404_staff_version : undefined };
+    staffVersion: Number.isInteger(meta.prep404_staff_version) ? meta.prep404_staff_version : undefined,
+    isGoogleOAuth };
 }
 
 /** Staff roles are revocable before a token expires: identity keeps `staff:<userId>` = {"v":n,"active":bool} in Redis
