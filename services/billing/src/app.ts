@@ -417,6 +417,15 @@ export function createBilling(deps: { db: Db; bus: Bus; verify: Verifier; webhoo
       // use. Money that still arrives for one stays unmatched in the SMS inbox, where finance can link it to a payment.
       await q.query(`UPDATE payments SET status = 'failed', review_reason = 'expired' WHERE user_id = $1 AND provider = 'manual'
         AND status = 'pending' AND expires_at <= $2`, [me.userId, at]);
+      // the same learner asking again for the same plan, wallet, number and code while their checkout is still open (a
+      // reload, a second tab) gets that checkout back, so a reload never changes the amount they were told to send
+      if (b.provider === 'manual') {
+        const { rows: [same] } = await q.query<any>(`SELECT id, amount_paisa, list_price_paisa, discount_paisa, coupon_code, match_offset_paisa, expires_at
+          FROM payments WHERE user_id = $1 AND provider = 'manual' AND status = 'pending' AND plan_code = $2 AND wallet = $3
+            AND payer_phone = $4 AND coupon_code IS NOT DISTINCT FROM $5 AND expires_at > $6
+          ORDER BY created_at DESC LIMIT 1`, [me.userId, b.planCode, b.wallet, b.phone, b.couponCode ?? null, at]);
+        if (same) return { ...same, resumed: true };
+      }
       // stamped with the service clock, the same one the 30-minute abandon rule above compares against
       const cp = b.couponCode ? await quoteCoupon(q, me.userId, b.couponCode, plan, true, minPayable) : null;
       const base = Number(cp ? cp.amountPaisa : plan.price_paisa);
@@ -444,7 +453,8 @@ export function createBilling(deps: { db: Db; bus: Bus; verify: Verifier; webhoo
     const out: Record<string, unknown> = { paymentId: p.id, amountPaisa: Number(p.amount_paisa), listPricePaisa: Number(p.list_price_paisa),
       discountPaisa: Number(p.discount_paisa), couponCode: p.coupon_code, provider: b.provider };
     // manual: send exactly amountPaisa (the few taka off are matchDiscountPaisa) before expiresAt, then submit the TrxID
-    if (b.provider === 'manual') Object.assign(out, { matchDiscountPaisa: Number(p.match_offset_paisa), expiresAt: new Date(p.expires_at).toISOString() });
+    if (b.provider === 'manual') Object.assign(out, { matchDiscountPaisa: Number(p.match_offset_paisa), expiresAt: new Date(p.expires_at).toISOString(),
+      resumed: Boolean(p.resumed) });
     if (b.provider === 'sslcommerz') {
       try {
         out.gatewayUrl = await sslInit(deps.sslcommerz!, { tranId: p.id, amountPaisa: Number(p.amount_paisa), productName: `Prep404 ${plan.name}`,

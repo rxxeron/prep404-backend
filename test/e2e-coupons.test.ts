@@ -91,7 +91,11 @@ test('one use per learner; a failed payment gives the use back; approving the di
   const t = await learner();
   const first = await checkout(t, 'ONCE1'); assert.equal(first.status, 201);
   const again = await check(t, 'ONCE1'); assert.equal(again.status, 409); assert.equal(again.body.error, 'coupon_used');
-  assert.equal((await checkout(t, 'ONCE1')).body.error, 'coupon_used');
+  // asking again for the same checkout (a reload) gives the same one back, with the same amount to send
+  const reload = await checkout(t, 'ONCE1');
+  assert.deepEqual([reload.body.paymentId, reload.body.amountPaisa, reload.body.resumed, first.body.resumed], [first.body.paymentId, first.body.amountPaisa, true, false]);
+  const otherWallet = await call(billing.app, 'POST', '/api/v2/billing/checkout', t, { planCode: 'pro_season', provider: 'manual', wallet: 'nagad', phone: '01812555019', couponCode: 'ONCE1' });
+  assert.equal(otherWallet.body.error, 'coupon_used', 'a second, different checkout still counts the first one');
   // the learner sends money, finance rejects it: the code is free for them again
   assert.equal((await call(billing.app, 'POST', `/api/v2/billing/payments/${first.body.paymentId}/manual`, t, { txnId: 'TRXONCE001' })).status, 200);
   assert.equal((await call(billing.app, 'POST', `/api/v2/management/billing/payments/${first.body.paymentId}/verify`, fin, { approve: false })).body.status, 'awaiting_second_approval');

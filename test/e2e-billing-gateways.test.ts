@@ -250,7 +250,8 @@ test('manual payments: own amount per checkout, SMS window, payer number, balanc
 test('manual checkout: amounts run out when too many are open on one wallet', async () => {
   const opened: number[] = [];
   for (let i = 0; i < 9; i++) {
-    const r = await call(billing.app, 'POST', '/api/v2/billing/checkout', aTok, { planCode: 'pro_monthly', provider: 'manual', wallet: 'nagad', phone: '01812555019' });
+    // nine different learners (one learner asking again gets their own open checkout back)
+    const r = await call(billing.app, 'POST', '/api/v2/billing/checkout', await token(randomUUID()), { planCode: 'pro_monthly', provider: 'manual', wallet: 'nagad', phone: '01812555019' });
     assert.equal(r.status, 201); opened.push(r.body.amountPaisa);
   }
   assert.equal(new Set(opened).size, 9, 'every open checkout has its own amount');
