@@ -171,6 +171,9 @@ test('receiver phone: signed requests, signed-only after the first, stale or for
   assert.deepEqual([unsigned.status, unsigned.body.error], [401, 'signature_required']);
   const forged = { ...signed(msg('N9999999')) };
   assert.equal((await call(billing.app, 'POST', '/api/v2/billing/sms/ingest', undefined, raw2, forged)).body.error, 'bad_signature', 'signature covers the body');
+  const odd = { ...signed(raw2), 'x-device-signature': 'é'.repeat(64) };       // right length in characters, not in bytes
+  const oddRes = await call(billing.app, 'POST', '/api/v2/billing/sms/ingest', undefined, raw2, odd);
+  assert.deepEqual([oddRes.status, oddRes.body.error], [401, 'bad_signature'], 'a non-hex signature is refused, not a server error');
   assert.equal((await call(billing.app, 'POST', '/api/v2/billing/sms/ingest', undefined, raw2, signed(raw2, String(clock - 10 * 60_000)))).body.error, 'stale_request');
   assert.equal((await call(billing.app, 'POST', '/api/v2/billing/sms/ingest', undefined, raw2, { ...signed(raw2), 'x-device-token': 'p404sms_not_a_real_device_token' })).status, 401);
   const recent = await call(billing.app, 'GET', '/api/v2/billing/sms/recent', undefined, undefined, signed(''));

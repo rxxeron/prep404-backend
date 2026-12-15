@@ -538,7 +538,7 @@ export function createBilling(deps: { db: Db; bus: Bus; verify: Verifier; webhoo
   // Receiving-wallet phones (the Prep404 Receiver app). A device proves itself with its token; a signed request also carries
   // x-device-timestamp (ms) and x-device-signature = hex HMAC-SHA256(key: SHA-256(token), `${timestamp}\n${raw body}`).
   // Once a device has sent one valid signed request it is marked signed_only, and from then on unsigned or stale requests
-  // are refused, so a leaked token alone can't post SMS for it.
+  // are refused. The key comes from the token, so this guards against replayed or altered requests, not a leaked token.
   const SIGNATURE_WINDOW_MS = 5 * 60_000;
   async function smsDevice(req: any, raw: string) {
     const token = String(req.headers['x-device-token'] ?? '');
@@ -554,7 +554,7 @@ export function createBilling(deps: { db: Db; bus: Bus; verify: Verifier; webhoo
     const at = Number(ts);
     if (!/^\d{10,16}$/.test(ts) || Math.abs(now().getTime() - at) > SIGNATURE_WINDOW_MS) throw new AppError(401, 'stale_request', 'request time is missing or too far from server time');
     const expected = createHmac('sha256', hash).update(`${ts}\n${raw}`).digest('hex');
-    if (!(sig.length === expected.length && timingSafeEqual(Buffer.from(sig), Buffer.from(expected)))) throw new AppError(401, 'bad_signature', 'request signature does not match');
+    if (!(/^[0-9a-f]{64}$/i.test(sig) && timingSafeEqual(Buffer.from(sig.toLowerCase()), Buffer.from(expected)))) throw new AppError(401, 'bad_signature', 'request signature does not match');
     if (!dev.signed_only) await db.query(`UPDATE sms_devices SET signed_only = true WHERE id = $1`, [dev.id]);
     return dev;
   }
