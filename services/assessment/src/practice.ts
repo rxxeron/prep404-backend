@@ -231,19 +231,21 @@ export function practice(app: FastifyInstance, deps: { db: Db; now: () => Date }
     user(req);
     const f = z.object({ topicId: z.coerce.number().int().positive().optional(),
       topicIds: z.string().regex(/^\d+(,\d+){0,49}$/).transform((s) => s.split(',').map(Number)).optional(),
+      subjectCode: z.string().trim().min(1).max(40).optional(),
       difficulty: z.enum(['easy', 'medium', 'hard']).optional(), q: z.string().trim().min(2).max(80).optional(),
       after: z.string().uuid().optional(), limit: z.coerce.number().int().min(1).max(100).default(20) }).parse(req.query);
     const topics = f.topicIds ?? (f.topicId ? [f.topicId] : null);
     const like = f.q ? `%${f.q.replace(/[\\%_]/g, (c) => '\\' + c)}%` : null;
-    const { rows } = await db.query<any>(`SELECT question_id, topic_id, difficulty, passage_id, stem, options, cardinality(hints) hint_levels
+    const { rows } = await db.query<any>(`SELECT question_id, topic_id, subject_code, difficulty, passage_id, stem, options, cardinality(hints) hint_levels
       FROM question_versions b WHERE is_current AND ${NOT_RESERVED}
         AND ($2::int[] IS NULL OR topic_id = ANY($2)) AND ($3::text IS NULL OR difficulty = $3)
         AND ($4::text IS NULL OR stem ILIKE $4) AND ($5::uuid IS NULL OR question_id > $5)
-      ORDER BY question_id LIMIT $6`, [deps.now(), topics, f.difficulty ?? null, like, f.after ?? null, f.limit + 1]);
+        AND ($7::text IS NULL OR subject_code = $7)
+      ORDER BY question_id LIMIT $6`, [deps.now(), topics, f.difficulty ?? null, like, f.after ?? null, f.limit + 1, f.subjectCode ?? null]);
     const page = rows.slice(0, f.limit);
-    return { items: page.map((r) => ({ questionId: r.question_id, topicId: r.topic_id, difficulty: r.difficulty, passageId: r.passage_id,
-      stem: r.stem, options: typeof r.options === 'string' ? JSON.parse(r.options) : r.options, hintLevels: r.hint_levels ?? 0 })),
-      next: rows.length > f.limit ? page.at(-1).question_id : null };
+    const items = page.map((r) => ({ id: r.question_id, questionId: r.question_id, topicId: r.topic_id, subjectCode: r.subject_code, difficulty: r.difficulty, passageId: r.passage_id,
+      stem: r.stem, options: typeof r.options === 'string' ? JSON.parse(r.options) : r.options, hintLevels: r.hint_levels ?? 0 }));
+    return { items, questions: items, next: rows.length > f.limit ? page.at(-1).question_id : null };
   });
 
   app.get('/api/v2/me/question-reports', async (req) => {

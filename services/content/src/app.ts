@@ -96,24 +96,64 @@ export function createContent(deps: { db: Db; verify: Verifier; now?: () => Date
     return reply.status(201).send({ id, status: 'in_review' });
   });
 
-  // ---------- curriculum (public read) ----------
+  // ---------- curriculum & books (public read) ----------
   app.get('/api/v2/curriculum/subjects', async (_req, reply) => {
-    const { rows } = await db.query(`SELECT s.id, s.code, s.name, (SELECT count(*)::int FROM chapters c WHERE c.subject_id = s.id) chapters
+    const { rows } = await db.query(`SELECT s.id, s.code, s.code AS slug, s.name,
+        (SELECT count(*)::int FROM chapters c WHERE c.subject_id = s.id) chapters,
+        (SELECT count(*)::int FROM topics t JOIN chapters c ON c.id = t.chapter_id WHERE c.subject_id = s.id) topics,
+        (SELECT count(*)::int FROM questions q JOIN topics t ON t.id = q.topic_id JOIN chapters c ON c.id = t.chapter_id
+         WHERE c.subject_id = s.id AND q.status = 'approved' AND q.approved_version IS NOT NULL) approved_questions,
+        (SELECT count(*)::int FROM questions q JOIN topics t ON t.id = q.topic_id JOIN chapters c ON c.id = t.chapter_id
+         WHERE c.subject_id = s.id) total_questions
       FROM subjects s ORDER BY s.name`);
     return reply.header('cache-control', 'public, max-age=300').send({ subjects: rows });
+  });
+
+  app.get('/api/v2/curriculum/tree', async (_req, reply) => {
+    const { rows } = await db.query(`SELECT s.id, s.code, s.name,
+        coalesce(json_agg(json_build_object(
+          'id', c.id, 'code', c.code, 'name', c.name, 'nameBn', c.name_bn, 'paper', c.paper, 'chapterNumber', c.chapter_number,
+          'topics', coalesce((SELECT json_agg(json_build_object(
+            'id', t.id, 'code', t.code, 'name', t.name, 'nameBn', t.name_bn,
+            'approvedQuestions', (SELECT count(*)::int FROM questions q WHERE q.topic_id = t.id AND q.status = 'approved'),
+            'totalQuestions', (SELECT count(*)::int FROM questions q WHERE q.topic_id = t.id)
+          ) ORDER BY t.sort_order, t.name) FROM topics t WHERE t.chapter_id = c.id), '[]')
+        ) ORDER BY c.paper NULLS FIRST, c.sort_order, c.name) FILTER (WHERE c.id IS NOT NULL), '[]') chapters
+      FROM subjects s LEFT JOIN chapters c ON c.subject_id = s.id
+      GROUP BY s.id ORDER BY s.name`);
+    return reply.header('cache-control', 'public, max-age=300').send({ tree: rows });
   });
 
   app.get('/api/v2/curriculum/subjects/:id/chapters', async (req, reply) => {
     const { id } = z.object({ id: z.coerce.number().int().positive() }).parse(req.params);
     const { rows: [subject] } = await db.query(`SELECT id, code, name FROM subjects WHERE id = $1`, [id]);
     if (!subject) throw notFound('subject');
-    const { rows } = await db.query(`SELECT c.id, c.code, c.name, c.paper,
-        coalesce(json_agg(json_build_object('id', t.id, 'code', t.code, 'name', t.name,
-          'approvedQuestions', (SELECT count(*)::int FROM questions q WHERE q.topic_id = t.id AND q.status = 'approved')) ORDER BY t.name)
+    const { rows } = await db.query(`SELECT c.id, c.code, c.name, c.name_bn, c.paper, c.chapter_number,
+        coalesce(json_agg(json_build_object('id', t.id, 'code', t.code, 'name', t.name, 'nameBn', t.name_bn,
+          'approvedQuestions', (SELECT count(*)::int FROM questions q WHERE q.topic_id = t.id AND q.status = 'approved'),
+          'totalQuestions', (SELECT count(*)::int FROM questions q WHERE q.topic_id = t.id)) ORDER BY t.sort_order, t.name)
           FILTER (WHERE t.id IS NOT NULL), '[]') topics
       FROM chapters c LEFT JOIN topics t ON t.chapter_id = c.id WHERE c.subject_id = $1
       GROUP BY c.id ORDER BY c.paper NULLS FIRST, c.sort_order, c.name`, [id]);
     return reply.header('cache-control', 'public, max-age=300').send({ subject, chapters: rows });
+  });
+
+  app.get('/api/v2/books', async (req, reply) => {
+    const q = z.object({
+      subject: z.string().max(40).optional(),
+      track: z.string().max(40).optional(),
+      limit: z.coerce.number().int().min(1).max(200).default(50),
+      offset: z.coerce.number().int().min(0).default(0),
+    }).parse(req.query);
+    const { rows } = await db.query(`SELECT b.id, b.external_book_id, b.slug, b.title, b.series_or_publisher, s.code AS subject_code,
+        b.paper, b.exam_track, b.content_type, b.language, b.total_pages, b.source_dataset, b.folder_hierarchy,
+        (SELECT count(*)::int FROM book_chapters bc WHERE bc.book_id = b.id) chapter_count,
+        (SELECT count(*)::int FROM questions qn WHERE qn.book_id = b.id) question_count
+      FROM books b LEFT JOIN subjects s ON s.id = b.subject_id
+      WHERE ($1::text IS NULL OR s.code = $1) AND ($2::text IS NULL OR b.exam_track = $2)
+      ORDER BY question_count DESC, b.title LIMIT $3 OFFSET $4`,
+      [q.subject ?? null, q.track ?? null, q.limit, q.offset]);
+    return reply.header('cache-control', 'public, max-age=300').send({ books: rows });
   });
 
   // ---------- question review queue, detail and edit (staff) ----------

@@ -200,30 +200,53 @@ export function createAssessment(deps: { db: Db; kv: KV; bus: Bus; verify: Verif
   // ---------- learner API ----------
   /** view=current: live + upcoming (default). view=today: everything opening on today's Dhaka calendar day, plus anything live.
    *  view=past: closed exams from the last `days` days; a signed-in learner also gets their own result per exam. */
-  app.get('/api/v2/exams/feed', async (req) => {
-    const f = z.object({ view: z.enum(['current', 'today', 'past']).default('current'), institution: z.string().optional(),
-      upcomingHours: z.coerce.number().int().min(1).max(168).default(48), days: z.coerce.number().int().min(1).max(90).default(14) }).parse(req.query);
+  const handleExamFeed = async (req: any) => {
+    const f = z.object({ view: z.enum(['current', 'today', 'past']).default('current'),
+      institution: z.string().optional(), institutionCode: z.string().optional(), universityCode: z.string().optional(),
+      category: z.string().optional(), examType: z.string().optional(),
+      upcomingHours: z.coerce.number().int().min(1).max(720).default(168), days: z.coerce.number().int().min(1).max(90).default(30) }).parse(req.query);
+    const rawInst = (f.institution ?? f.institutionCode ?? f.universityCode)?.trim().toUpperCase();
+    const inst = rawInst && rawInst !== 'ALL' ? rawInst : null;
+    const rawCat = (f.category ?? f.examType)?.trim();
+    const cat = rawCat && rawCat !== 'all' ? rawCat : null;
     const t = now(); const DAY = 86_400_000, DHAKA = 6 * 3_600_000;
     const dayStart = new Date(Math.floor((t.getTime() + DHAKA) / DAY) * DAY - DHAKA);
-    const cols = `p.exam_id id, p.slug, p.title, p.category_slug, p.institution_code, p.opens_at, p.closes_at, p.duration_sec, p.item_count, p.is_ranked`;
+    const cols = `p.exam_id id, p.slug, p.title, p.category_slug, p.institution_code, p.opens_at, p.closes_at, p.duration_sec, p.marks_per_correct, p.negative_mark, p.item_count, p.is_ranked`;
+    const mapExam = (e: any) => ({
+      ...e,
+      marks_per_correct: Number(e.marks_per_correct ?? 1),
+      negative_mark: Number(e.negative_mark ?? 0),
+      durationMinutes: Math.max(1, Math.round(Number(e.duration_sec ?? 0) / 60)),
+      totalMarks: Number(e.item_count ?? 0) * Number(e.marks_per_correct ?? 1),
+      negativeMark: Number(e.negative_mark ?? 0),
+      questionCount: Number(e.item_count ?? 0),
+      institutionCode: e.institution_code,
+      categorySlug: e.category_slug,
+    });
     if (f.view === 'past') {
       const me = req.principal?.userId ?? null;
       const { rows } = await db.query(`SELECT ${cols}, 'closed' state, mine.id my_attempt_id, mine.status my_status, mine.score my_score
         FROM exam_projection p
         LEFT JOIN LATERAL (SELECT a.id, a.status, a.score FROM attempts a WHERE $4::uuid IS NOT NULL AND a.user_id = $4 AND a.exam_id = p.exam_id
                            ORDER BY a.is_ranked DESC, a.started_at DESC LIMIT 1) mine ON true
-        WHERE p.status <> 'cancelled' AND p.closes_at <= $1 AND p.closes_at > $2 AND ($3::text IS NULL OR p.institution_code = $3)
-        ORDER BY p.closes_at DESC LIMIT 100`, [t, new Date(t.getTime() - f.days * DAY), f.institution ?? null, me]);
+        WHERE p.status <> 'cancelled' AND p.closes_at <= $1 AND p.closes_at > $2
+          AND ($3::text IS NULL OR p.institution_code = $3)
+          AND ($5::text IS NULL OR p.category_slug = $5)
+        ORDER BY p.closes_at DESC LIMIT 100`, [t, new Date(t.getTime() - f.days * DAY), inst, me, cat]);
       return { view: f.view, exams: rows.map(({ my_attempt_id, my_status, my_score, ...e }: any) =>
-        ({ ...e, mine: my_attempt_id ? { attemptId: my_attempt_id, status: my_status, score: my_score === null ? null : Number(my_score) } : null })) };
+        ({ ...mapExam(e), mine: my_attempt_id ? { attemptId: my_attempt_id, status: my_status, score: my_score === null ? null : Number(my_score) } : null })) };
     }
     const [from, to] = f.view === 'today' ? [dayStart, new Date(dayStart.getTime() + DAY)] : [t, new Date(t.getTime() + f.upcomingHours * 3_600_000)];
     const { rows } = await db.query(`SELECT ${cols}, CASE WHEN p.opens_at <= $1 THEN 'live' ELSE 'upcoming' END state
        FROM exam_projection p WHERE p.status IN ('scheduled', 'live') AND p.closes_at > $1
          AND (p.opens_at < $3 AND ($2::timestamptz = $1 OR p.opens_at >= $2 OR p.opens_at <= $1))
-         AND ($4::text IS NULL OR p.institution_code = $4) ORDER BY p.closes_at LIMIT 100`, [t, from, to, f.institution ?? null]);
-    return { view: f.view, exams: rows };
-  });
+         AND ($4::text IS NULL OR p.institution_code = $4)
+         AND ($5::text IS NULL OR p.category_slug = $5)
+       ORDER BY p.closes_at LIMIT 100`, [t, from, to, inst, cat]);
+    return { view: f.view, exams: rows.map(mapExam) };
+  };
+  app.get('/api/v2/exams/feed', handleExamFeed);
+  app.get('/api/v2/exams', handleExamFeed);
 
   app.post('/api/v2/exams/:examId/attempts', async (req, reply) => {
     const me = user(req); const { examId } = req.params as { examId: string };
