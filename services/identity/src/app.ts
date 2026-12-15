@@ -14,7 +14,7 @@ const CurriculumEnum = z.enum(['nctb_bangla', 'nctb_english_version', 'cambridge
 const ProfileIn = z.object({
   displayName: z.string().trim().min(1).max(60),
   email: z.string().email().transform((s) => s.toLowerCase()).optional(),
-  phone: z.string().regex(/^\+8801[3-9]\d{8}$/).optional(),
+  phone: z.string().regex(/^\+(?:8801[3-9]\d{8}|[1-9]\d{7,14})$/).optional(),
   curriculum: CurriculumEnum.optional(),
   hscBatch: z.number().int().min(2020).max(2040).optional(),
   district: z.string().max(60).optional(),
@@ -41,10 +41,14 @@ function parseBatchYear(raw: unknown): number | undefined {
 
 function normalizePhoneInput(raw: unknown): string | undefined {
   if (typeof raw !== 'string') return undefined;
-  const trimmed = raw.trim();
+  const ascii = raw.replace(/[০-৯]/g, (ch) => String(ch.charCodeAt(0) - 0x09E6));
+  const trimmed = ascii.trim();
   if (!trimmed) return undefined;
-  const compact = trimmed.replace(/[\s-]/g, '');
+  const compact = trimmed.replace(/[\s().-]/g, '');
   if (/^01[3-9]\d{8}$/.test(compact)) return `+88${compact}`;
+  if (/^1[3-9]\d{8}$/.test(compact)) return `+880${compact}`;
+  const dblZero = compact.match(/^(?:\+?880)0(1[3-9]\d{8})$/);
+  if (dblZero) return `+880${dblZero[1]}`;
   if (/^8801[3-9]\d{8}$/.test(compact)) return `+${compact}`;
   return compact;
 }
@@ -63,15 +67,31 @@ function deriveCurriculum(body: Record<string, unknown>): z.infer<typeof Curricu
   return undefined;
 }
 
+function truncateSafe(s: string, maxUnits: number): string {
+  if (s.length <= maxUnits) return s;
+  const code = s.charCodeAt(maxUnits - 1);
+  return s.slice(0, code >= 0xD800 && code <= 0xDBFF ? maxUnits - 1 : maxUnits).trimEnd();
+}
+
 function normalizeProfileRequest(rawBody: unknown) {
   const raw = (rawBody && typeof rawBody === 'object' ? rawBody : {}) as Record<string, unknown>;
-  const displayName = raw.displayName !== undefined ? raw.displayName : raw.name;
+  const rawDisplayName = raw.displayName !== undefined ? raw.displayName : raw.name;
+  const displayName = typeof rawDisplayName === 'string' && rawDisplayName.trim()
+    ? truncateSafe(rawDisplayName.trim(), 60)
+    : rawDisplayName;
   const parsedBatch = typeof raw.hscBatch === 'number'
     ? raw.hscBatch
     : (parseBatchYear(raw.hscBatch) ?? parseBatchYear(raw.academicBatch));
   const rawDistrict = typeof raw.district === 'string' && raw.district.trim()
-    ? raw.district.trim()
-    : (typeof raw.districtName === 'string' && raw.districtName.trim() ? raw.districtName.trim().slice(0, 60) : undefined);
+    ? truncateSafe(raw.district.trim(), 60)
+    : (typeof raw.districtName === 'string' && raw.districtName.trim() ? truncateSafe(raw.districtName.trim(), 60) : undefined);
+  const rawCollegeId = typeof raw.collegeId === 'string' && raw.collegeId.trim() ? raw.collegeId.trim() : undefined;
+  const rawLocale = typeof raw.locale === 'string' ? raw.locale.trim().toLowerCase() : '';
+  const locale = rawLocale === 'bn' || rawLocale.startsWith('bn')
+    ? 'bn'
+    : (rawLocale === 'en' || rawLocale.startsWith('en')
+        ? 'en'
+        : (raw.medium === 'english' || raw.nctbVersion === 'english' ? 'en' : 'bn'));
   const base = ProfileIn.parse({
     displayName,
     email: typeof raw.email === 'string' && raw.email.trim() ? raw.email.trim() : undefined,
@@ -79,12 +99,14 @@ function normalizeProfileRequest(rawBody: unknown) {
     curriculum: deriveCurriculum(raw),
     hscBatch: parsedBatch,
     district: rawDistrict,
-    collegeId: raw.collegeId,
-    locale: raw.locale ?? (raw.medium === 'english' || raw.nctbVersion === 'english' ? 'en' : 'bn'),
-    analyticsConsent: raw.analyticsConsent,
+    collegeId: rawCollegeId,
+    locale,
+    analyticsConsent: typeof raw.analyticsConsent === 'boolean' ? raw.analyticsConsent : undefined,
   });
 
-  const targetSelections = z.record(z.string(), z.array(z.string())).optional().parse(raw.targetSelections) ?? undefined;
+  const targetSelections = raw.targetSelections != null
+    ? z.record(z.string(), z.array(z.string())).parse(raw.targetSelections)
+    : undefined;
   const strOpt = (k: string, max = 200) => (typeof raw[k] === 'string' ? raw[k].trim().slice(0, max) : undefined);
   const intOpt = (k: string) => (typeof raw[k] === 'number' && Number.isFinite(raw[k]) ? Math.trunc(raw[k] as number) : undefined);
   const profileData: Record<string, unknown> = {
