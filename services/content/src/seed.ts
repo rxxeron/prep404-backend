@@ -316,26 +316,64 @@ const UNIVERSITIES: UniSeed[] = [
 const CURRICULUM: Array<{
   code: string;
   name: string;
-  chapters: Array<{ code: string; name: string; paper?: 1 | 2; topics: Array<{ code: string; name: string }> }>;
+  chapters: Array<{
+    code: string;
+    name: string;
+    nameBn?: string;
+    paper?: 1 | 2;
+    chapterNumber?: number;
+    topics: Array<{ code: string; name: string; nameBn?: string }>;
+  }>;
 }> = [
   {
     code: 'english',
     name: 'English',
     chapters: [
       {
-        code: 'grammar_and_structure',
-        name: 'Grammar & Sentence Structure',
+        code: 'parts_of_speech_usage',
+        name: 'Parts of Speech & Word Usage',
+        nameBn: 'Parts of Speech ও শব্দ ব্যবহার',
+        chapterNumber: 1,
         topics: [
-          { code: 'grammar_and_usage', name: 'Grammar, Parts of Speech & Usage' },
-          { code: 'vocabulary_idioms', name: 'Vocabulary, Synonyms, Antonyms & Idioms' },
+          { code: 'noun_pronoun_determiner', name: 'Nouns, Pronouns, Articles & Determiners' },
+          { code: 'adjective_adverb_degree', name: 'Adjectives, Adverbs & Comparison' },
+          { code: 'prepositions', name: 'Prepositions & Appropriate Prepositions' },
+          { code: 'conjunctions_connectors', name: 'Conjunctions & Sentence Connectors' },
+        ],
+      },
+      {
+        code: 'grammar_and_syntax',
+        name: 'Verbs, Tense, Syntax & Transformation',
+        nameBn: 'ক্রিয়া, কাল ও বাক্য গঠন',
+        chapterNumber: 2,
+        topics: [
+          { code: 'grammar_and_usage', name: 'Subject-Verb Agreement, Right Form of Verbs & Usage' },
+          { code: 'tense_modals_conditionals', name: 'Tense, Modals, Subjunctive & Conditionals' },
+          { code: 'voice_narration_clauses', name: 'Voice, Narration, Clauses & Transformation' },
+          { code: 'error_detection_correction', name: 'Sentence Correction & TOEFL/IBA Error Detection' },
+        ],
+      },
+      {
+        code: 'vocabulary_and_idioms',
+        name: 'Vocabulary, Idioms, Group Verbs & Translation',
+        nameBn: 'শব্দভাণ্ডার, বাগধারা ও অনুবাদ',
+        chapterNumber: 3,
+        topics: [
+          { code: 'vocabulary_idioms', name: 'Synonyms, Antonyms & Contextual Vocabulary' },
+          { code: 'idioms_phrases_proverbs', name: 'Idioms, Phrases & Proverbs' },
+          { code: 'group_verbs_spelling', name: 'Group Verbs, One-Word Substitution & Spelling' },
+          { code: 'translation_analogy', name: 'Bangla-English Translation & Verbal Analogy' },
         ],
       },
       {
         code: 'comprehension_and_cloze',
-        name: 'Reading & Cloze Passages',
+        name: 'Reading Comprehension, Cloze & Writing',
+        nameBn: 'বোধগম্যতা, শূন্যস্থান ও রচনা',
+        chapterNumber: 4,
         topics: [
           { code: 'reading_comprehension', name: 'Reading Comprehension & Inference' },
           { code: 'cloze_test', name: 'Cloze Test & Fill in the Blanks' },
+          { code: 'essay_composition', name: 'Essay, Paragraph & Admission Written Composition' },
         ],
       },
     ],
@@ -345,20 +383,35 @@ const CURRICULUM: Array<{
     name: 'General Mathematics & Quantitative',
     chapters: [
       {
-        code: 'algebra_and_arithmetic',
-        name: 'Algebra & Arithmetic',
+        code: 'quantitative_arithmetic',
+        name: 'Arithmetic, Ratios, Percentages & Word Problems',
+        nameBn: 'পাটিগণিত, শতকরা ও অনুপাত',
+        chapterNumber: 1,
         topics: [
-          { code: 'algebra', name: 'Algebra, Equations & Inequalities' },
-          { code: 'arithmetic', name: 'Arithmetic, Percentage, Ratio & Profit/Loss' },
-          { code: 'sets_and_probability', name: 'Sets, Permutations & Probability' },
+          { code: 'number_theory_fractions', name: 'Number Properties, LCM/HCF, Fractions & Averages' },
+          { code: 'arithmetic', name: 'Percentage, Profit/Loss, Interest, Ratio & Work/Time/Speed' },
+        ],
+      },
+      {
+        code: 'quantitative_algebra',
+        name: 'Algebra, Equations & Inequalities',
+        nameBn: 'বীজগণিত, সমীকরণ ও অসমতা',
+        chapterNumber: 2,
+        topics: [
+          { code: 'algebra', name: 'Linear/Quadratic Equations, Exponents, Logs & Polynomials' },
+          { code: 'sequences_functions', name: 'Progressions, Functions, Age & Mixture Problems' },
+          { code: 'sets_and_probability', name: 'Sets, Venn Diagrams, Counting & Probability' },
         ],
       },
       {
         code: 'geometry_and_trig',
-        name: 'Geometry & Trigonometry',
+        name: 'Geometry, Mensuration & Trigonometry',
+        nameBn: 'জ্যামিতি, পরিমিতি ও ত্রিকোণমিতি',
+        chapterNumber: 3,
         topics: [
-          { code: 'geometry', name: 'Geometry, Triangles & Circles' },
-          { code: 'trigonometry', name: 'Trigonometry & Mensuration' },
+          { code: 'geometry', name: 'Lines, Angles, Triangles, Circles & Polygons' },
+          { code: 'mensuration_coordinate', name: 'Area, Volume, Surface Area & Basic Coordinate Geometry' },
+          { code: 'trigonometry', name: 'Trigonometric Ratios, Heights & Distances' },
         ],
       },
     ],
@@ -368,23 +421,91 @@ const CURRICULUM: Array<{
     name: 'Higher Mathematics',
     chapters: [
       {
-        code: 'higher_math_1',
-        name: 'Higher Math 1st Paper',
+        code: 'hm1_matrices_determinants',
+        name: 'Ch 1: Matrices & Determinants',
+        nameBn: 'ম্যাট্রিক্স ও নির্ণায়ক',
         paper: 1,
+        chapterNumber: 1,
         topics: [
-          { code: 'linear_algebra', name: 'Matrices & Determinants' },
-          { code: 'vectors', name: 'Vectors' },
-          { code: 'coordinate_geometry', name: 'Straight Lines & Circles' },
+          { code: 'linear_algebra', name: 'Matrices, Determinants, Inverse & Linear Systems' },
         ],
       },
       {
-        code: 'higher_math_2',
-        name: 'Higher Math 2nd Paper',
-        paper: 2,
+        code: 'hm1_vectors',
+        name: 'Ch 2: Vectors',
+        nameBn: 'ভেক্টর',
+        paper: 1,
+        chapterNumber: 2,
         topics: [
-          { code: 'calculus', name: 'Differentiation & Integration (Calculus)' },
-          { code: 'conics', name: 'Conics & Complex Numbers' },
-          { code: 'polynomials_complex', name: 'Polynomials, Statics & Dynamics' },
+          { code: 'vectors', name: 'Vector Algebra, Dot & Cross Products, Projections' },
+        ],
+      },
+      {
+        code: 'hm1_straight_lines_circles',
+        name: 'Ch 3 & 4: Straight Lines & Circles',
+        nameBn: 'সরলরেখা ও বৃত্ত',
+        paper: 1,
+        chapterNumber: 3,
+        topics: [
+          { code: 'coordinate_geometry', name: 'Coordinates, Slope, Straight Lines & Pair of Lines' },
+          { code: 'circles_2d', name: 'Circle Equations, Tangents, Normals & Chords' },
+        ],
+      },
+      {
+        code: 'hm1_permutations_trigonometry',
+        name: 'Ch 5–8: Permutations, Trigonometry & Functions',
+        nameBn: 'বিন্যাস-সমাবেশ, ত্রিকোণমিতি ও ফাংশন',
+        paper: 1,
+        chapterNumber: 5,
+        topics: [
+          { code: 'permutations_combinations', name: 'Permutations & Combinations' },
+          { code: 'hm_trigonometry', name: 'Trigonometric Ratios, Compound Angles & Equations' },
+          { code: 'functions_graphs', name: 'Domain, Range, Inverse Functions & Graphs' },
+        ],
+      },
+      {
+        code: 'hm1_calculus',
+        name: 'Ch 9 & 10: Differentiation & Integration',
+        nameBn: 'অন্তরীকরণ ও যোগজীকরণ',
+        paper: 1,
+        chapterNumber: 9,
+        topics: [
+          { code: 'limits_differentiation', name: 'Limits, Continuity, Derivatives & Maxima/Minima' },
+          { code: 'calculus', name: 'Indefinite/Definite Integrals, Area & Differential Calculus' },
+        ],
+      },
+      {
+        code: 'hm2_complex_polynomials',
+        name: 'Ch 1–5: Real Numbers, Complex Numbers, Polynomials & Binomials',
+        nameBn: 'জটিল সংখ্যা, বহুপদী ও দ্বিপদী বিস্তৃতি',
+        paper: 2,
+        chapterNumber: 1,
+        topics: [
+          { code: 'real_numbers_inequalities', name: 'Real Numbers, Inequalities & Linear Programming' },
+          { code: 'complex_numbers', name: 'Complex Numbers, Modulus, Argument & Roots of Unity' },
+          { code: 'polynomials_complex', name: 'Polynomial Equations, Roots & Binomial Theorem' },
+        ],
+      },
+      {
+        code: 'hm2_conics_inverse_trig',
+        name: 'Ch 6 & 7: Conics & Inverse Trigonometry',
+        nameBn: 'কণিক ও বিপরীত ত্রিকোণমিতি',
+        paper: 2,
+        chapterNumber: 6,
+        topics: [
+          { code: 'conics', name: 'Parabola, Ellipse & Hyperbola' },
+          { code: 'inverse_trigonometry', name: 'Inverse Trigonometric Functions & General Solutions' },
+        ],
+      },
+      {
+        code: 'hm2_mechanics_probability',
+        name: 'Ch 8–10: Statics, Dynamics & Probability',
+        nameBn: 'স্থিতিবিদ্যা, সমতলে বস্তুকণার গতি ও সম্ভাবনা',
+        paper: 2,
+        chapterNumber: 8,
+        topics: [
+          { code: 'statics_dynamics', name: 'Statics, Equilibrium, Projectiles & Plane Motion' },
+          { code: 'hm_probability', name: 'Probability Distributions, Variance & Dispersion' },
         ],
       },
     ],
@@ -394,21 +515,77 @@ const CURRICULUM: Array<{
     name: 'Physics',
     chapters: [
       {
-        code: 'physics_1',
-        name: 'Physics 1st Paper',
+        code: 'phys1_measurement_vectors',
+        name: 'Ch 1 & 2: Physical World, Measurement & Vectors',
+        nameBn: 'ভৌতজগৎ, পরিমাপ ও ভেক্টর',
         paper: 1,
+        chapterNumber: 1,
         topics: [
-          { code: 'mechanics', name: 'Mechanics, Kinematics, Work & Gravitation' },
-          { code: 'fluids_and_matter', name: 'Properties of Matter, Fluids & Elasticity' },
+          { code: 'measurement_units_vectors', name: 'Units, Dimensions, Error Analysis & Vector Mechanics' },
         ],
       },
       {
-        code: 'physics_2',
-        name: 'Physics 2nd Paper',
-        paper: 2,
+        code: 'phys1_mechanics_gravitation',
+        name: 'Ch 3–6: Kinematics, Newtonian Mechanics, Work-Energy & Gravitation',
+        nameBn: 'গতিবিদ্যা, নিউটনিয়ান বলবিদ্যা, কাজ-শক্তি ও মহাকর্ষ',
+        paper: 1,
+        chapterNumber: 3,
         topics: [
-          { code: 'electricity', name: 'Electricity, Magnetism & Optics' },
-          { code: 'modern_physics', name: 'Thermodynamics, Modern Physics & Semiconductors' },
+          { code: 'kinematics_dynamics', name: 'Linear & Projectile Motion, Newton Laws & Rotational Dynamics' },
+          { code: 'mechanics', name: 'Work, Energy, Power, Momentum & Gravitation' },
+        ],
+      },
+      {
+        code: 'phys1_matter_waves_gas',
+        name: 'Ch 7–10: Properties of Matter, Waves & Ideal Gas',
+        nameBn: 'পদার্থের গাঠনিক ধর্ম, পর্যাবৃত্ত গতি, তরঙ্গ ও আদর্শ গ্যাস',
+        paper: 1,
+        chapterNumber: 7,
+        topics: [
+          { code: 'fluids_and_matter', name: 'Elasticity, Surface Tension, Viscosity & Fluid Mechanics' },
+          { code: 'waves_shm_gas', name: 'Simple Harmonic Motion, Sound Waves & Kinetic Theory of Gases' },
+        ],
+      },
+      {
+        code: 'phys2_thermodynamics',
+        name: 'Ch 1: Thermodynamics',
+        nameBn: 'তাপগতিবিদ্যা',
+        paper: 2,
+        chapterNumber: 1,
+        topics: [
+          { code: 'thermodynamics', name: 'Laws of Thermodynamics, Heat Engines, Carnot & Entropy' },
+        ],
+      },
+      {
+        code: 'phys2_electricity_magnetism',
+        name: 'Ch 2–5: Electrostatics, Current, Magnetism & EM Induction',
+        nameBn: 'স্থির তড়িৎ, চলতড়িৎ, চৌম্বকত্ব ও তাড়িতচৌম্বক আবেশ',
+        paper: 2,
+        chapterNumber: 2,
+        topics: [
+          { code: 'electrostatics_capacitors', name: 'Coulomb Law, Electric Field, Potential & Capacitors' },
+          { code: 'electricity', name: 'Ohm Law, Circuits, Kirchhoff Rules, Magnetism & AC/Induction' },
+        ],
+      },
+      {
+        code: 'phys2_optics',
+        name: 'Ch 6 & 7: Geometrical & Physical Optics',
+        nameBn: 'জ্যামিতিক ও ভৌত আলোকবিজ্ঞান',
+        paper: 2,
+        chapterNumber: 6,
+        topics: [
+          { code: 'optics', name: 'Mirrors, Lenses, Interference, Diffraction & Polarization' },
+        ],
+      },
+      {
+        code: 'phys2_modern_semiconductors',
+        name: 'Ch 8–11: Modern Physics, Nuclear, Electronics & Astronomy',
+        nameBn: 'আধুনিক পদার্থবিজ্ঞান, পরমাণু ও ইলেকট্রনিক্স',
+        paper: 2,
+        chapterNumber: 8,
+        topics: [
+          { code: 'modern_physics', name: 'Relativity, Photoelectric Effect, Atomic Model & Radioactivity' },
+          { code: 'semiconductors_electronics', name: 'Semiconductors, Diodes, Transistors & Logic Gates' },
         ],
       },
     ],
@@ -418,21 +595,57 @@ const CURRICULUM: Array<{
     name: 'Chemistry',
     chapters: [
       {
-        code: 'chemistry_1',
-        name: 'Chemistry 1st Paper',
+        code: 'chem1_qualitative_bonding',
+        name: 'Ch 1–3: Lab Safety, Qualitative Chemistry & Chemical Bonding',
+        nameBn: 'গুণগত রসায়ন, পর্যায়বৃত্ত ধর্ম ও রাসায়নিক বন্ধন',
         paper: 1,
+        chapterNumber: 2,
         topics: [
-          { code: 'atomic_structure', name: 'Atomic Structure, Periodic Table & Bonding' },
-          { code: 'chemical_equilibrium', name: 'Chemical Equilibrium, Kinetics & Acids/Bases' },
+          { code: 'atomic_structure', name: 'Atomic Models, Quantum Numbers, Orbitals & Spectra' },
+          { code: 'periodic_bonding', name: 'Periodic Trends, Hybridization, VSEPR & Molecular Forces' },
+          { code: 'qualitative_analysis', name: 'Solubility Product, Salt/Ion Detection & Lab Safety' },
         ],
       },
       {
-        code: 'chemistry_2',
-        name: 'Chemistry 2nd Paper',
-        paper: 2,
+        code: 'chem1_chemical_changes',
+        name: 'Ch 4 & 5: Chemical Changes & Industrial/Vocational Chemistry',
+        nameBn: 'রাসায়নিক পরিবর্তন ও কর্মমুখী রসায়ন',
+        paper: 1,
+        chapterNumber: 4,
         topics: [
-          { code: 'organic_chemistry', name: 'Organic Chemistry & Hydrocarbons' },
-          { code: 'redox_electrochem', name: 'Quantitative Chemistry & Electrochemistry' },
+          { code: 'chemical_equilibrium', name: 'Kinetics, Kp/Kc Equilibrium, Le Chatelier, pH, Buffers & Thermochemistry' },
+        ],
+      },
+      {
+        code: 'chem2_environmental',
+        name: 'Ch 1: Environmental Chemistry',
+        nameBn: 'পরিবেশ রসায়ন',
+        paper: 2,
+        chapterNumber: 1,
+        topics: [
+          { code: 'environmental_chemistry', name: 'Gas Laws, Acid-Base Theories, Water Quality & Atmospheric Chemistry' },
+        ],
+      },
+      {
+        code: 'chem2_organic',
+        name: 'Ch 2: Organic Chemistry',
+        nameBn: 'জৈব রসায়ন',
+        paper: 2,
+        chapterNumber: 2,
+        topics: [
+          { code: 'organic_hydrocarbons', name: 'IUPAC Nomenclature, Isomerism, Alkanes, Alkenes, Alkynes & Benzene' },
+          { code: 'organic_chemistry', name: 'Functional Groups, Alcohols, Carbonyls, Amines, Mechanisms & Polymers' },
+        ],
+      },
+      {
+        code: 'chem2_quantitative_electrochem',
+        name: 'Ch 3–5: Quantitative Chemistry, Electrochemistry & Economic Chemistry',
+        nameBn: 'পরিমাণগত রসায়ন ও তড়িৎ রসায়ন',
+        paper: 2,
+        chapterNumber: 3,
+        topics: [
+          { code: 'quantitative_stoichiometry', name: 'Molarity, Titrations, Stoichiometry & Beer-Lambert Law' },
+          { code: 'redox_electrochem', name: 'Redox Reactions, Electrolysis, Faraday Laws, Nernst & Cells' },
         ],
       },
     ],
@@ -442,21 +655,65 @@ const CURRICULUM: Array<{
     name: 'Biology',
     chapters: [
       {
-        code: 'biology_1',
-        name: 'Biology 1st Paper (Botany)',
+        code: 'bio1_cell_microorganisms',
+        name: 'Ch 1–4: Cell Structure, Division, Cell Chemistry & Microorganisms',
+        nameBn: 'কোষ ও এর গঠন, কোষ বিভাজন, কোষ রসায়ন ও অণুজীব',
         paper: 1,
+        chapterNumber: 1,
         topics: [
-          { code: 'cell_biology', name: 'Cell Biology & Cell Division' },
-          { code: 'botany', name: 'Botany, Plant Physiology & Reproduction' },
+          { code: 'cell_biology', name: 'Cell Organelles, DNA/RNA, Mitosis, Meiosis & Biomolecules' },
+          { code: 'microorganisms', name: 'Viruses, Bacteria, Malaria & Microbe Diseases' },
         ],
       },
       {
-        code: 'biology_2',
-        name: 'Biology 2nd Paper (Zoology)',
-        paper: 2,
+        code: 'bio1_botany_taxonomy_tissue',
+        name: 'Ch 5–8: Algae/Fungi, Bryophytes, Angiosperms & Plant Tissue',
+        nameBn: 'শৈবাল-ছত্রাক, ব্রায়োফাইটা, নগ্নবীজী-আবৃতবীজী ও টিস্যুতন্ত্র',
+        paper: 1,
+        chapterNumber: 5,
         topics: [
-          { code: 'human_physiology', name: 'Human Physiology, Blood & Digestion' },
-          { code: 'genetics', name: 'Genetics, Evolution & Biotechnology' },
+          { code: 'plant_taxonomy_tissue', name: 'Algae, Fungi, Bryophyta, Pteridophyta, Angiosperms & Tissue System' },
+        ],
+      },
+      {
+        code: 'bio1_physiology_biotech',
+        name: 'Ch 9–12: Plant Physiology, Reproduction & Biotechnology',
+        nameBn: 'উদ্ভিদ শারীরতত্ত্ব, প্রজনন ও জীবপ্রযুক্তি',
+        paper: 1,
+        chapterNumber: 9,
+        topics: [
+          { code: 'botany', name: 'Photosynthesis, Respiration, Transpiration, Reproduction & Plant Biotech' },
+        ],
+      },
+      {
+        code: 'bio2_diversity_anatomy',
+        name: 'Ch 1 & 2: Animal Diversity & Representative Animals',
+        nameBn: 'প্রাণির বিভিন্নতা ও পরিচিতি',
+        paper: 2,
+        chapterNumber: 1,
+        topics: [
+          { code: 'animal_diversity', name: 'Animal Phyla Classification, Hydra, Grasshopper & Rohu Fish' },
+        ],
+      },
+      {
+        code: 'bio2_human_physiology',
+        name: 'Ch 3–10: Human Physiology & Immunity',
+        nameBn: 'মানব শারীরতত্ত্ব ও প্রতিরক্ষা',
+        paper: 2,
+        chapterNumber: 3,
+        topics: [
+          { code: 'digestion_circulation_respiration', name: 'Digestion, Blood, Heart Circulation & Respiration' },
+          { code: 'human_physiology', name: 'Excretion, Locomotion, Nervous/Endocrine Control, Reproduction & Immunity' },
+        ],
+      },
+      {
+        code: 'bio2_genetics_evolution',
+        name: 'Ch 11 & 12: Genetics, Evolution & Animal Behavior',
+        nameBn: 'জিনতত্ত্ব ও বিবর্তন',
+        paper: 2,
+        chapterNumber: 11,
+        topics: [
+          { code: 'genetics', name: 'Mendelian Inheritance, Sex-Linked Disorders, Evolution & Behavior' },
         ],
       },
     ],
@@ -466,26 +723,100 @@ const CURRICULUM: Array<{
     name: 'Analytical & Critical Reasoning',
     chapters: [
       {
-        code: 'reasoning',
-        name: 'Analytical & Verbal Reasoning',
+        code: 'analytical_critical',
+        name: 'Critical Reasoning & Argument Analysis',
+        nameBn: 'যৌক্তিক বিশ্লেষণ ও যুক্তিতর্ক',
+        chapterNumber: 1,
         topics: [
-          { code: 'critical_reasoning', name: 'Critical Reasoning & Logic' },
-          { code: 'analytical_puzzles', name: 'Analytical Puzzles & Sequences' },
+          { code: 'critical_reasoning', name: 'Assumptions, Strengthen/Weaken, Inference & Logic' },
+        ],
+      },
+      {
+        code: 'analytical_puzzles_ds',
+        name: 'Puzzles, Seating, Series & Data Sufficiency',
+        nameBn: 'পাজল, ধারা ও ডেটা সাফিশিয়েন্সি',
+        chapterNumber: 2,
+        topics: [
+          { code: 'analytical_puzzles', name: 'Seating, Ranking, Blood Relations, Patterns & Data Sufficiency' },
+        ],
+      },
+    ],
+  },
+  {
+    code: 'bangla',
+    name: 'Bangla',
+    chapters: [
+      {
+        code: 'bangla_literature',
+        name: 'Bangla 1st Paper: Prose, Poetry & Sahopath',
+        nameBn: 'বাংলা ১ম পত্র: গদ্য, পদ্য ও সহপাঠ',
+        paper: 1,
+        chapterNumber: 1,
+        topics: [
+          { code: 'bangla_prose_poetry', name: 'সাহিত্যপাঠ (গদ্য ও পদ্য) এবং সহপাঠ' },
+        ],
+      },
+      {
+        code: 'bangla_grammar',
+        name: 'Bangla 2nd Paper: Grammar & Composition',
+        nameBn: 'বাংলা ২য় পত্র: ব্যাকরণ ও বিরচন',
+        paper: 2,
+        chapterNumber: 1,
+        topics: [
+          { code: 'bangla_byakoron', name: 'ধ্বনি, সন্ধি, সমাস, উপসর্গ, কারক ও পদ প্রকরণ' },
+          { code: 'bangla_bagdhara_shuddhi', name: 'বাগধারা, বানান শুদ্ধি, সমার্থক শব্দ ও প্রয়োগ' },
+        ],
+      },
+    ],
+  },
+  {
+    code: 'ict',
+    name: 'Information & Communication Technology (ICT)',
+    chapters: [
+      {
+        code: 'ict_systems_networking',
+        name: 'Ch 1 & 2: ICT World, Communication Systems & Networking',
+        nameBn: 'তথ্য ও যোগাযোগ প্রযুক্তি ও নেটওয়ার্কিং',
+        paper: 1,
+        chapterNumber: 1,
+        topics: [
+          { code: 'ict_networking', name: 'Global Village, Cryptography, Biometrics, Topology & Networking' },
+        ],
+      },
+      {
+        code: 'ict_number_logic_web_prog',
+        name: 'Ch 3–6: Number Systems, Digital Logic, HTML, C & SQL',
+        nameBn: 'সংখ্যা পদ্ধতি, ডিজিটাল ডিভাইস, HTML, C ও ডেটাবেস',
+        paper: 1,
+        chapterNumber: 3,
+        topics: [
+          { code: 'ict_number_logic', name: 'Number Systems, Binary Arithmetic, Boolean Algebra & Logic Gates' },
+          { code: 'ict_web_c_db', name: 'HTML Web Design, C Programming & SQL Database' },
         ],
       },
     ],
   },
   {
     code: 'gk',
-    name: 'General Knowledge & ICT',
+    name: 'General Knowledge & Affairs',
     chapters: [
       {
-        code: 'general_affairs',
-        name: 'Bangladesh, International & ICT',
+        code: 'gk_bangladesh',
+        name: 'Bangladesh Affairs, History & Constitution',
+        nameBn: 'বাংলাদেশ বিষয়াবলি ও মুক্তিযুদ্ধ',
+        chapterNumber: 1,
         topics: [
-          { code: 'bangladesh_affairs', name: 'Bangladesh Affairs & Constitution' },
-          { code: 'international_affairs', name: 'International Affairs & Current Events' },
-          { code: 'ict_fundamentals', name: 'ICT & Computing Fundamentals' },
+          { code: 'bangladesh_affairs', name: 'Liberation War 1971, Constitution, Geography & Economy' },
+        ],
+      },
+      {
+        code: 'gk_international',
+        name: 'International Affairs & Organizations',
+        nameBn: 'আন্তর্জাতিক বিষয়াবলি',
+        chapterNumber: 2,
+        topics: [
+          { code: 'international_affairs', name: 'UN, Treaties, Capitals, Currencies & Global Affairs' },
+          { code: 'ict_fundamentals', name: 'Computing, Everyday Science & Technology Basics' },
         ],
       },
     ],
@@ -764,19 +1095,42 @@ async function seedCurriculumAndBlueprints(q: Queryable) {
     for (let idx = 0; idx < subj.chapters.length; idx++) {
       const ch = subj.chapters[idx];
       const { rows: [cr] } = await q.query<any>(
-        `INSERT INTO chapters (subject_id, paper, code, name, sort_order) VALUES ($1, $2, $3, $4, $5)
-         ON CONFLICT (subject_id, code) DO UPDATE SET name = EXCLUDED.name, paper = EXCLUDED.paper, sort_order = EXCLUDED.sort_order
+        `INSERT INTO chapters (subject_id, paper, chapter_number, code, name, name_bn, sort_order)
+         VALUES ($1, $2, $3, $4, $5, $6, $7)
+         ON CONFLICT (subject_id, code) DO UPDATE SET
+           name = EXCLUDED.name,
+           name_bn = EXCLUDED.name_bn,
+           paper = EXCLUDED.paper,
+           chapter_number = EXCLUDED.chapter_number,
+           sort_order = EXCLUDED.sort_order
          RETURNING id`,
-        [sr.id, ch.paper ?? null, ch.code, ch.name, idx + 1],
+        [sr.id, ch.paper ?? null, ch.chapterNumber ?? idx + 1, ch.code, ch.name, ch.nameBn ?? null, idx + 1],
       );
-      for (const tp of ch.topics) {
+      for (let tidx = 0; tidx < ch.topics.length; tidx++) {
+        const tp = ch.topics[tidx];
         await q.query(
-          `INSERT INTO topics (chapter_id, code, name) VALUES ($1, $2, $3)
-           ON CONFLICT (chapter_id, code) DO UPDATE SET name = EXCLUDED.name`,
-          [cr.id, tp.code, tp.name],
+          `INSERT INTO topics (chapter_id, code, name, name_bn, sort_order) VALUES ($1, $2, $3, $4, $5)
+           ON CONFLICT (chapter_id, code) DO UPDATE SET
+             name = EXCLUDED.name,
+             name_bn = COALESCE(EXCLUDED.name_bn, topics.name_bn),
+             sort_order = EXCLUDED.sort_order`,
+          [cr.id, tp.code, tp.name, tp.nameBn ?? null, tidx + 1],
         );
       }
     }
+    const validChapterCodes = subj.chapters.map((c) => c.code);
+    await q.query(
+      `DELETE FROM topics t USING chapters c
+       WHERE t.chapter_id = c.id AND c.subject_id = $1 AND c.code <> ALL($2::text[])
+         AND NOT EXISTS (SELECT 1 FROM questions q WHERE q.topic_id = t.id)`,
+      [sr.id, validChapterCodes],
+    );
+    await q.query(
+      `DELETE FROM chapters c
+       WHERE c.subject_id = $1 AND c.code <> ALL($2::text[])
+         AND NOT EXISTS (SELECT 1 FROM topics t WHERE t.chapter_id = c.id)`,
+      [sr.id, validChapterCodes],
+    );
   }
 
   for (const cat of EXAM_CATEGORIES) {
