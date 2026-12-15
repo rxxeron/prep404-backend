@@ -999,6 +999,14 @@ export function createBilling(deps: { db: Db; bus: Bus; verify: Verifier; webhoo
     return db.tx(async (q) => {
       // the history trigger records who made the change (payment_events.actor_id)
       await q.query(`SELECT set_config('billing.actor_id', $1, true)`, [actor.userId]);
+      // Manual payments are approved only against the receiving wallet's own SMS for this TrxID; the learner's word alone
+      // is never enough. Lock that SMS before the payment, the same order as link-sms and the SMS auto-match, so two
+      // finance actions on one payment wait for each other instead of deadlocking.
+      const { rows: [peek] } = await q.query<any>(`SELECT provider, wallet, provider_txn_id FROM payments WHERE id = $1`, [id]);
+      const { rows: [s] } = approve && peek?.provider === 'manual'
+        ? await q.query<any>(`SELECT id, amount_paisa, sender_number FROM sms_inbox
+            WHERE wallet = $1 AND trx_id = upper($2) AND matched_payment_id IS NULL FOR UPDATE`, [peek.wallet, peek.provider_txn_id ?? ''])
+        : { rows: [] as any[] };
       const { rows: [p] } = await q.query<any>(`SELECT status, provider, wallet, provider_txn_id, amount_paisa, payer_phone FROM payments WHERE id = $1 FOR UPDATE`, [id]);
       if (!p || p.status !== 'under_review') throw conflict('not_under_review', 'payment is not awaiting review');
       if (!approve) { await q.query(`UPDATE payments SET status = 'failed', verified_by = $2 WHERE id = $1`, [id, actor.userId]); return { status: 'failed' }; }
@@ -1006,10 +1014,9 @@ export function createBilling(deps: { db: Db; bus: Bus; verify: Verifier; webhoo
         await settle(q, id, p.provider_txn_id, Number(p.amount_paisa), actor.userId);
         return { status: 'succeeded' };
       }
-      // Manual payments are approved only against the receiving wallet's own SMS for this TrxID; the learner's word alone
-      // is never enough. Without one the payment stays in review (a TrxID typo goes through link-sms instead).
-      const { rows: [s] } = await q.query<any>(`SELECT id, amount_paisa, sender_number FROM sms_inbox
-        WHERE wallet = $1 AND trx_id = upper($2) AND matched_payment_id IS NULL FOR UPDATE`, [p.wallet, p.provider_txn_id ?? '']);
+      // Re-checked under the payment lock: the SMS found above must still be for this payment's wallet and TrxID.
+      if (p.wallet !== peek.wallet || p.provider_txn_id !== peek.provider_txn_id) throw conflict('payment_changed', 'the payment changed; try again');
+      // Without the SMS the payment stays in review (a TrxID typo goes through link-sms instead).
       if (!s) throw conflict('sms_required', 'no SMS from the receiving wallet shows this TrxID yet; the payment stays in review');
       if (Number(s.amount_paisa) < Number(p.amount_paisa)) throw conflict('amount_short', 'the SMS amount is less than the payment');
       await settle(q, id, p.provider_txn_id, Number(p.amount_paisa), actor.userId);
