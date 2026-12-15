@@ -135,7 +135,7 @@ export function catalog(app: FastifyInstance, deps: { db: Db }) {
           'examDate', c.exam_date, 'exam_date', c.exam_date,
           'exam_time', COALESCE(c.exam_time, ''),
           'applicationFeePaisa', c.application_fee_paisa,
-          'application_fee', CASE WHEN c.application_fee_paisa IS NOT NULL THEN 'BDT ' || (c.application_fee_paisa / 100)::text ELSE COALESCE(c.application_fee, 'TBA') END,
+          'application_fee', CASE WHEN c.application_fee_paisa IS NOT NULL THEN 'BDT ' || CASE WHEN mod(c.application_fee_paisa, 100) = 0 THEN (c.application_fee_paisa / 100)::text ELSE to_char(c.application_fee_paisa / 100.0, 'FM9999999999990.00') END ELSE COALESCE(c.application_fee, 'TBA') END,
           'venue', COALESCE(c.venue, ''), 'notes', COALESCE(c.notes, ''), 'status', COALESCE(c.status, 'upcoming'),
           'source', c.source_url, 'requirements', c.requirements, 'questionTypes', c.question_types)
           ORDER BY coalesce(c.slot_number, 1), coalesce(c.applications_close, c.exam_date))

@@ -55,6 +55,18 @@ test('catalog institutions seeds private universities, BD schools/colleges, and 
   assert.ok(brac.academic_units.length >= 5);
   assert.ok(brac.admission_cycles.length >= 1);
 
+  await contentDb.query(
+    `INSERT INTO admission_cycles (institution_id, label, semester, applications_open, applications_close, exam_date, application_fee_paisa, application_fee, source_url, updated_by)
+     VALUES ($1, 'Summer 2027 (Fractional)', 'Summer', '2027-01-01', '2027-06-01', '2027-06-15', 150050, NULL, 'https://bracu.ac.bd/admissions', $2),
+            ($1, 'Fall 2027 (Zero)', 'Fall', '2027-01-01', '2027-09-01', '2027-09-15', 0, NULL, 'https://bracu.ac.bd/admissions', $2)`,
+    [brac.id, randomUUID()],
+  );
+  const feeRes = await content.app.inject({ method: 'GET', url: '/api/v2/catalog/institutions' });
+  assert.equal(feeRes.statusCode, 200);
+  const bracCycles = JSON.parse(feeRes.body).institutions.find((u: any) => u.code === 'BRACU').admission_cycles;
+  assert.equal(bracCycles.find((c: any) => c.label === 'Summer 2027 (Fractional)').application_fee, 'BDT 1500.50');
+  assert.equal(bracCycles.find((c: any) => c.label === 'Fall 2027 (Zero)').application_fee, 'BDT 0');
+
   const collegeRes = await content.app.inject({ method: 'GET', url: '/api/v2/catalog/institutions?q=notre%20dame&medium=hsc&isCollege=true&limit=20' });
   assert.equal(collegeRes.statusCode, 200);
   const colleges = JSON.parse(collegeRes.body).institutions;
