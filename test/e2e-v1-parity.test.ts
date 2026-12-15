@@ -134,7 +134,9 @@ test('SMS near-match: a one-letter TrxID typo is suggested, and linking it settl
   const c = await call(billing.app, 'GET', `/api/v2/management/billing/payments/${pay}/sms-candidates`, fin);
   assert.deepEqual(c.body.candidates.map((x: any) => [x.id, x.trxDistance]), [[sms, 1]]);
   assert.equal((await call(billing.app, 'POST', `/api/v2/management/billing/payments/${pay}/link-sms`, sup, { smsId: sms })).status, 403);
-  assert.deepEqual((await call(billing.app, 'POST', `/api/v2/management/billing/payments/${pay}/link-sms`, fin, { smsId: sms })).body, { status: 'succeeded' });
+  assert.equal((await call(billing.app, 'POST', `/api/v2/management/billing/payments/${pay}/link-sms`, fin, { smsId: sms })).body.status, 'awaiting_second_approval');
+  const fin2 = await token(randomUUID(), 'finance');
+  assert.deepEqual((await call(billing.app, 'POST', `/api/v2/management/billing/payments/${pay}/link-sms`, fin2, { smsId: sms })).body, { status: 'succeeded' });
   assert.equal((await call(billing.app, 'POST', `/api/v2/management/billing/payments/${pay}/link-sms`, fin, { smsId: sms })).body.error, 'sms_already_linked');
   const [row] = (await lite.query<any>(`SELECT p.status, s.matched_payment_id FROM billing.payments p, billing.sms_inbox s WHERE p.id = $1 AND s.id = $2`, [pay, sms])).rows;
   assert.deepEqual([row.status, row.matched_payment_id], ['succeeded', pay]);

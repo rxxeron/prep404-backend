@@ -141,7 +141,9 @@ sql(`INSERT INTO billing.plans VALUES ('pro_season', 'Pro Season', 99900, 120, '
 const fin = await token(randomUUID(), 'finance'); const cc = `LS${tag.slice(-6).toUpperCase()}`;
 check('finance creates a coupon', (await call('POST', '/api/v2/management/coupons', fin, { code: cc, kind: 'percent', value: 20, endsAt: new Date(Date.now() + 86_400_000).toISOString() })).status === 201);
 check('coupon checked: 20% off', (await call('POST', '/api/v2/billing/coupons/check', t3, { code: cc.toLowerCase(), planCode: 'pro_season' })).body?.coupon?.amountPaisa === 79920);
-check('checkout charges the discounted price', (await call('POST', '/api/v2/billing/checkout', t3, { planCode: 'pro_season', provider: 'manual', wallet: 'bkash', phone: '01812555019', couponCode: cc })).body?.amountPaisa === 79920);
+const mco = (await call('POST', '/api/v2/billing/checkout', t3, { planCode: 'pro_season', provider: 'manual', wallet: 'bkash', phone: '01812555019', couponCode: cc })).body;
+// a manual checkout also takes a few taka off (matchDiscountPaisa) so the wallet SMS amount pins it
+check('checkout charges the discounted price', mco?.amountPaisa + mco?.matchDiscountPaisa === 79920 && mco?.matchDiscountPaisa > 0);
 
 console.log(`\n${passed} passed, ${failed} failed`);
 process.exit(failed ? 1 : 0);

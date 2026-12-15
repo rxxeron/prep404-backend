@@ -33,7 +33,7 @@ const one = async (sql: string, p: unknown[] = []) => (await lite.query<any>(sql
 const fails = async (sql: string, p: unknown[] = []) => { try { await lite.query(sql, p); return null; } catch (e: any) { return String(e.message); } };
 const raw = { query: (s: string, p?: unknown[]) => lite.query(s, p as any[]) as any };
 
-let identity: any, billing: any; const U = randomUUID(); let uTok: string, fin: string; let dir: string;
+let identity: any, billing: any; const U = randomUUID(); let uTok: string, fin: string, fin2: string; let dir: string;
 before(async () => {
   lite = new PGlite({ extensions: { btree_gist } });
   const d = new URL('../db/migrations/', import.meta.url);
@@ -42,7 +42,7 @@ before(async () => {
   identity = createIdentity({ db: dbs.identity, bus, verify });
   billing = createBilling({ db: dbs.billing, bus, verify, webhookSecrets: {} });
   createProgress({ db: dbs.progress, bus, verify });
-  [uTok, fin] = await Promise.all([token(U), token(randomUUID(), 'finance')]);
+  [uTok, fin, fin2] = await Promise.all([token(U), token(randomUUID(), 'finance'), token(randomUUID(), 'finance')]);
   await lite.exec(`INSERT INTO billing.plans VALUES ('pro_monthly', 'Pro', 29900, 30, '{ai_tutor}', true)`);
   dir = mkdtempSync(join(tmpdir(), 'prep404-archive-'));
 });
@@ -88,6 +88,7 @@ const paidPayment = () => paid ??= (async () => {
   await call(billing.app, 'POST', `/api/v2/billing/payments/${co.body.paymentId}/manual`, uTok, { txnId: 'TRX9A1B2C4' });
   await receiverSms('TRX9A1B2C4', 29900);
   await call(billing.app, 'POST', `/api/v2/management/billing/payments/${co.body.paymentId}/verify`, fin, { approve: true });
+  await call(billing.app, 'POST', `/api/v2/management/billing/payments/${co.body.paymentId}/verify`, fin2, { approve: true });
   return co.body.paymentId as string;
 })();
 test('money: amounts and parties are fixed, nothing is deleted, every change is in the chained history with who made it', async () => {
@@ -98,9 +99,10 @@ test('money: amounts and parties are fixed, nothing is deleted, every change is 
   assert.match((await fails(`UPDATE billing.payments SET user_id = gen_random_uuid() WHERE id = $1`, [paymentId]))!, /cannot be changed/);
   assert.match((await fails(`DELETE FROM billing.payments WHERE id = $1`, [paymentId]))!, /never deleted/);
   await receiverSms('TRX9A1B2C3', 29900);
-  assert.equal((await call(billing.app, 'POST', `/api/v2/management/billing/payments/${paymentId}/verify`, fin, { approve: true })).body.status, 'succeeded');
+  assert.equal((await call(billing.app, 'POST', `/api/v2/management/billing/payments/${paymentId}/verify`, fin, { approve: true })).body.status, 'awaiting_second_approval');
+  assert.equal((await call(billing.app, 'POST', `/api/v2/management/billing/payments/${paymentId}/verify`, fin2, { approve: true })).body.status, 'succeeded');
   const hist = (await lite.query<any>(`SELECT op, changes, actor_id FROM billing.payment_events WHERE entity = 'payment' AND entity_id = $1 ORDER BY id`, [paymentId])).rows;
-  assert.equal(hist[0].op, 'insert'); assert.equal(Number(hist[0].changes.amount_paisa), 29900);
+  assert.equal(hist[0].op, 'insert'); assert.equal(Number(hist[0].changes.amount_paisa), co.body.amountPaisa);
   assert.deepEqual(hist.slice(1).map((h) => h.changes.status?.[1]).filter(Boolean), ['under_review', 'succeeded']);
   assert.ok(hist.find((h) => h.changes.status?.[1] === 'succeeded').actor_id, 'the approval names the finance user');
   assert.equal((await one(`SELECT count(*)::int n FROM billing.payment_events WHERE entity = 'subscription'`)).n, 1);

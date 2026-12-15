@@ -22,7 +22,7 @@ async function call(app: any, method: string, url: string, auth?: string, body?:
 }
 
 let lite: PGlite; let billing: any; let clock = Date.parse('2026-12-12T10:00:00Z');
-let fin: string, learner: () => Promise<string>;
+let fin: string, fin2: string, learner: () => Promise<string>;
 const iso = (ms: number) => new Date(ms).toISOString();
 const DAY = 86_400_000;
 before(async () => {
@@ -30,7 +30,7 @@ before(async () => {
   const dir = new URL('../db/migrations/', import.meta.url);
   for (const f of readdirSync(dir).sort()) await lite.exec(readFileSync(new URL(f, dir), 'utf8'));
   billing = createBilling({ db: pgliteDb(lite, 'billing'), bus: memoryBus(), verify, webhookSecrets: {}, now: () => new Date(clock) });
-  fin = await token(randomUUID(), 'finance');
+  fin = await token(randomUUID(), 'finance'); fin2 = await token(randomUUID(), 'finance');
   learner = () => token(randomUUID());
   await lite.exec(`INSERT INTO billing.plans VALUES ('pro_monthly', 'Pro Monthly', 29900, 30, '{ai_tutor}', true),
     ('pro_season', 'Pro Season', 99900, 120, '{ai_tutor,unlimited_mocks}', true), ('free', 'Free', 0, 3650, '{}', true)`);
@@ -74,11 +74,14 @@ test('checkout charges the discounted price, and a fixed discount never takes a 
   const t = await learner();
   const p = await checkout(t, 'HSC26');
   assert.equal(p.status, 201);
-  assert.deepEqual([p.body.listPricePaisa, p.body.discountPaisa, p.body.amountPaisa, p.body.couponCode], [99900, 19980, 79920, 'HSC26']);
+  // a manual checkout also takes a few taka off (matchDiscountPaisa) so the wallet SMS amount pins it
+  assert.deepEqual([p.body.listPricePaisa, p.body.discountPaisa, p.body.amountPaisa + p.body.matchDiscountPaisa, p.body.couponCode], [99900, 19980, 79920, 'HSC26']);
+  assert.ok(p.body.matchDiscountPaisa >= 100 && p.body.matchDiscountPaisa <= 900);
   await mk({ code: 'HUGE1', kind: 'fixed', value: 10_000_000 });
   const h = await checkout(await learner(), 'HUGE1', 'pro_monthly');
-  assert.equal(h.body.amountPaisa, 100); assert.equal(h.body.discountPaisa, 29800);
-  const plain = await checkout(t); assert.deepEqual([plain.body.amountPaisa, plain.body.discountPaisa, plain.body.couponCode], [99900, 0, null]);
+  assert.equal(h.body.amountPaisa, 100); assert.equal(h.body.discountPaisa, 29800); assert.equal(h.body.matchDiscountPaisa, 0, 'already at the minimum: nothing more off');
+  assert.equal((await checkout(await learner(), 'HUGE1', 'pro_monthly')).body.error, 'manual_busy', 'and only one open checkout at that amount');
+  const plain = await checkout(t); assert.deepEqual([plain.body.amountPaisa + plain.body.matchDiscountPaisa, plain.body.discountPaisa, plain.body.couponCode], [99900, 0, null]);
   const me = await call(billing.app, 'GET', '/api/v2/billing/me', t);
   assert.ok(me.body.payments.some((x: any) => x.coupon_code === 'HSC26' && Number(x.discount_paisa) === 19980));
 });
@@ -91,11 +94,13 @@ test('one use per learner; a failed payment gives the use back; approving the di
   assert.equal((await checkout(t, 'ONCE1')).body.error, 'coupon_used');
   // the learner sends money, finance rejects it: the code is free for them again
   assert.equal((await call(billing.app, 'POST', `/api/v2/billing/payments/${first.body.paymentId}/manual`, t, { txnId: 'TRXONCE001' })).status, 200);
-  assert.equal((await call(billing.app, 'POST', `/api/v2/management/billing/payments/${first.body.paymentId}/verify`, fin, { approve: false })).body.status, 'failed');
+  assert.equal((await call(billing.app, 'POST', `/api/v2/management/billing/payments/${first.body.paymentId}/verify`, fin, { approve: false })).body.status, 'awaiting_second_approval');
+  assert.equal((await call(billing.app, 'POST', `/api/v2/management/billing/payments/${first.body.paymentId}/verify`, fin2, { approve: false })).body.status, 'failed');
   const retry = await checkout(t, 'ONCE1'); assert.equal(retry.status, 201);
   await call(billing.app, 'POST', `/api/v2/billing/payments/${retry.body.paymentId}/manual`, t, { txnId: 'TRXONCE002' });
   await receiverSms('TRXONCE002', Number(retry.body.amountPaisa));
-  assert.equal((await call(billing.app, 'POST', `/api/v2/management/billing/payments/${retry.body.paymentId}/verify`, fin, { approve: true })).body.status, 'succeeded');
+  assert.equal((await call(billing.app, 'POST', `/api/v2/management/billing/payments/${retry.body.paymentId}/verify`, fin, { approve: true })).body.status, 'awaiting_second_approval');
+  assert.equal((await call(billing.app, 'POST', `/api/v2/management/billing/payments/${retry.body.paymentId}/verify`, fin2, { approve: true })).body.status, 'succeeded');
   const me = await call(billing.app, 'GET', '/api/v2/billing/me', t);
   assert.ok(me.body.entitlements.features.includes('unlimited_mocks'), 'paying the discounted amount is a full payment');
 });

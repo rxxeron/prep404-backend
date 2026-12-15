@@ -187,7 +187,9 @@ test('billing: manual payment needs finance approval', async () => {
   assert.equal((await call(billing.app, 'POST', `/api/v2/management/billing/payments/${co.body.paymentId}/verify`, aTok, { approve: true })).status, 403);
   assert.equal((await call(billing.app, 'POST', `/api/v2/management/billing/payments/${co.body.paymentId}/verify`, finTok, { approve: true })).body.error, 'sms_required');
   await receiverSms('TXN9ABC12', 29900);
-  const v = await call(billing.app, 'POST', `/api/v2/management/billing/payments/${co.body.paymentId}/verify`, finTok, { approve: true });
+  const v1 = await call(billing.app, 'POST', `/api/v2/management/billing/payments/${co.body.paymentId}/verify`, finTok, { approve: true });
+  assert.equal(v1.body.status, 'awaiting_second_approval', 'one finance person only proposes');
+  const v = await call(billing.app, 'POST', `/api/v2/management/billing/payments/${co.body.paymentId}/verify`, await token(randomUUID(), 'finance'), { approve: true });
   assert.equal(v.body.status, 'succeeded');
   assert.equal((await call(billing.app, 'POST', `/api/v2/management/billing/payments/${co.body.paymentId}/verify`, finTok, { approve: true })).status, 409);
 });
