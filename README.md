@@ -1,6 +1,8 @@
 # Prep404 Core v2
 
-A clean-slate backend built beside the current `microservices/prep404-*` services. It has 8 domain services and one Postgres schema per service. Services talk only through events (transactional outbox → Redis Streams → idempotent inbox).
+A clean-slate backend for Prep404 (`https://api.prep404.app`). It has 8 domain services and one Postgres schema per service on Prep404's **self-hosted PostgreSQL 18 cluster (AWS Lightsail)**. Services talk only through events (transactional outbox → Redis Streams → idempotent inbox).
+
+> **Strict Rule (Supabase Auth-Only):** Supabase is used **exclusively for Authentication / JWT / JWKS** (Google Sign-In, Email/Password signup & verification, and `app_metadata` staff roles). **Never** use Supabase for PostgreSQL, PostgREST, storage, or migrations.
 
 - Design: [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md)
 - Load and failure simulation: [docs/SIMULATION_REPORT.md](docs/SIMULATION_REPORT.md) (`npm run sim`)

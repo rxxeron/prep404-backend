@@ -1,7 +1,10 @@
 # Prep404 Core v2 — Architecture
 
-Status: **design, validated by simulation** (see `docs/SIMULATION_REPORT.md`, produced by `npm run sim`).
-v2 lives beside the current backend. Nothing in `microservices/prep404-*` is changed until a cut-over is chosen.
+Status: **live on AWS Lightsail (`postgres:18` self-hosted, single-server Compose stack)**; see `docs/SIMULATION_REPORT.md` (`npm run sim`) and `deploy/lightsail/README.md`.
+
+> [!IMPORTANT]
+> **Strict Auth vs. Database Boundary:**
+> **Supabase is Auth-only** (Google Sign-In, Email/Password signup & verification, JWT/JWKS verification, and `app_metadata.prep404_staff_role`). **Supabase MUST NEVER be used as the PostgreSQL database**, PostgREST query layer, storage, or migration target. All data lives exclusively in Prep404's self-hosted PostgreSQL 18 instance.
 
 ## 1. Goals and load targets
 
@@ -10,7 +13,7 @@ v2 lives beside the current backend. Nothing in `microservices/prep404-*` is cha
 | Concurrent learners at an exam deadline | 10,000 submitting inside ~2 min | spec §12 |
 | Submit API | p99 < 800 ms, 0 lost submissions, 0 double-ranked attempts | spec §4.2 |
 | Live battles | 2,000 concurrent duels (4,000 sockets), 15 s rounds | spec §2.7 |
-| Postgres connections | ≤ 120 total for the whole platform (Supabase pooler budget) | infra |
+| Postgres connections | Self-hosted PostgreSQL 18 (`max_connections=60` on current single-node Lightsail Compose; ≤ 120 budget if scaled) | infra |
 | One service down | every other learner flow keeps working | new |
 
 ## 2. Service map (bounded contexts)
