@@ -403,18 +403,27 @@ export function createBilling(deps: { db: Db; bus: Bus; verify: Verifier; webhoo
     const [abandonMin, minPayable, expiryMin, offsetMaxTaka] = await Promise.all([cfg.get('billing.checkout_abandon_min'),
       cfg.get('billing.min_payable_paisa'), cfg.get('billing.manual_checkout_expiry_min'), cfg.get('billing.manual_amount_offset_max_taka')]);
     const p = await db.tx(async (q) => {
+      // Lock order, the same in every checkout: wallet amount lock, then coupon row, then any write (each write takes the
+      // payment_events chain lock until commit). Taking a lock after a write could deadlock with another checkout.
+      // Manual: the wallet lock orders concurrent checkouts on one wallet so two never get the same amount.
+      if (b.provider === 'manual') await q.query(`SELECT pg_advisory_xact_lock(hashtext($1))`, [`billing.manual_amount:${b.wallet}`]);
+      // the coupon row lock orders checkouts with the same code, so its caps hold under concurrency
+      if (b.couponCode) await q.query(`SELECT 1 FROM coupons WHERE code = $1 FOR UPDATE`, [b.couponCode]);
+      const at = now();
       // abandoned hosted checkouts (no IPN within billing.checkout_abandon_min) are closed so they never pile up
       await q.query(`UPDATE payments SET status = 'failed', review_reason = 'abandoned' WHERE user_id = $1 AND provider = 'sslcommerz'
-        AND status = 'pending' AND created_at < $2`, [me.userId, new Date(now().getTime() - abandonMin * 60_000)]);
+        AND status = 'pending' AND created_at < $2`, [me.userId, new Date(at.getTime() - abandonMin * 60_000)]);
+      // this learner's manual checkouts that ran out unpaid (no TrxID sent) are closed too, so they stop holding a coupon
+      // use. Money that still arrives for one stays unmatched in the SMS inbox, where finance can link it to a payment.
+      await q.query(`UPDATE payments SET status = 'failed', review_reason = 'expired' WHERE user_id = $1 AND provider = 'manual'
+        AND status = 'pending' AND expires_at <= $2`, [me.userId, at]);
       // stamped with the service clock, the same one the 30-minute abandon rule above compares against
-      // the coupon row lock orders checkouts with the same code, so its caps hold under concurrency
       const cp = b.couponCode ? await quoteCoupon(q, me.userId, b.couponCode, plan, true, minPayable) : null;
-      const at = now(); const base = Number(cp ? cp.amountPaisa : plan.price_paisa);
+      const base = Number(cp ? cp.amountPaisa : plan.price_paisa);
       // Manual: ask for the price minus a few taka, an amount no other open checkout on this wallet is waiting for, so the
-      // SMS amount pins the checkout. The wallet lock orders concurrent checkouts so two never get the same amount.
+      // SMS amount pins the checkout.
       let offset = 0, expiresAt: Date | null = null;
       if (b.provider === 'manual') {
-        await q.query(`SELECT pg_advisory_xact_lock(hashtext($1))`, [`billing.manual_amount:${b.wallet}`]);
         const { rows: open } = await q.query<any>(`SELECT amount_paisa FROM payments WHERE provider = 'manual' AND wallet = $1
           AND status IN ('pending', 'under_review') AND expires_at > $2`, [b.wallet, at]);
         const taken = new Set(open.map((r) => Number(r.amount_paisa)));
@@ -603,6 +612,10 @@ export function createBilling(deps: { db: Db; bus: Bus; verify: Verifier; webhoo
       const { rows: [prev] } = await q.query<any>(`SELECT balance_paisa FROM sms_inbox WHERE device_id = $1 AND wallet = $2 AND balance_paisa IS NOT NULL
         ORDER BY seq DESC LIMIT 1`, [dev.id, sms.wallet]);
       const chain = balanceChainOk(prev ? Number(prev.balance_paisa) : null, sms.amountPaisa, sms.balancePaisa);
+      // lock the payment this SMS may settle before the insert below takes the payment_events chain lock: finance takes
+      // the payment row first and then the chain lock, so the other order could deadlock with a finance decision
+      await q.query(`SELECT id FROM payments WHERE provider = 'manual' AND wallet = $1 AND upper(provider_txn_id) = $2
+        AND status = 'under_review' FOR UPDATE`, [sms.wallet, sms.trxId]);
       const { rows: [ins] } = await q.query<any>(`INSERT INTO sms_inbox (device_id, wallet, sender_number, amount_paisa, trx_id, balance_paisa, balance_chain_ok, received_at, raw_text)
         VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9) ON CONFLICT (wallet, trx_id) DO NOTHING RETURNING id`,
         [dev.id, sms.wallet, sms.senderNumber, sms.amountPaisa, sms.trxId, sms.balancePaisa, chain, b.receivedAt ?? now(), b.body]);
@@ -1005,7 +1018,7 @@ export function createBilling(deps: { db: Db; bus: Bus; verify: Verifier; webhoo
       if (!p || p.status !== 'under_review') throw conflict('not_under_review', 'payment is not awaiting review');
       if (p.wallet !== s.wallet) throw conflict('wallet_mismatch', 'the SMS is for a different wallet');
       if (Number(s.amount_paisa) < Number(p.amount_paisa)) throw conflict('amount_short', 'the SMS amount is less than the payment');
-      const two = await secondPerson(q, actor.userId, id, 'link_sms', smsId, note ?? null);
+      const two = await secondPerson(q, actor.userId, id, 'link_sms', s.id, note ?? null);   // stored id, whatever case was sent
       if ('decisionId' in two) return awaiting(two, 'link_sms');
       await settle(q, id, s.trx_id, Number(p.amount_paisa), actor.userId);
       await q.query(`UPDATE sms_inbox SET matched_payment_id = $2, matched_at = $3 WHERE id = $1`, [smsId, id, now()]);
@@ -1041,7 +1054,7 @@ export function createBilling(deps: { db: Db; bus: Bus; verify: Verifier; webhoo
     const { rows } = await db.query(`SELECT p.id, p.user_id, p.plan_code, p.provider, p.wallet, p.provider_txn_id, p.amount_paisa, p.payer_phone, p.review_reason, p.created_at,
         p.expires_at, s.amount_paisa sms_amount_paisa, s.balance_chain_ok sms_chain_ok, s.sender_number sms_sender, s.received_at sms_received_at,
         (s.id IS NOT NULL AND s.sender_number IS NOT DISTINCT FROM p.payer_phone AND p.payer_phone IS NOT NULL) sms_sender_matches,
-        d.id decision_id, d.action decision_action, d.sms_id decision_sms_id, d.proposed_by decision_proposed_by, d.proposed_at decision_proposed_at
+        d.id decision_id, d.action decision_action, d.sms_id decision_sms_id, d.note decision_note, d.proposed_by decision_proposed_by, d.proposed_at decision_proposed_at
       FROM payments p LEFT JOIN sms_inbox s ON s.wallet = p.wallet AND s.trx_id = upper(p.provider_txn_id) AND s.matched_payment_id IS NULL
         LEFT JOIN finance_decisions d ON d.payment_id = p.id AND d.status = 'proposed'
       WHERE p.status = 'under_review' ORDER BY p.created_at LIMIT 100`);

@@ -141,9 +141,15 @@ sql(`INSERT INTO billing.plans VALUES ('pro_season', 'Pro Season', 99900, 120, '
 const fin = await token(randomUUID(), 'finance'); const cc = `LS${tag.slice(-6).toUpperCase()}`;
 check('finance creates a coupon', (await call('POST', '/api/v2/management/coupons', fin, { code: cc, kind: 'percent', value: 20, endsAt: new Date(Date.now() + 86_400_000).toISOString() })).status === 201);
 check('coupon checked: 20% off', (await call('POST', '/api/v2/billing/coupons/check', t3, { code: cc.toLowerCase(), planCode: 'pro_season' })).body?.coupon?.amountPaisa === 79920);
-const mco = (await call('POST', '/api/v2/billing/checkout', t3, { planCode: 'pro_season', provider: 'manual', wallet: 'bkash', phone: '01812555019', couponCode: cc })).body;
+const mc = await call('POST', '/api/v2/billing/checkout', t3, { planCode: 'pro_season', provider: 'manual', wallet: 'bkash', phone: '01812555019', couponCode: cc });
+// each open manual checkout holds one of the wallet's few amounts until it expires, so this run closes its own checkout
+// once checked and reruns never use them up
+if (mc.status === 503) console.log('  (all bKash amounts are held by open checkouts; older runs left them, they free up after the expiry window)');
+check('manual checkout opened', mc.status === 201, mc.body);
+const mco = mc.body;
 // a manual checkout also takes a few taka off (matchDiscountPaisa) so the wallet SMS amount pins it
 check('checkout charges the discounted price', mco?.amountPaisa + mco?.matchDiscountPaisa === 79920 && mco?.matchDiscountPaisa > 0);
+if (mco?.paymentId) sql(`UPDATE billing.payments SET status = 'failed', review_reason = 'smoke_fixture' WHERE id = '${mco.paymentId}' AND status = 'pending'`);
 
 console.log(`\n${passed} passed, ${failed} failed`);
 process.exit(failed ? 1 : 0);
