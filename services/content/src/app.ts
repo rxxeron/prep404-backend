@@ -98,7 +98,10 @@ export function createContent(deps: { db: Db; verify: Verifier; now?: () => Date
 
   // ---------- curriculum (public read) ----------
   app.get('/api/v2/curriculum/subjects', async (_req, reply) => {
-    const { rows } = await db.query(`SELECT s.id, s.code, s.name, (SELECT count(*)::int FROM chapters c WHERE c.subject_id = s.id) chapters
+    const { rows } = await db.query(`SELECT s.id, s.code, s.code AS slug, s.name,
+        (SELECT count(*)::int FROM chapters c WHERE c.subject_id = s.id) chapters,
+        (SELECT count(*)::int FROM questions q JOIN topics t ON t.id = q.topic_id JOIN chapters c ON c.id = t.chapter_id
+         WHERE c.subject_id = s.id AND q.status = 'approved' AND q.approved_version IS NOT NULL) approved_questions
       FROM subjects s ORDER BY s.name`);
     return reply.header('cache-control', 'public, max-age=300').send({ subjects: rows });
   });
