@@ -10,17 +10,126 @@ import { SettingDefs, isSettingKey, ConfigChanged, CONFIG_TOPIC } from '../../..
 import type { KV } from '../../../packages/platform/src/kv.ts';
 import { piiFromEnv, type Pii } from '../../../packages/platform/src/pii.ts';
 
+const CurriculumEnum = z.enum(['nctb_bangla', 'nctb_english_version', 'cambridge', 'edexcel', 'ib', 'other']);
 const ProfileIn = z.object({
   displayName: z.string().trim().min(1).max(60),
   email: z.string().email().transform((s) => s.toLowerCase()).optional(),
   phone: z.string().regex(/^\+8801[3-9]\d{8}$/).optional(),
-  curriculum: z.enum(['nctb_bangla', 'nctb_english_version', 'cambridge', 'edexcel', 'ib', 'other']).optional(),
+  curriculum: CurriculumEnum.optional(),
   hscBatch: z.number().int().min(2020).max(2040).optional(),
   district: z.string().max(60).optional(),
   collegeId: z.string().uuid().optional(),
   locale: z.enum(['bn', 'en']).default('bn'),
   analyticsConsent: z.boolean().optional(),            // omitted = keep; changing it here is the same as PUT /me/analytics-consent
 });
+
+function parseBatchYear(raw: unknown): number | undefined {
+  if (typeof raw === 'number' && Number.isInteger(raw)) return raw;
+  if (typeof raw !== 'string') return undefined;
+  const full = raw.match(/\b(20\d{2})\b/);
+  if (full) {
+    const y = Number(full[1]);
+    if (y >= 2020 && y <= 2040) return y;
+  }
+  const short = raw.match(/'(\d{2})\b/);
+  if (short) {
+    const y = 2000 + Number(short[1]);
+    if (y >= 2020 && y <= 2040) return y;
+  }
+  return undefined;
+}
+
+function normalizePhoneInput(raw: unknown): string | undefined {
+  if (typeof raw !== 'string') return undefined;
+  const trimmed = raw.trim();
+  if (!trimmed) return undefined;
+  const compact = trimmed.replace(/[\s-]/g, '');
+  if (/^01[3-9]\d{8}$/.test(compact)) return `+88${compact}`;
+  if (/^8801[3-9]\d{8}$/.test(compact)) return `+${compact}`;
+  return compact;
+}
+
+function deriveCurriculum(body: Record<string, unknown>): z.infer<typeof CurriculumEnum> | undefined {
+  if (typeof body.curriculum === 'string') return body.curriculum as z.infer<typeof CurriculumEnum>;
+  const medium = body.medium;
+  if (medium === 'english') {
+    if (body.englishCurriculum === 'edexcel') return 'edexcel';
+    if (body.englishCurriculum === 'ib') return 'ib';
+    return 'cambridge';
+  }
+  if (medium === 'bangla') {
+    return body.nctbVersion === 'english' ? 'nctb_english_version' : 'nctb_bangla';
+  }
+  return undefined;
+}
+
+function normalizeProfileRequest(rawBody: unknown) {
+  const raw = (rawBody && typeof rawBody === 'object' ? rawBody : {}) as Record<string, unknown>;
+  const displayName = raw.displayName !== undefined ? raw.displayName : raw.name;
+  const parsedBatch = typeof raw.hscBatch === 'number'
+    ? raw.hscBatch
+    : (parseBatchYear(raw.hscBatch) ?? parseBatchYear(raw.academicBatch));
+  const rawDistrict = typeof raw.district === 'string' && raw.district.trim()
+    ? raw.district.trim()
+    : (typeof raw.districtName === 'string' && raw.districtName.trim() ? raw.districtName.trim().slice(0, 60) : undefined);
+  const base = ProfileIn.parse({
+    displayName,
+    email: typeof raw.email === 'string' && raw.email.trim() ? raw.email.trim() : undefined,
+    phone: normalizePhoneInput(raw.phone),
+    curriculum: deriveCurriculum(raw),
+    hscBatch: parsedBatch,
+    district: rawDistrict,
+    collegeId: raw.collegeId,
+    locale: raw.locale ?? (raw.medium === 'english' || raw.nctbVersion === 'english' ? 'en' : 'bn'),
+    analyticsConsent: raw.analyticsConsent,
+  });
+
+  const targetSelections = z.record(z.string(), z.array(z.string())).optional().parse(raw.targetSelections) ?? undefined;
+  const strOpt = (k: string, max = 200) => (typeof raw[k] === 'string' ? raw[k].trim().slice(0, max) : undefined);
+  const intOpt = (k: string) => (typeof raw[k] === 'number' && Number.isFinite(raw[k]) ? Math.trunc(raw[k] as number) : undefined);
+  const profileData: Record<string, unknown> = {
+    gender: strOpt('gender', 24),
+    divisionId: strOpt('divisionId', 80),
+    divisionName: strOpt('divisionName', 80),
+    districtId: strOpt('districtId', 80),
+    districtName: strOpt('districtName', 80),
+    medium: raw.medium === 'english' ? 'english' : (raw.medium === 'bangla' ? 'bangla' : undefined),
+    nctbVersion: strOpt('nctbVersion', 24),
+    englishCurriculum: strOpt('englishCurriculum', 24),
+    academicBatch: strOpt('academicBatch', 80),
+    institutionName: strOpt('institutionName', 255),
+    sscGroup: strOpt('sscGroup', 40),
+    sscYear: strOpt('sscYear', 20),
+    sscGpa: strOpt('sscGpa', 20),
+    sscInstitution: strOpt('sscInstitution', 255),
+    sscEiin: strOpt('sscEiin', 32),
+    hscGroup: strOpt('hscGroup', 40),
+    hscBatch: typeof raw.hscBatch === 'string' ? strOpt('hscBatch', 80) : undefined,
+    hscGpa: strOpt('hscGpa', 32),
+    hscInstitution: strOpt('hscInstitution', 255),
+    hscEiin: strOpt('hscEiin', 32),
+    oLevelBoard: strOpt('oLevelBoard', 80),
+    oLevelYear: strOpt('oLevelYear', 20),
+    oLevelSubjectsCount: intOpt('oLevelSubjectsCount'),
+    oLevelGrades: strOpt('oLevelGrades', 80),
+    oLevelGpaEquiv: strOpt('oLevelGpaEquiv', 20),
+    oLevelSchool: strOpt('oLevelSchool', 255),
+    oLevelInstitutionId: strOpt('oLevelInstitutionId', 80),
+    aLevelBoard: strOpt('aLevelBoard', 80),
+    aLevelBatch: strOpt('aLevelBatch', 80),
+    aLevelStatus: strOpt('aLevelStatus', 60),
+    aLevelSubjectsCount: intOpt('aLevelSubjectsCount'),
+    aLevelGrades: strOpt('aLevelGrades', 80),
+    aLevelGpaEquiv: strOpt('aLevelGpaEquiv', 20),
+    aLevelCollege: strOpt('aLevelCollege', 255),
+    aLevelInstitutionId: strOpt('aLevelInstitutionId', 80),
+    studyStreakDays: intOpt('studyStreakDays'),
+  };
+  for (const k of Object.keys(profileData)) {
+    if (profileData[k] === undefined) delete profileData[k];
+  }
+  return { base, profileData, targetSelections };
+}
 export const CONSENT_POLICY_VERSION = '2026-12-v2';
 const Purpose = z.enum(['analytics', 'ai_training', 'marketing']);
 type Purpose = z.infer<typeof Purpose>;
@@ -120,12 +229,31 @@ export function createIdentity(deps: { db: Db; verify: Verifier; bus?: Bus; anon
       FROM academic_targets t JOIN catalog_units c ON c.unit_id = t.unit_id WHERE t.user_id = $1 ORDER BY t.priority`, [me.userId]);
     const { rows: consents } = await db.query(CURRENT_CONSENTS, [me.userId]);
     p.analytics_consent = consents.some((c: any) => c.purpose === 'analytics' && c.granted);
-    return { onboarded: !!p.onboarded_at, isGuest: !!me.isGuest, profile: p, targets, staffRole: me.staffRole };
+    const extra = p.profile_data && typeof p.profile_data === 'object' ? p.profile_data : {};
+    const savedSelections = p.target_selections && typeof p.target_selections === 'object' && Object.keys(p.target_selections).length > 0
+      ? p.target_selections
+      : targets.reduce((acc: Record<string, string[]>, t: any) => {
+          const code = String(t.institution_code ?? '').toLowerCase();
+          if (!code) return acc;
+          (acc[code] ??= []).push(`${t.institution_code}_${t.unit_code}`);
+          return acc;
+        }, {});
+    delete p.profile_data;
+    delete p.target_selections;
+    const profileOut = {
+      ...extra,
+      ...p,
+      name: p.display_name ?? extra.name ?? '',
+      phone: p.phone_e164 ?? '',
+      targetSelections: savedSelections,
+    };
+    return { onboarded: !!p.onboarded_at, isGuest: !!me.isGuest, profile: profileOut, targets, staffRole: me.staffRole };
   });
 
   // Create-or-update. The first call registers the learner and emits user.registered.
   app.put('/api/v2/me/profile', async (req) => {
-    const me = user(req); const b = ProfileIn.parse(req.body);
+    const me = user(req);
+    const { base: b, profileData, targetSelections } = normalizeProfileRequest(req.body);
     return db.tx(async (q) => {
       const { rows: [u] } = await q.query<any>(`INSERT INTO users (id, email_enc, email_lookup, phone_enc, phone_lookup, phone_last4) VALUES ($1, $2, $3, $4, $5, $6)
         ON CONFLICT (id) DO UPDATE SET email_enc = coalesce(EXCLUDED.email_enc, users.email_enc), email_lookup = coalesce(EXCLUDED.email_lookup, users.email_lookup),
@@ -136,17 +264,31 @@ export function createIdentity(deps: { db: Db; verify: Verifier; bus?: Bus; anon
       await q.query(`UPDATE users SET is_guest = $2 WHERE id = $1 AND is_guest IS DISTINCT FROM $2`, [me.userId, !!me.isGuest]);
       if (u.status === 'deleted') throw notFound('account');
       // registration is the first completed profile (a guest's users row already exists from guest signup)
-      const { rows: [prev] } = await q.query<any>(`SELECT onboarded_at FROM profiles WHERE user_id = $1 FOR UPDATE`, [me.userId]);
+      const { rows: [prev] } = await q.query<any>(`SELECT hsc_batch, district, onboarded_at, profile_data, target_selections FROM profiles WHERE user_id = $1 FOR UPDATE`, [me.userId]);
       const firstProfile = !prev?.onboarded_at;
       if (b.collegeId) {
         const { rows: [c] } = await q.query(`SELECT 1 FROM catalog_institutions WHERE institution_id = $1 AND institution_kind = 'college' AND is_active`, [b.collegeId]);
         if (!c) throw new AppError(400, 'unknown_college', 'collegeId is not a college in the catalog');
       }
-      await q.query(`INSERT INTO profiles (user_id, display_name, curriculum, hsc_batch, district, college_id, locale, onboarded_at)
-        VALUES ($1, $2, $3, $4, $5, $6, $7, now())
+      const mergedProfileData: Record<string, unknown> = {
+        ...(prev?.profile_data && typeof prev.profile_data === 'object' ? prev.profile_data : {}),
+        ...profileData,
+      };
+      if (b.hscBatch !== undefined && b.hscBatch !== prev?.hsc_batch) {
+        if (profileData.hscBatch === undefined) delete mergedProfileData.hscBatch;
+        if (profileData.academicBatch === undefined) delete mergedProfileData.academicBatch;
+      }
+      if (b.district !== undefined && b.district !== prev?.district && profileData.districtName === undefined) {
+        delete mergedProfileData.districtName;
+      }
+      const nextTargetSelections = targetSelections ?? (prev?.target_selections && typeof prev.target_selections === 'object' ? prev.target_selections : {});
+      await q.query(`INSERT INTO profiles (user_id, display_name, curriculum, hsc_batch, district, college_id, locale, profile_data, target_selections, onboarded_at)
+        VALUES ($1, $2, $3, $4, $5, $6, $7, $8::jsonb, $9::jsonb, now())
         ON CONFLICT (user_id) DO UPDATE SET display_name = EXCLUDED.display_name, curriculum = EXCLUDED.curriculum, hsc_batch = EXCLUDED.hsc_batch,
-          district = EXCLUDED.district, college_id = EXCLUDED.college_id, locale = EXCLUDED.locale, updated_at = now()`,
-        [me.userId, b.displayName, b.curriculum ?? null, b.hscBatch ?? null, b.district ?? null, b.collegeId ?? null, b.locale]);
+          district = EXCLUDED.district, college_id = EXCLUDED.college_id, locale = EXCLUDED.locale,
+          profile_data = EXCLUDED.profile_data, target_selections = EXCLUDED.target_selections, updated_at = now()`,
+        [me.userId, b.displayName, b.curriculum ?? null, b.hscBatch ?? null, b.district ?? null, b.collegeId ?? null, b.locale,
+          JSON.stringify(mergedProfileData), JSON.stringify(nextTargetSelections)]);
       // a profile edit never changes consent unless it says so
       if (b.analyticsConsent !== undefined) await setConsent(q, me.userId, 'analytics', b.analyticsConsent, 'app');
       if (firstProfile) await emit(q, Topics.userRegistered, me.userId, { userId: me.userId, displayName: b.displayName, isGuest: !!me.isGuest });
@@ -335,6 +477,7 @@ export function createIdentity(deps: { db: Db; verify: Verifier; bus?: Bus; anon
   });
 
   // ---------- app bootstrap + config ----------
+  let cachedUniversities: { items: unknown[]; expiresAt: number } | null = null;
   /** First call the app makes. Works signed out; a signed-in learner also gets their onboarding state. */
   app.get('/api/v2/app/bootstrap', async (req, reply) => {
     const { rows } = await db.query<{ key: string; value: unknown }>(`SELECT key, value FROM app_config WHERE is_public ORDER BY key`);
@@ -344,8 +487,32 @@ export function createIdentity(deps: { db: Db; verify: Verifier; bus?: Bus; anon
       const { rows: [u] } = await db.query<any>(`SELECT p.onboarded_at FROM users u LEFT JOIN profiles p ON p.user_id = u.id WHERE u.id = $1 AND u.status <> 'deleted'`, [req.principal.userId]);
       me = { onboarded: !!u?.onboarded_at, isGuest: !!req.principal.isGuest, staffRole: req.principal.staffRole };
     }
+    let universities: unknown[] | undefined;
+    const contentUrl = deps.serviceUrls?.content;
+    if (contentUrl) {
+      const nowMs = Date.now();
+      const force = (req.query as Record<string, unknown>)?.forceRefresh === 'true';
+      if (!force && cachedUniversities && cachedUniversities.expiresAt > nowMs) {
+        universities = cachedUniversities.items;
+      } else {
+        try {
+          const r = await (deps.fetchImpl ?? fetch)(`${contentUrl.replace(/\/+$/, '')}/api/v2/catalog/institutions`, {
+            signal: AbortSignal.timeout(2500),
+          });
+          if (r.ok) {
+            const d = await r.json() as { institutions?: unknown[] };
+            if (Array.isArray(d.institutions)) {
+              universities = d.institutions;
+              cachedUniversities = { items: universities, expiresAt: nowMs + 60_000 };
+            }
+          }
+        } catch {
+          universities = cachedUniversities?.items;
+        }
+      }
+    }
     reply.header('cache-control', req.principal ? 'private, no-store' : 'public, max-age=60').header('vary', 'Authorization');
-    return { serverTime: new Date().toISOString(), config, me };
+    return { serverTime: new Date().toISOString(), config, me, ...(universities ? { universities } : {}) };
   });
 
   app.get('/api/v2/management/app-config', async (req) => {
