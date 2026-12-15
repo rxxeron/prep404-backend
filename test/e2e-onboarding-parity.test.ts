@@ -57,8 +57,8 @@ test('catalog institutions seeds private universities, BD schools/colleges, and 
 
   await contentDb.query(
     `INSERT INTO admission_cycles (institution_id, label, semester, applications_open, applications_close, exam_date, application_fee_paisa, application_fee, source_url, updated_by)
-     VALUES ($1, 'Summer 2027 (Fractional)', 'Summer', '2027-01-01', '2027-06-01', '2027-06-15', 150050, NULL, 'https://bracu.ac.bd/admissions', $2),
-            ($1, 'Fall 2027 (Zero)', 'Fall', '2027-01-01', '2027-09-01', '2027-09-15', 0, NULL, 'https://bracu.ac.bd/admissions', $2)`,
+     VALUES ($1, 'Summer 2027 (Fractional)', 'Summer', NULL, NULL, NULL, 150050, NULL, 'https://bracu.ac.bd/admissions', $2),
+            ($1, 'Fall 2027 (Zero)', 'Fall', NULL, NULL, NULL, 0, NULL, 'https://bracu.ac.bd/admissions', $2)`,
     [brac.id, randomUUID()],
   );
   const feeRes = await content.app.inject({ method: 'GET', url: '/api/v2/catalog/institutions' });
