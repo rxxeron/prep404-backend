@@ -80,13 +80,13 @@ let paymentId: string;
 const onboard = () => call(identity.app, 'PUT', '/api/v2/me/profile', uTok, { displayName: 'Rafi', email: 'rafi@example.com', phone: '+8801712345678' });
 let paid: Promise<string> | undefined;
 const paidPayment = () => paid ??= (async () => {
-  const co = await call(billing.app, 'POST', '/api/v2/billing/checkout', uTok, { planCode: 'pro_monthly', provider: 'manual', wallet: 'bkash' });
+  const co = await call(billing.app, 'POST', '/api/v2/billing/checkout', uTok, { planCode: 'pro_monthly', provider: 'manual', wallet: 'bkash', phone: '01812555019' });
   await call(billing.app, 'POST', `/api/v2/billing/payments/${co.body.paymentId}/manual`, uTok, { txnId: 'TRX9A1B2C4' });
   await call(billing.app, 'POST', `/api/v2/management/billing/payments/${co.body.paymentId}/verify`, fin, { approve: true });
   return co.body.paymentId as string;
 })();
 test('money: amounts and parties are fixed, nothing is deleted, every change is in the chained history with who made it', async () => {
-  const co = await call(billing.app, 'POST', '/api/v2/billing/checkout', uTok, { planCode: 'pro_monthly', provider: 'manual', wallet: 'bkash' });
+  const co = await call(billing.app, 'POST', '/api/v2/billing/checkout', uTok, { planCode: 'pro_monthly', provider: 'manual', wallet: 'bkash', phone: '01812555019' });
   assert.equal(co.status, 201); paymentId = co.body.paymentId;
   assert.equal((await call(billing.app, 'POST', `/api/v2/billing/payments/${paymentId}/manual`, uTok, { txnId: 'TRX9A1B2C3' })).body.status, 'under_review');
   assert.match((await fails(`UPDATE billing.payments SET amount_paisa = 1 WHERE id = $1`, [paymentId]))!, /cannot be changed/);

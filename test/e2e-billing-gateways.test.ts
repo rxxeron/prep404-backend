@@ -120,7 +120,8 @@ test('sms auto-match: device token, balance chain, TrxID reuse, SMS before or af
 
   // 1. learner submits first, SMS arrives later → auto-verified
   assert.equal((await call(billing.app, 'POST', '/api/v2/billing/checkout', aTok, { planCode: 'pro_monthly', provider: 'manual' })).body.error, 'wallet_required');
-  const p1 = (await call(billing.app, 'POST', '/api/v2/billing/checkout', aTok, { planCode: 'pro_monthly', provider: 'manual', wallet: 'bkash' })).body.paymentId;
+  assert.equal((await call(billing.app, 'POST', '/api/v2/billing/checkout', aTok, { planCode: 'pro_monthly', provider: 'manual', wallet: 'bkash' })).body.error, 'phone_required');
+  const p1 = (await call(billing.app, 'POST', '/api/v2/billing/checkout', aTok, { planCode: 'pro_monthly', provider: 'manual', wallet: 'bkash', phone: '01812555019' })).body.paymentId;
   assert.equal((await call(billing.app, 'POST', `/api/v2/billing/payments/${p1}/manual`, aTok, { txnId: 'bkc7h2q9xl' })).body.status, 'under_review');
   const first = await call(billing.app, 'POST', '/api/v2/billing/sms/ingest', undefined, sms('BKC7H2Q9XL', '299.00', '1,000.00'), dt);
   assert.deepEqual([first.body.balanceChainOk, first.body.matchedPaymentId], [null, p1], 'first SMS: chain unknown but not broken');
@@ -128,11 +129,11 @@ test('sms auto-match: device token, balance chain, TrxID reuse, SMS before or af
 
   // 2. SMS arrives first, learner submits later → settles on submit
   await call(billing.app, 'POST', '/api/v2/billing/sms/ingest', undefined, sms('BBBB2222', '299.00', '1,299.00'), dt);
-  const p2 = (await call(billing.app, 'POST', '/api/v2/billing/checkout', bTok, { planCode: 'pro_monthly', provider: 'manual', wallet: 'bkash' })).body.paymentId;
+  const p2 = (await call(billing.app, 'POST', '/api/v2/billing/checkout', bTok, { planCode: 'pro_monthly', provider: 'manual', wallet: 'bkash', phone: '01812555019' })).body.paymentId;
   assert.equal((await call(billing.app, 'POST', `/api/v2/billing/payments/${p2}/manual`, bTok, { txnId: 'BBBB2222' })).body.status, 'succeeded');
 
   // 3. someone else re-submits a used TrxID
-  const p3 = (await call(billing.app, 'POST', '/api/v2/billing/checkout', aTok, { planCode: 'pro_monthly', provider: 'manual', wallet: 'bkash' })).body.paymentId;
+  const p3 = (await call(billing.app, 'POST', '/api/v2/billing/checkout', aTok, { planCode: 'pro_monthly', provider: 'manual', wallet: 'bkash', phone: '01812555019' })).body.paymentId;
   assert.equal((await call(billing.app, 'POST', `/api/v2/billing/payments/${p3}/manual`, aTok, { txnId: 'BBBB2222' })).body.error, 'txn_already_used');
 
   // 4. broken balance chain (balance should be 1,598.00) → never auto, finance sees it with the SMS details
@@ -143,10 +144,22 @@ test('sms auto-match: device token, balance chain, TrxID reuse, SMS before or af
   assert.deepEqual([review.sms_amount_paisa, review.sms_chain_ok], [29900, false]);
 
   // 5. short payment never matches; Nagad SMS on a bKash device is refused
-  const p4 = (await call(billing.app, 'POST', '/api/v2/billing/checkout', bTok, { planCode: 'pro_monthly', provider: 'manual', wallet: 'bkash' })).body.paymentId;
+  const p4 = (await call(billing.app, 'POST', '/api/v2/billing/checkout', bTok, { planCode: 'pro_monthly', provider: 'manual', wallet: 'bkash', phone: '01812555019' })).body.paymentId;
   await call(billing.app, 'POST', `/api/v2/billing/payments/${p4}/manual`, bTok, { txnId: 'DDDD4444' });
   assert.equal((await call(billing.app, 'POST', '/api/v2/billing/sms/ingest', undefined, sms('DDDD4444', '29.90', '9,999.00'.replace('9,999.00', '10,028.90')), dt)).body.matchedPaymentId, null);
   assert.equal((await call(billing.app, 'POST', '/api/v2/billing/sms/ingest', undefined, { sender: 'NAGAD', body: 'Money Received. Amount: Tk 5.00 Sender: 01812555019 TxnID: N1234567 Balance: Tk 5.00' }, dt)).body.reason, 'wrong_wallet_for_device');
+
+  // 6. the receiving wallet got the money from a different number than the learner gave → no auto-settle, finance sees both
+  const p5 = (await call(billing.app, 'POST', '/api/v2/billing/checkout', aTok, { planCode: 'pro_monthly', provider: 'manual', wallet: 'bkash', phone: '01999999999' })).body.paymentId;
+  assert.equal((await call(billing.app, 'POST', `/api/v2/billing/payments/${p5}/manual`, aTok, { txnId: 'FFFF6666' })).body.status, 'under_review');
+  const other = await call(billing.app, 'POST', '/api/v2/billing/sms/ingest', undefined, sms('FFFF6666', '299.00', '10,327.90'), dt);
+  assert.deepEqual([other.body.balanceChainOk, other.body.matchedPaymentId], [true, null], 'sender number differs: waits for finance');
+  const r5 = (await call(billing.app, 'GET', '/api/v2/management/billing/review', fin)).body.payments.find((p: any) => p.id === p5);
+  assert.deepEqual([r5.payer_phone, r5.sms_sender, r5.sms_sender_matches], ['01999999999', '01812555019', false]);
+  // SMS first from the wrong number, then the learner submits: still waits
+  await call(billing.app, 'POST', '/api/v2/billing/sms/ingest', undefined, sms('GGGG7777', '299.00', '10,626.90'), dt);
+  const p6 = (await call(billing.app, 'POST', '/api/v2/billing/checkout', bTok, { planCode: 'pro_monthly', provider: 'manual', wallet: 'bkash', phone: '01999999999' })).body.paymentId;
+  assert.equal((await call(billing.app, 'POST', `/api/v2/billing/payments/${p6}/manual`, bTok, { txnId: 'GGGG7777' })).body.status, 'under_review');
 
   const devs = await call(billing.app, 'GET', '/api/v2/management/billing/sms-devices', fin);
   assert.equal(devs.body.devices[0].broken_chain_count, 1); assert.ok(!JSON.stringify(devs.body).includes(dev.body.token), 'token never shown again');

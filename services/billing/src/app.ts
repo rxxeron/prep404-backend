@@ -389,6 +389,7 @@ export function createBilling(deps: { db: Db; bus: Bus; verify: Verifier; webhoo
       wallet: z.enum(['bkash', 'nagad']).optional(), phone: z.string().regex(/^01[3-9]\d{8}$/).optional(),
       name: z.string().max(60).optional(), email: z.string().email().optional(), couponCode: CouponCode.optional() }).parse(req.body);
     if (b.provider === 'manual' && !b.wallet) throw new AppError(400, 'wallet_required', 'say which wallet you will send from (bkash or nagad)');
+    if (b.provider === 'manual' && !b.phone) throw new AppError(400, 'phone_required', 'say which number you will send the money from');
     if (b.provider === 'sslcommerz' && !deps.sslcommerz) throw new AppError(503, 'gateway_unavailable', 'online payment is not available right now');
     const { rows: [plan] } = await db.query<any>(
       `SELECT code, name, price_paisa, registration_opens_at, registration_closes_at FROM plans WHERE code = $1 AND is_active`,
@@ -407,10 +408,10 @@ export function createBilling(deps: { db: Db; bus: Bus; verify: Verifier; webhoo
       // stamped with the service clock, the same one the 30-minute abandon rule above compares against
       // the coupon row lock orders checkouts with the same code, so its caps hold under concurrency
       const cp = b.couponCode ? await quoteCoupon(q, me.userId, b.couponCode, plan, true, minPayable) : null;
-      const { rows: [row] } = await q.query<any>(`INSERT INTO payments (user_id, plan_code, provider, amount_paisa, list_price_paisa, coupon_code, discount_paisa, wallet, created_at)
-        VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9) RETURNING id, amount_paisa, list_price_paisa, discount_paisa, coupon_code`,
+      const { rows: [row] } = await q.query<any>(`INSERT INTO payments (user_id, plan_code, provider, amount_paisa, list_price_paisa, coupon_code, discount_paisa, wallet, payer_phone, created_at)
+        VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10) RETURNING id, amount_paisa, list_price_paisa, discount_paisa, coupon_code`,
         [me.userId, b.planCode, b.provider, cp ? cp.amountPaisa : plan.price_paisa, plan.price_paisa, cp?.code ?? null, cp?.discountPaisa ?? 0,
-          b.provider === 'manual' ? b.wallet : null, now()]);
+          b.provider === 'manual' ? b.wallet : null, b.provider === 'manual' ? b.phone : null, now()]);
       return row;
     });
     const out: Record<string, unknown> = { paymentId: p.id, amountPaisa: Number(p.amount_paisa), listPricePaisa: Number(p.list_price_paisa),
@@ -429,14 +430,16 @@ export function createBilling(deps: { db: Db; bus: Bus; verify: Verifier; webhoo
     return reply.status(201).send(out);
   });
 
-  /** Settle a manual payment from an SMS. Only unmatched SMS with an unbroken balance chain, same wallet, same TrxID and
-   *  at least the price. Returns the payment id or null. Caller holds a transaction. */
+  /** Settle a manual payment from an SMS. The SMS is the receiving side's record: it comes only from a registered
+   *  forwarder phone on our own wallet, never from the learner. Only unmatched SMS with an unbroken balance chain, same
+   *  wallet, same TrxID, at least the price and sent from the number the learner gave at checkout. Anything else waits
+   *  for finance review. Returns the payment id or null. Caller holds a transaction. */
   async function matchSms(q: Queryable, smsId: string): Promise<string | null> {
     const { rows: [s] } = await q.query<any>(`SELECT * FROM sms_inbox WHERE id = $1 FOR UPDATE`, [smsId]);
     if (!s || s.matched_payment_id || s.balance_chain_ok === false) return null;
     const { rows: [p] } = await q.query<any>(`SELECT id, amount_paisa FROM payments WHERE provider = 'manual' AND wallet = $1
-      AND upper(provider_txn_id) = $2 AND status = 'under_review' AND amount_paisa <= $3 ORDER BY created_at LIMIT 1 FOR UPDATE`,
-      [s.wallet, s.trx_id, s.amount_paisa]);
+      AND upper(provider_txn_id) = $2 AND status = 'under_review' AND amount_paisa <= $3 AND payer_phone = $4 ORDER BY created_at LIMIT 1 FOR UPDATE`,
+      [s.wallet, s.trx_id, s.amount_paisa, s.sender_number]);
     if (!p) return null;
     if (!(await settle(q, p.id, s.trx_id, Number(p.amount_paisa), null))) return null;
     await q.query(`UPDATE sms_inbox SET matched_payment_id = $2, matched_at = $3 WHERE id = $1`, [smsId, p.id, now()]);
@@ -946,17 +949,17 @@ export function createBilling(deps: { db: Db; bus: Bus; verify: Verifier; webhoo
     const { smsId } = z.object({ smsId: z.string().uuid(), note: z.string().max(300).optional() }).parse(req.body);
     return db.tx(async (q) => {
       await q.query(`SELECT set_config('billing.actor_id', $1, true)`, [actor.userId]);
-      const { rows: [s] } = await q.query<any>(`SELECT id, trx_id, amount_paisa, wallet, matched_payment_id FROM sms_inbox WHERE id = $1 FOR UPDATE`, [smsId]);
+      const { rows: [s] } = await q.query<any>(`SELECT id, trx_id, amount_paisa, wallet, sender_number, matched_payment_id FROM sms_inbox WHERE id = $1 FOR UPDATE`, [smsId]);
       if (!s) throw notFound('sms');
       if (s.matched_payment_id) throw conflict('sms_already_linked', 'that SMS already funds another payment');
-      const { rows: [p] } = await q.query<any>(`SELECT status, amount_paisa, wallet FROM payments WHERE id = $1 FOR UPDATE`, [id]);
+      const { rows: [p] } = await q.query<any>(`SELECT status, amount_paisa, wallet, payer_phone FROM payments WHERE id = $1 FOR UPDATE`, [id]);
       if (!p || p.status !== 'under_review') throw conflict('not_under_review', 'payment is not awaiting review');
       if (p.wallet !== s.wallet) throw conflict('wallet_mismatch', 'the SMS is for a different wallet');
       if (Number(s.amount_paisa) < Number(p.amount_paisa)) throw conflict('amount_short', 'the SMS amount is less than the payment');
       await settle(q, id, s.trx_id, Number(p.amount_paisa), actor.userId);
       await q.query(`UPDATE sms_inbox SET matched_payment_id = $2, matched_at = $3 WHERE id = $1`, [smsId, id, now()]);
       await q.query(`UPDATE payments SET review_reason = 'sms_linked_by_staff' WHERE id = $1`, [id]);
-      await audit(q, 'billing', actor.userId, 'payment.link_sms', 'payment', id, { after: { smsId, trxId: s.trx_id } });
+      await audit(q, 'billing', actor.userId, 'payment.link_sms', 'payment', id, { after: { smsId, trxId: s.trx_id, senderMatches: !!p.payer_phone && s.sender_number === p.payer_phone } });
       return { status: 'succeeded' };
     });
   });
@@ -971,7 +974,7 @@ export function createBilling(deps: { db: Db; bus: Bus; verify: Verifier; webhoo
     const args = [f.status ?? null, f.provider ?? null, f.userId ?? null];
     const { rows: [{ total }] } = await db.query<any>(`SELECT count(*)::int total FROM payments WHERE ${where}`, args);
     const { rows } = await db.query(`SELECT id, user_id, plan_code, provider, wallet, provider_txn_id, amount_paisa, list_price_paisa, discount_paisa,
-        coupon_code, status, review_reason, verified_by, created_at, settled_at FROM payments WHERE ${where}
+        coupon_code, payer_phone, status, review_reason, verified_by, created_at, settled_at FROM payments WHERE ${where}
       ORDER BY created_at DESC, id LIMIT $4 OFFSET $5`, [...args, f.limit, f.offset]);
     const { rows: [sum] } = await db.query<any>(`SELECT
         coalesce(sum(amount_paisa) FILTER (WHERE status = 'succeeded' AND settled_at > $1::timestamptz - interval '30 days'), 0)::bigint revenue_30d_paisa,
@@ -983,8 +986,9 @@ export function createBilling(deps: { db: Db; bus: Bus; verify: Verifier; webhoo
 
   app.get('/api/v2/management/billing/review', async (req) => {
     staff(req, 'finance');
-    const { rows } = await db.query(`SELECT p.id, p.user_id, p.plan_code, p.provider, p.wallet, p.provider_txn_id, p.amount_paisa, p.review_reason, p.created_at,
-        s.amount_paisa sms_amount_paisa, s.balance_chain_ok sms_chain_ok, s.sender_number sms_sender
+    const { rows } = await db.query(`SELECT p.id, p.user_id, p.plan_code, p.provider, p.wallet, p.provider_txn_id, p.amount_paisa, p.payer_phone, p.review_reason, p.created_at,
+        s.amount_paisa sms_amount_paisa, s.balance_chain_ok sms_chain_ok, s.sender_number sms_sender,
+        (s.id IS NOT NULL AND s.sender_number IS NOT DISTINCT FROM p.payer_phone AND p.payer_phone IS NOT NULL) sms_sender_matches
       FROM payments p LEFT JOIN sms_inbox s ON s.wallet = p.wallet AND s.trx_id = upper(p.provider_txn_id) AND s.matched_payment_id IS NULL
       WHERE p.status = 'under_review' ORDER BY p.created_at LIMIT 100`);
     return { payments: rows };

@@ -177,7 +177,7 @@ test('billing: signed webhook settles once, grants entitlement, renewals stack',
 });
 
 test('billing: manual payment needs finance approval', async () => {
-  const co = await call(billing.app, 'POST', '/api/v2/billing/checkout', aTok, { planCode: 'pro_monthly', provider: 'manual', wallet: 'bkash' });
+  const co = await call(billing.app, 'POST', '/api/v2/billing/checkout', aTok, { planCode: 'pro_monthly', provider: 'manual', wallet: 'bkash', phone: '01812555019' });
   assert.equal((await call(billing.app, 'POST', `/api/v2/billing/payments/${co.body.paymentId}/manual`, aTok, { txnId: 'TXN9ABC12' })).status, 200);
   assert.equal((await call(billing.app, 'POST', `/api/v2/management/billing/payments/${co.body.paymentId}/verify`, aTok, { approve: true })).status, 403);
   const v = await call(billing.app, 'POST', `/api/v2/management/billing/payments/${co.body.paymentId}/verify`, finTok, { approve: true });

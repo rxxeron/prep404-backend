@@ -38,7 +38,7 @@ before(async () => {
 const mk = (body: Record<string, unknown>) => call(billing.app, 'POST', '/api/v2/management/coupons', fin, { endsAt: iso(clock + 30 * DAY), ...body });
 const check = (tok: string, code: string, planCode = 'pro_season') => call(billing.app, 'POST', '/api/v2/billing/coupons/check', tok, { code, planCode });
 const checkout = (tok: string, couponCode?: string, planCode = 'pro_season') =>
-  call(billing.app, 'POST', '/api/v2/billing/checkout', tok, { planCode, provider: 'manual', wallet: 'bkash', ...(couponCode ? { couponCode } : {}) });
+  call(billing.app, 'POST', '/api/v2/billing/checkout', tok, { planCode, provider: 'manual', wallet: 'bkash', phone: '01812555019', ...(couponCode ? { couponCode } : {}) });
 
 test('staff create codes; only finance or admin; codes are upper-cased, never re-used, and percentages are capped', async () => {
   assert.equal((await call(billing.app, 'POST', '/api/v2/management/coupons', await learner(), { code: 'NOPE1', kind: 'fixed', value: 100, endsAt: iso(clock + DAY) })).status, 403);
