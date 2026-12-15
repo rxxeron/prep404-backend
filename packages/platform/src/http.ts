@@ -131,11 +131,17 @@ export function buildApp(service: string, verify: Verifier): FastifyInstance {
   app.setErrorHandler((err: any, req, reply) => {
     const safePath = redactUrl(req.url ?? '');
     if (err instanceof ZodError) {
-      req.log.warn({ path: safePath, issues: err.issues.map((i) => ({ path: i.path, code: i.code })) }, 'invalid_request');
+      const issues = err.issues.map((i) => ({
+        path: i.path.length
+          ? [typeof i.path[0] === 'number' || /^[a-zA-Z0-9_]{1,32}$/.test(String(i.path[0])) ? i.path[0] : '<field>', ...(i.path.length > 1 ? ['<nested>'] : [])]
+          : [],
+        code: i.code,
+      }));
+      req.log.warn({ path: safePath, issues }, 'invalid_request');
       return reply.status(400).send({ error: 'invalid_request', issues: err.issues });
     }
     if (err instanceof AppError) {
-      if (err.status >= 400 && err.status < 500) req.log.warn({ path: safePath, code: err.code }, err.message);
+      if (err.status >= 400 && err.status < 500) req.log.warn({ path: safePath, code: err.code }, 'app_error');
       return reply.headers(err.headers).status(err.status).send({ error: err.code, message: err.message });
     }
     if (err.code === '23505') return reply.status(409).send({ error: 'conflict', message: 'already exists' });

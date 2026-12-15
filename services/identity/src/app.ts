@@ -67,18 +67,24 @@ function deriveCurriculum(body: Record<string, unknown>): z.infer<typeof Curricu
   return undefined;
 }
 
+function truncateSafe(s: string, maxUnits: number): string {
+  if (s.length <= maxUnits) return s;
+  const code = s.charCodeAt(maxUnits - 1);
+  return s.slice(0, code >= 0xD800 && code <= 0xDBFF ? maxUnits - 1 : maxUnits).trimEnd();
+}
+
 function normalizeProfileRequest(rawBody: unknown) {
   const raw = (rawBody && typeof rawBody === 'object' ? rawBody : {}) as Record<string, unknown>;
   const rawDisplayName = raw.displayName !== undefined ? raw.displayName : raw.name;
   const displayName = typeof rawDisplayName === 'string' && rawDisplayName.trim()
-    ? rawDisplayName.trim().slice(0, 60)
+    ? truncateSafe(rawDisplayName.trim(), 60)
     : rawDisplayName;
   const parsedBatch = typeof raw.hscBatch === 'number'
     ? raw.hscBatch
     : (parseBatchYear(raw.hscBatch) ?? parseBatchYear(raw.academicBatch));
   const rawDistrict = typeof raw.district === 'string' && raw.district.trim()
-    ? raw.district.trim().slice(0, 60)
-    : (typeof raw.districtName === 'string' && raw.districtName.trim() ? raw.districtName.trim().slice(0, 60) : undefined);
+    ? truncateSafe(raw.district.trim(), 60)
+    : (typeof raw.districtName === 'string' && raw.districtName.trim() ? truncateSafe(raw.districtName.trim(), 60) : undefined);
   const rawCollegeId = typeof raw.collegeId === 'string' && raw.collegeId.trim() ? raw.collegeId.trim() : undefined;
   const rawLocale = typeof raw.locale === 'string' ? raw.locale.trim().toLowerCase() : '';
   const locale = rawLocale === 'bn' || rawLocale.startsWith('bn')

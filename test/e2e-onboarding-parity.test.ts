@@ -152,7 +152,8 @@ test('PUT /api/v2/me/profile accepts full Flutter onboarding payload and GET /ap
       headers: { authorization: `Bearer ${learnerTok}`, 'content-type': 'application/json' },
       payload: {
         ...payload,
-        name: 'A'.repeat(75),
+        name: 'A'.repeat(59) + '🚀' + 'B'.repeat(10),
+        districtName: 'D'.repeat(59) + '🚀',
         phone: phoneInput,
         collegeId: null,
         analyticsConsent: null,
