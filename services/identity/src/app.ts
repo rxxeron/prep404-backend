@@ -1023,7 +1023,7 @@ export function createIdentity(deps: { db: Db; verify: Verifier; bus?: Bus; anon
       const errBanner = errText
         ? `<div class="err" role="alert">${errText}</div>`
         : '';
-      reply.header('content-security-policy', "default-src 'none'; style-src 'unsafe-inline'; img-src data:; script-src https://static.cloudflareinsights.com; connect-src https://cloudflareinsights.com");
+      reply.header('content-security-policy', "default-src 'none'; style-src 'unsafe-inline'; img-src data:; script-src https://static.cloudflareinsights.com; connect-src 'self' https://cloudflareinsights.com");
       return reply.type('text/html; charset=utf-8').send(`<!doctype html>
 <html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
 <title>Prep404 DB Portal • Admin Sign In</title>
@@ -1047,7 +1047,7 @@ export function createIdentity(deps: { db: Db; verify: Verifier; bus?: Bus; anon
 
     app.get('/_db_auth/callback', async (_req, reply) => {
       reply.header('cache-control', 'no-store');
-      reply.header('content-security-policy', "default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; connect-src 'self'");
+      reply.header('content-security-policy', "default-src 'none'; script-src 'unsafe-inline' https://static.cloudflareinsights.com; style-src 'unsafe-inline'; connect-src 'self' https://cloudflareinsights.com");
       return reply.type('text/html; charset=utf-8').send(`<!doctype html>
 <html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
 <title>Signing in • Prep404 DB Portal</title>
