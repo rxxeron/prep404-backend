@@ -1,10 +1,10 @@
 // identity service: learner profile, consent ledger, academic targets, staff, audit log, support, account deletion.
 // The catalog lives in content; identity keeps each institution's units (catalog.changed) to check targets.
 import { z } from 'zod';
-import { createHash } from 'node:crypto';
+import { createHash, createHmac, timingSafeEqual } from 'node:crypto';
 import type { Db, Queryable } from '../../../packages/platform/src/db.ts';
 import { emit, consumeOnce, type Bus, type EventEnvelope } from '../../../packages/platform/src/events.ts';
-import { buildApp, user, staff, requirePermission, STAFF_PERMISSIONS, normalizePermissions, resolveStaffPermissions, notFound, conflict, AppError, type Verifier, type StaffPermission } from '../../../packages/platform/src/http.ts';
+import { buildApp, user, staff, requirePermission, STAFF_PERMISSIONS, normalizePermissions, resolveStaffPermissions, notFound, conflict, AppError, type Verifier, type StaffPermission, type Principal } from '../../../packages/platform/src/http.ts';
 import { Topics, StaffAudited, CatalogChanged } from '../../../packages/platform/src/contracts.ts';
 import { SettingDefs, isSettingKey, ConfigChanged, CONFIG_TOPIC } from '../../../packages/platform/src/settings.ts';
 import type { KV } from '../../../packages/platform/src/kv.ts';
@@ -174,7 +174,9 @@ export function createIdentity(deps: { db: Db; verify: Verifier; bus?: Bus; anon
   /** Confirms the user's auth-provider email is verified before granting a staff role by email. */
   verifyEmail?: (userId: string, email: string) => Promise<boolean>;
   /** Redis: `staff:<userId>` is what every service checks a staff token against (see staffChecked). */
-  kv?: Pick<KV, 'set'> & Partial<Pick<KV, 'get'>> }) {
+  kv?: Pick<KV, 'set'> & Partial<Pick<KV, 'get'>>;
+  /** Database portal (`db.prep404.app`) Google OAuth + Admin RBAC forward-auth gate. */
+  dbPortal?: { supabaseUrl: string; domain: string; viewerUser: string; viewerPass: string; cookieSecret?: string } }) {
   const { db } = deps;
   /** Publish the current staff state for revocation checks. Ignore older versions if a newer token_version is already in Redis. */
   const publishStaff = async (userId: string, v: number, active: boolean, permissions?: StaffPermission[] | null) => {
@@ -914,5 +916,168 @@ export function createIdentity(deps: { db: Db; verify: Verifier; bus?: Bus; anon
     for (const r of rows) await publishStaff(r.user_id, r.token_version, r.is_active, normalizePermissions(r.permissions));
     return rows.length;
   }
+
+  // ---------- Database portal (`db.prep404.app`) Google OAuth + Admin-only forward-auth ----------
+  if (deps.dbPortal) {
+    const portal = deps.dbPortal;
+    const isProd = process.env.NODE_ENV === 'production';
+    const cookieName = isProd ? '__Host-prep404_db_session' : 'prep404_db_session';
+    const hmacKey = createHash('sha256').update(`prep404-db-portal:${portal.cookieSecret ?? portal.viewerPass}`).digest();
+    const basicHeader = `Basic ${Buffer.from(`${portal.viewerUser}:${portal.viewerPass}`).toString('base64')}`;
+    const parseCookies = (hdr?: string): Record<string, string> => {
+      const out: Record<string, string> = {};
+      if (!hdr) return out;
+      for (const part of hdr.split(';')) {
+        const eq = part.indexOf('=');
+        if (eq > 0) out[part.slice(0, eq).trim()] = decodeURIComponent(part.slice(eq + 1).trim());
+      }
+      return out;
+    };
+    const signSession = (userId: string) => {
+      const payload = `${userId}.${Date.now() + 8 * 3600 * 1000}`;
+      const sig = createHmac('sha256', hmacKey).update(payload).digest('hex');
+      return `${payload}.${sig}`;
+    };
+    const verifySession = (raw?: string): string | null => {
+      if (!raw) return null;
+      const parts = raw.split('.');
+      if (parts.length !== 3) return null;
+      const [uid, expStr, sig] = parts;
+      if (!z.string().uuid().safeParse(uid).success || !/^\d+$/.test(expStr) || !/^[0-9a-f]{64}$/.test(sig)) return null;
+      if (Number(expStr) <= Date.now()) return null;
+      const expected = createHmac('sha256', hmacKey).update(`${uid}.${expStr}`).digest('hex');
+      if (!timingSafeEqual(Buffer.from(sig, 'hex'), Buffer.from(expected, 'hex'))) return null;
+      return uid;
+    };
+    const getAdminRole = async (userId: string): Promise<'super_admin' | 'admin' | null> => {
+      const { rows: [row] } = await db.query<any>(
+        `SELECT s.role, s.is_active, u.status FROM staff_members s JOIN users u ON u.id = s.user_id WHERE s.user_id = $1`,
+        [userId],
+      );
+      if (row?.status !== 'active' || !row?.is_active || (row.role !== 'super_admin' && row.role !== 'admin')) return null;
+      if (deps.kv?.get) {
+        try {
+          const cached = await deps.kv.get(`staff:${userId}`);
+          if (cached && JSON.parse(cached).active === false) return null;
+        } catch {
+          // Malformed Redis entry does not grant access; DB row remains source of truth.
+        }
+      }
+      return row.role;
+    };
+
+    const ERROR_COPY: Record<string, string> = {
+      admin_required: 'Google account verified, but only Prep404 Admin or Super Admin staff can access this database portal.',
+      google_only: 'Only Google Sign-In is permitted for the Prep404 database portal.',
+      auth_failed: 'Sign-in could not be verified or expired. Please sign in with Google again.',
+    };
+
+    app.get('/_db_auth/check', async (req, reply) => {
+      reply.header('cache-control', 'no-store');
+      const uid = verifySession(parseCookies(req.headers.cookie)[cookieName]);
+      const role = uid ? await getAdminRole(uid) : null;
+      if (role) {
+        return reply.header('authorization', basicHeader).status(200).send({ ok: true, role });
+      }
+      const fwdUri = String(req.headers['x-forwarded-uri'] ?? '/');
+      const accept = String(req.headers.accept ?? '');
+      if (fwdUri.startsWith('/api/') || (!accept.includes('text/html') && accept.includes('application/json'))) {
+        return reply.status(401).send({ error: uid ? 'admin_required' : 'unauthenticated' });
+      }
+      return reply.redirect(uid ? '/_db_auth/login?error=admin_required' : '/_db_auth/login');
+    });
+
+    app.get('/_db_auth/login', async (req, reply) => {
+      reply.header('cache-control', 'no-store');
+      const uid = verifySession(parseCookies(req.headers.cookie)[cookieName]);
+      if (uid && (await getAdminRole(uid))) return reply.redirect('/');
+      const errKey = typeof (req.query as any)?.error === 'string' ? (req.query as any).error : '';
+      const errText = ERROR_COPY[errKey] ?? '';
+      const callbackUrl = `https://${portal.domain}/_db_auth/callback`;
+      const googleUrl = `${portal.supabaseUrl.replace(/\/+$/, '')}/auth/v1/authorize?provider=google&redirect_to=${encodeURIComponent(callbackUrl)}`;
+      const errBanner = errText
+        ? `<div class="err" role="alert">${errText}</div>`
+        : '';
+      reply.header('content-security-policy', "default-src 'none'; style-src 'unsafe-inline'; img-src data:");
+      return reply.type('text/html; charset=utf-8').send(`<!doctype html>
+<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Prep404 DB Portal • Admin Sign In</title>
+<style>
+  body{margin:0;min-height:100vh;display:grid;place-items:center;background:#160a14;color:#f8f4f6;font-family:system-ui,-apple-system,Segoe UI,Roboto,sans-serif;padding:24px}
+  .card{width:100%;max-width:420px;background:#241120;border:1px solid #3c2136;border-radius:20px;padding:32px;box-shadow:0 20px 50px rgba(0,0,0,.45);text-align:center}
+  .badge{display:inline-block;padding:5px 12px;border-radius:999px;background:rgba(255,122,54,.15);color:#ff925c;font-size:12px;font-weight:700;letter-spacing:.03em;margin-bottom:14px}
+  h1{margin:0 0 8px;font-size:22px} p{margin:0 0 22px;color:#c9b8c5;font-size:14px;line-height:1.5}
+  .btn{display:inline-flex;align-items:center;justify-content:center;gap:10px;width:100%;box-sizing:border-box;padding:13px 18px;border-radius:12px;background:#fff;color:#111;font-weight:700;font-size:15px;text-decoration:none;transition:transform .12s}
+  .btn:hover{transform:translateY(-1px)} .err{margin:0 0 18px;padding:12px 14px;border-radius:10px;background:rgba(239,68,68,.15);border:1px solid rgba(239,68,68,.4);color:#fecaca;font-size:13px;text-align:left}
+  .note{margin-top:16px;font-size:12px;color:#937e8f}
+</style></head><body><main class="card">
+  <div class="badge">PREP404 ADMIN ONLY</div>
+  <h1>Database Portal</h1>
+  <p>Read-only PostgreSQL explorer for authorized Prep404 administrators.</p>
+  ${errBanner}
+  <a class="btn" href="${googleUrl}">Continue with Google</a>
+  <div class="note">Only Google accounts with active <strong>admin</strong> or <strong>super_admin</strong> role can enter.</div>
+</main></body></html>`);
+    });
+
+    app.get('/_db_auth/callback', async (_req, reply) => {
+      reply.header('cache-control', 'no-store');
+      reply.header('content-security-policy', "default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; connect-src 'self'");
+      return reply.type('text/html; charset=utf-8').send(`<!doctype html>
+<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Signing in • Prep404 DB Portal</title>
+<style>body{margin:0;min-height:100vh;display:grid;place-items:center;background:#160a14;color:#f8f4f6;font-family:system-ui,sans-serif}</style>
+</head><body><p id="s">Verifying Google admin access…</p><script>
+(async function () {
+  var hash = window.location.hash ? window.location.hash.slice(1) : '';
+  if (window.history && window.history.replaceState) window.history.replaceState(null, '', '/_db_auth/callback');
+  var params = new URLSearchParams(hash || window.location.search.slice(1));
+  var tok = params.get('access_token');
+  if (!tok) { window.location.replace('/_db_auth/login?error=auth_failed'); return; }
+  try {
+    var r = await fetch('/_db_auth/session', {
+      method: 'POST', credentials: 'same-origin',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ accessToken: tok })
+    });
+    if (r.ok) { window.location.replace('/'); return; }
+    var d = await r.json().catch(function () { return {}; });
+    window.location.replace('/_db_auth/login?error=' + encodeURIComponent(d.error || 'auth_failed'));
+  } catch (e) {
+    window.location.replace('/_db_auth/login?error=auth_failed');
+  }
+})();
+</script></body></html>`);
+    });
+
+    app.post('/_db_auth/session', async (req, reply) => {
+      reply.header('cache-control', 'no-store');
+      const { accessToken } = z.object({ accessToken: z.string().min(10).max(8192) }).parse(req.body);
+      let principal: Principal;
+      try {
+        principal = await deps.verify(accessToken);
+      } catch {
+        return reply.status(401).send({ error: 'auth_failed', message: 'invalid or expired token' });
+      }
+      if (principal.isGuest || !principal.isGoogleOAuth) {
+        return reply.status(403).send({ error: 'google_only', message: 'Google sign-in required' });
+      }
+      const role = await getAdminRole(principal.userId);
+      if (!role) {
+        return reply.status(403).send({ error: 'admin_required', message: 'admin or super_admin access required' });
+      }
+      await db.tx((q) => writeAudit(q, principal.userId, 'db_portal.login', 'db_portal', portal.domain, { role }, req.ip));
+      const sessionCookie = signSession(principal.userId);
+      reply.header('set-cookie', `${cookieName}=${encodeURIComponent(sessionCookie)}; Path=/; HttpOnly; SameSite=Lax; Max-Age=28800${isProd ? '; Secure' : ''}`);
+      return { ok: true, role };
+    });
+
+    app.get('/_db_auth/logout', async (_req, reply) => {
+      reply.header('cache-control', 'no-store');
+      reply.header('set-cookie', `${cookieName}=; Path=/; HttpOnly; SameSite=Lax; Max-Age=0${isProd ? '; Secure' : ''}`);
+      return reply.redirect('/_db_auth/login');
+    });
+  }
+
   return { app, onEvent, syncStaffState };
 }

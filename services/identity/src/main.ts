@@ -7,8 +7,14 @@ const url = process.env.SUPABASE_URL, key = process.env.SUPABASE_PUBLISHABLE_KEY
 if (url && process.env.NODE_ENV === 'production' && !url.startsWith('https://')) throw new Error('SUPABASE_URL must be https:// in production');
 const guestRaw = process.env.GUEST_MAX_PER_IP_PER_HOUR ?? '5';
 if (!/^\d+$/.test(guestRaw)) throw new Error('GUEST_MAX_PER_IP_PER_HOUR must be a whole number (0 turns guest sign-up off)');
+const dbDomain = process.env.DB_DOMAIN?.trim();
+const dbViewerPass = process.env.DBVIEW_PASSWORD?.trim();
+const dbPortal = url && dbDomain && dbViewerPass
+  ? { supabaseUrl: url, domain: dbDomain, viewerUser: process.env.DBVIEW_USER?.trim() || 'admin', viewerPass: dbViewerPass,
+      cookieSecret: process.env.DBVIEW_COOKIE_SECRET?.trim() || undefined }
+  : undefined;
 const svc = createIdentity({ ...(rt as any), anonSignup: url && key ? supabaseAnonSignup(url, key) : undefined,
-  guestMaxPerHour: Number(guestRaw),
+  guestMaxPerHour: Number(guestRaw), dbPortal,
   // the service-role key never leaves this service; without it staff roles are not synced (and a warning is logged)
   setStaffClaim: url && process.env.SUPABASE_SERVICE_ROLE_KEY ? supabaseStaffClaim(url, process.env.SUPABASE_SERVICE_ROLE_KEY) : undefined,
   verifyEmail: url && process.env.SUPABASE_SERVICE_ROLE_KEY ? supabaseVerifyEmail(url, process.env.SUPABASE_SERVICE_ROLE_KEY) : undefined,
