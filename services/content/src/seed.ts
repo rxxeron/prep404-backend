@@ -350,15 +350,14 @@ async function seedUniversities(q: Queryable) {
 }
 
 async function seedEducationalInstitutions(db: Db, seedDir: string) {
-  const { rows: [{ n }] } = await db.query<any>(`SELECT count(*)::int n FROM educational_institutions`);
-  if (n > 0) return 0;
-
   const gzPath = `${seedDir}/bd_institutions.json.gz`;
   if (!existsSync(gzPath)) return 0;
   const rows = JSON.parse(gunzipSync(readFileSync(gzPath)).toString('utf8')) as Array<[
     string, string, string | null, string | null, string | null, string | null, string | null,
     boolean, boolean, boolean, boolean
   ]>;
+  const { rows: [{ n }] } = await db.query<any>(`SELECT count(*)::int n FROM educational_institutions`);
+  if (n >= rows.length) return 0;
 
   const chunkSize = 2000;
   let total = 0;
@@ -394,9 +393,6 @@ async function seedEducationalInstitutions(db: Db, seedDir: string) {
 }
 
 async function seedEnglishMediumInstitutions(db: Db, seedDir: string) {
-  const { rows: [{ n }] } = await db.query<any>(`SELECT count(*)::int n FROM english_medium_institutions`);
-  if (n > 0) return 0;
-
   const jsonPath = `${seedDir}/english_medium_institutions.json`;
   if (!existsSync(jsonPath)) return 0;
   const rows = JSON.parse(readFileSync(jsonPath, 'utf8')) as Array<{
@@ -405,6 +401,8 @@ async function seedEnglishMediumInstitutions(db: Db, seedDir: string) {
     isCambridge: boolean; isEdexcel: boolean; isIb: boolean;
     website: string | null; email: string | null;
   }>;
+  const { rows: [{ n }] } = await db.query<any>(`SELECT count(*)::int n FROM english_medium_institutions`);
+  if (n >= rows.length) return 0;
 
   await db.query(
     `INSERT INTO english_medium_institutions (

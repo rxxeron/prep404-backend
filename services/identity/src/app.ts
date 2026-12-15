@@ -53,7 +53,9 @@ function deriveCurriculum(body: Record<string, unknown>): z.infer<typeof Curricu
   if (typeof body.curriculum === 'string') return body.curriculum as z.infer<typeof CurriculumEnum>;
   const medium = body.medium;
   if (medium === 'english') {
-    return body.englishCurriculum === 'edexcel' ? 'edexcel' : 'cambridge';
+    if (body.englishCurriculum === 'edexcel') return 'edexcel';
+    if (body.englishCurriculum === 'ib') return 'ib';
+    return 'cambridge';
   }
   if (medium === 'bangla') {
     return body.nctbVersion === 'english' ? 'nctb_english_version' : 'nctb_bangla';
@@ -262,16 +264,23 @@ export function createIdentity(deps: { db: Db; verify: Verifier; bus?: Bus; anon
       await q.query(`UPDATE users SET is_guest = $2 WHERE id = $1 AND is_guest IS DISTINCT FROM $2`, [me.userId, !!me.isGuest]);
       if (u.status === 'deleted') throw notFound('account');
       // registration is the first completed profile (a guest's users row already exists from guest signup)
-      const { rows: [prev] } = await q.query<any>(`SELECT onboarded_at, profile_data, target_selections FROM profiles WHERE user_id = $1 FOR UPDATE`, [me.userId]);
+      const { rows: [prev] } = await q.query<any>(`SELECT hsc_batch, district, onboarded_at, profile_data, target_selections FROM profiles WHERE user_id = $1 FOR UPDATE`, [me.userId]);
       const firstProfile = !prev?.onboarded_at;
       if (b.collegeId) {
         const { rows: [c] } = await q.query(`SELECT 1 FROM catalog_institutions WHERE institution_id = $1 AND institution_kind = 'college' AND is_active`, [b.collegeId]);
         if (!c) throw new AppError(400, 'unknown_college', 'collegeId is not a college in the catalog');
       }
-      const mergedProfileData = {
+      const mergedProfileData: Record<string, unknown> = {
         ...(prev?.profile_data && typeof prev.profile_data === 'object' ? prev.profile_data : {}),
         ...profileData,
       };
+      if (b.hscBatch !== undefined && b.hscBatch !== prev?.hsc_batch) {
+        if (profileData.hscBatch === undefined) delete mergedProfileData.hscBatch;
+        if (profileData.academicBatch === undefined) delete mergedProfileData.academicBatch;
+      }
+      if (b.district !== undefined && b.district !== prev?.district && profileData.districtName === undefined) {
+        delete mergedProfileData.districtName;
+      }
       const nextTargetSelections = targetSelections ?? (prev?.target_selections && typeof prev.target_selections === 'object' ? prev.target_selections : {});
       await q.query(`INSERT INTO profiles (user_id, display_name, curriculum, hsc_batch, district, college_id, locale, profile_data, target_selections, onboarded_at)
         VALUES ($1, $2, $3, $4, $5, $6, $7, $8::jsonb, $9::jsonb, now())

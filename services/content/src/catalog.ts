@@ -127,7 +127,7 @@ export function catalog(app: FastifyInstance, deps: { db: Db }) {
           FROM programs p WHERE p.institution_id = i.id AND p.is_active), '[]') programs,
         coalesce((SELECT json_agg(json_build_object('id', c.id, 'label', c.label, 'semester', c.semester,
           'season', COALESCE(c.season, split_part(c.label, ' ', 1)),
-          'academic_year', COALESCE(c.academic_year, 2027),
+          'academic_year', COALESCE(c.academic_year, NULLIF(substring(c.label from '(20[0-9]{2})'), '')::int, EXTRACT(YEAR FROM COALESCE(c.exam_date, c.applications_close, current_date))::int),
           'slot_number', COALESCE(c.slot_number, 1),
           'slot_title', COALESCE(c.slot_title, c.label),
           'applicationsOpen', c.applications_open, 'applicationsClose', c.applications_close,
@@ -135,7 +135,7 @@ export function catalog(app: FastifyInstance, deps: { db: Db }) {
           'examDate', c.exam_date, 'exam_date', c.exam_date,
           'exam_time', COALESCE(c.exam_time, ''),
           'applicationFeePaisa', c.application_fee_paisa,
-          'application_fee', COALESCE(c.application_fee, CASE WHEN c.application_fee_paisa IS NOT NULL THEN 'BDT ' || (c.application_fee_paisa / 100)::text ELSE 'TBA' END),
+          'application_fee', CASE WHEN c.application_fee_paisa IS NOT NULL THEN 'BDT ' || (c.application_fee_paisa / 100)::text ELSE COALESCE(c.application_fee, 'TBA') END,
           'venue', COALESCE(c.venue, ''), 'notes', COALESCE(c.notes, ''), 'status', COALESCE(c.status, 'upcoming'),
           'source', c.source_url, 'requirements', c.requirements, 'questionTypes', c.question_types)
           ORDER BY coalesce(c.slot_number, 1), coalesce(c.applications_close, c.exam_date))
