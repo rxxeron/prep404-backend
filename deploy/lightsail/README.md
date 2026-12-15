@@ -41,14 +41,16 @@ data cannot be read again.
 - Database dumps every night: `sudo crontab -e` and add
   `15 3 * * * bash /home/ubuntu/prep404-backend/deploy/lightsail/backup.sh`
 
-## 6. Database viewer (read-only, at `DB_DOMAIN`, e.g. `db.prep404.app`)
+## 6. Database viewer (read-only, Google Admin-only at `DB_DOMAIN`, e.g. `db.prep404.app`)
 A browser view of every table, like Supabase's table editor but read-only. It runs [pgweb](https://github.com/sosedoff/pgweb)
 as the `db_viewer` role (migration 0013), which can only SELECT. No edits are possible from it.
 1. **DNS:** in Cloudflare add an `A` record `db` → the static IP. Keep it **DNS only (grey cloud)** until Caddy has its
    certificate (open `https://<DB_DOMAIN>` once), then switch it to **Proxied (orange)**.
-2. **Cloudflare Access:** Zero Trust → Access → Applications → add a self-hosted app for `DB_DOMAIN`, allowing only your email.
-3. **Login:** pgweb also asks for a username and password: `admin`, and the `DBVIEW_PASSWORD` line from `.env`
-   (`sudo grep ^DBVIEW_PASSWORD= .env`). `deploy.sh` adds `VIEWER_PASSWORD`, `DBVIEW_PASSWORD` and `DB_DOMAIN` (db.<parent of DOMAIN>) to an older `.env` on its own.
+2. **Cloudflare Access (optional extra perimeter):** Zero Trust → Access → Applications → add a self-hosted app for `DB_DOMAIN` if you also want edge-level Zero Trust gating (configure Google as a login method there too if enabled).
+3. **Google OAuth & Admin RBAC (`/_db_auth/*`):**
+   - Enable the **Google** provider in Supabase Authentication and add `https://<DB_DOMAIN>/_db_auth/callback` to Supabase **Redirect URLs** (a wildcard like `https://*.prep404.app/**` also matches).
+   - Caddy routes `/*` through `forward_auth identity:4141` (`/_db_auth/check`). Only Google OAuth users who hold an active **`admin`** or **`super_admin`** role in `identity.staff_members` pass the check; Caddy automatically injects the internal pgweb Basic Auth header (`DBVIEW_USER` / `DBVIEW_PASSWORD`), so admins enter pgweb directly after Google Sign-In.
+   - `deploy.sh` automatically provisions `VIEWER_PASSWORD`, `DBVIEW_PASSWORD`, `DBVIEW_COOKIE_SECRET` (independent HMAC session-cookie key), and `DB_DOMAIN` into `.env`.
 
 Emails and phone numbers show as ciphertext there: they are encrypted with `PII_KEYS`, which the viewer never has.
 

@@ -176,7 +176,7 @@ export function createIdentity(deps: { db: Db; verify: Verifier; bus?: Bus; anon
   /** Redis: `staff:<userId>` is what every service checks a staff token against (see staffChecked). */
   kv?: Pick<KV, 'set'> & Partial<Pick<KV, 'get'>>;
   /** Database portal (`db.prep404.app`) Google OAuth + Admin RBAC forward-auth gate. */
-  dbPortal?: { supabaseUrl: string; domain: string; viewerUser: string; viewerPass: string; cookieSecret?: string } }) {
+  dbPortal?: { supabaseUrl: string; domain: string; viewerUser: string; viewerPass: string; cookieSecret: string } }) {
   const { db } = deps;
   /** Publish the current staff state for revocation checks. Ignore older versions if a newer token_version is already in Redis. */
   const publishStaff = async (userId: string, v: number, active: boolean, permissions?: StaffPermission[] | null) => {
@@ -922,7 +922,7 @@ export function createIdentity(deps: { db: Db; verify: Verifier; bus?: Bus; anon
     const portal = deps.dbPortal;
     const isProd = process.env.NODE_ENV === 'production';
     const cookieName = isProd ? '__Host-prep404_db_session' : 'prep404_db_session';
-    const hmacKey = createHash('sha256').update(`prep404-db-portal:${portal.cookieSecret ?? portal.viewerPass}`).digest();
+    const hmacKey = createHash('sha256').update(`prep404-db-portal:${portal.cookieSecret}`).digest();
     const basicHeader = `Basic ${Buffer.from(`${portal.viewerUser}:${portal.viewerPass}`).toString('base64')}`;
     const parseCookies = (hdr?: string): Record<string, string> => {
       const out: Record<string, string> = {};
@@ -994,7 +994,10 @@ export function createIdentity(deps: { db: Db; verify: Verifier; bus?: Bus; anon
       const errKey = typeof (req.query as any)?.error === 'string' ? (req.query as any).error : '';
       const errText = ERROR_COPY[errKey] ?? '';
       const callbackUrl = `https://${portal.domain}/_db_auth/callback`;
-      const googleUrl = `${portal.supabaseUrl.replace(/\/+$/, '')}/auth/v1/authorize?provider=google&redirect_to=${encodeURIComponent(callbackUrl)}`;
+      const authUrl = new URL('/auth/v1/authorize', portal.supabaseUrl);
+      authUrl.searchParams.set('provider', 'google');
+      authUrl.searchParams.set('redirect_to', callbackUrl);
+      const googleUrl = authUrl.toString();
       const errBanner = errText
         ? `<div class="err" role="alert">${errText}</div>`
         : '';

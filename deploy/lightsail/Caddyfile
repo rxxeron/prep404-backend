@@ -13,6 +13,9 @@
 		X-Frame-Options "SAMEORIGIN"
 		Referrer-Policy "no-referrer"
 	}
+	handle /_db_auth/check {
+		respond 404
+	}
 	handle /_db_auth/* {
 		reverse_proxy identity:4141
 	}
