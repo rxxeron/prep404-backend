@@ -1,6 +1,6 @@
 // billing service: plans, checkout, signed webhooks, manual payment review, subscriptions, entitlements.
 import { z } from 'zod';
-import { createHmac, timingSafeEqual } from 'node:crypto';
+import { createHash, createHmac, createPublicKey, randomBytes, timingSafeEqual, verify as cryptoVerify } from 'node:crypto';
 import type { Db, Queryable } from '../../../packages/platform/src/db.ts';
 import { emit, audit, consumeOnce, type Bus, type EventEnvelope } from '../../../packages/platform/src/events.ts';
 import { buildApp, user, staff, requirePermission, notFound, conflict, AppError, type Verifier } from '../../../packages/platform/src/http.ts';
@@ -535,29 +535,62 @@ export function createBilling(deps: { db: Db; bus: Bus; verify: Verifier; webhoo
   });
 
   // ---------- SMS forwarder (wallet phone) ----------
-  // Receiving-wallet phones (the Prep404 Receiver app). A device proves itself with its token; a signed request also carries
-  // x-device-timestamp (ms) and x-device-signature = hex HMAC-SHA256(key: SHA-256(token), `${timestamp}\n${raw body}`).
-  // Once a device has sent one valid signed request it is marked signed_only, and from then on unsigned or stale requests
-  // are refused. The key comes from the token, so this guards against replayed or altered requests, not a leaked token.
+  // Receiving-wallet phones (the Prep404 Receiver app). A device names itself with its token. On first connect the app
+  // makes an EC P-256 key in the phone's Android Keystore (it can't be exported) and registers the public half at
+  // POST /sms/key. From then on every request must carry x-device-timestamp (ms) and x-device-signature = base64 DER
+  // ECDSA-SHA256 over `${timestamp}\n${METHOD}\n${path}\n${raw body}`, so a copied token alone can't send or read
+  // anything. A device with no key yet (an older forwarder) still works on the token alone. An admin reset clears the
+  // key and issues a new token.
   const SIGNATURE_WINDOW_MS = 5 * 60_000;
+  const signedText = (req: any, ts: string, raw: string) => `${ts}\n${String(req.method).toUpperCase()}\n${String(req.url).split('?')[0]}\n${raw}`;
+  function checkSignature(req: any, raw: string, spki: Buffer) {
+    const ts = String(req.headers['x-device-timestamp'] ?? ''), sig = String(req.headers['x-device-signature'] ?? '');
+    if (!ts || !sig) throw new AppError(401, 'signature_required', 'this device must sign its requests');
+    const at = Number(ts);
+    if (!/^\d{10,16}$/.test(ts) || Math.abs(now().getTime() - at) > SIGNATURE_WINDOW_MS) throw new AppError(401, 'stale_request', 'request time is missing or too far from server time');
+    let ok = false;
+    try {
+      const key = createPublicKey({ key: spki, format: 'der', type: 'spki' });
+      ok = /^[A-Za-z0-9+/]{40,200}={0,2}$/.test(sig) && cryptoVerify('sha256', Buffer.from(signedText(req, ts, raw)), { key, dsaEncoding: 'der' }, Buffer.from(sig, 'base64'));
+    } catch { ok = false; }
+    if (!ok) throw new AppError(401, 'bad_signature', 'request signature does not match');
+  }
   async function smsDevice(req: any, raw: string) {
     const token = String(req.headers['x-device-token'] ?? '');
     if (token.length < 20) throw new AppError(401, 'unauthenticated', 'device token required');
-    const hash = hashDeviceToken(token);
-    const { rows: [dev] } = await db.query<any>(`SELECT id, label, wallet, signed_only FROM sms_devices WHERE token_hash = $1 AND is_active`, [hash]);
+    const { rows: [dev] } = await db.query<any>(`SELECT id, label, wallet, public_key FROM sms_devices WHERE token_hash = $1 AND is_active`, [hashDeviceToken(token)]);
     if (!dev) throw new AppError(401, 'unauthenticated', 'unknown or disabled device');
-    const ts = String(req.headers['x-device-timestamp'] ?? ''), sig = String(req.headers['x-device-signature'] ?? '');
-    if (!ts && !sig) {
-      if (dev.signed_only) throw new AppError(401, 'signature_required', 'this device must sign its requests');
-      return dev;
-    }
-    const at = Number(ts);
-    if (!/^\d{10,16}$/.test(ts) || Math.abs(now().getTime() - at) > SIGNATURE_WINDOW_MS) throw new AppError(401, 'stale_request', 'request time is missing or too far from server time');
-    const expected = createHmac('sha256', hash).update(`${ts}\n${raw}`).digest('hex');
-    if (!(/^[0-9a-f]{64}$/i.test(sig) && timingSafeEqual(Buffer.from(sig.toLowerCase()), Buffer.from(expected)))) throw new AppError(401, 'bad_signature', 'request signature does not match');
-    if (!dev.signed_only) await db.query(`UPDATE sms_devices SET signed_only = true WHERE id = $1`, [dev.id]);
+    if (dev.public_key) checkSignature(req, raw, Buffer.from(dev.public_key));
+    else if (req.headers['x-device-signature']) throw new AppError(401, 'key_not_registered', 'this device has no key yet; register it first');
     return dev;
   }
+  void app.register(async (s) => {
+    s.addContentTypeParser('application/json', { parseAs: 'string' }, (_req, body, done) => done(null, body));
+    /** First connect: the phone registers its public key, signed with the matching private key (proof it holds it). */
+    s.post('/api/v2/billing/sms/key', async (req) => {
+      const raw = String(req.body ?? '');
+      const token = String(req.headers['x-device-token'] ?? '');
+      if (token.length < 20) throw new AppError(401, 'unauthenticated', 'device token required');
+      let json: unknown; try { json = JSON.parse(raw); } catch { throw new AppError(400, 'bad_json', 'body is not JSON'); }
+      const { publicKey } = z.object({ publicKey: z.string().regex(/^[A-Za-z0-9+/]{80,400}={0,2}$/) }).parse(json);
+      const spki = Buffer.from(publicKey, 'base64');
+      let curve: string | undefined;
+      try { const k = createPublicKey({ key: spki, format: 'der', type: 'spki' }); curve = k.asymmetricKeyType === 'ec' ? k.asymmetricKeyDetails?.namedCurve : undefined; }
+      catch { throw new AppError(400, 'bad_key', 'publicKey is not a DER public key'); }
+      if (curve !== 'prime256v1') throw new AppError(400, 'bad_key', 'the key must be EC P-256');
+      return db.tx(async (q) => {
+        const { rows: [dev] } = await q.query<any>(`SELECT id, label, wallet, public_key FROM sms_devices WHERE token_hash = $1 AND is_active FOR UPDATE`, [hashDeviceToken(token)]);
+        if (!dev) throw new AppError(401, 'unauthenticated', 'unknown or disabled device');
+        checkSignature(req, raw, spki);
+        if (dev.public_key) {
+          if (Buffer.from(dev.public_key).equals(spki)) return { registered: true, device: { label: dev.label, wallet: dev.wallet } };
+          throw conflict('key_already_registered', 'this device already has a key; an admin can reset it and issue a new token');
+        }
+        await q.query(`UPDATE sms_devices SET public_key = $2, key_registered_at = $3 WHERE id = $1`, [dev.id, spki, now()]);
+        return { registered: true, device: { label: dev.label, wallet: dev.wallet } };
+      });
+    });
+  });
   const SmsIngest = z.object({ sender: z.string().min(1).max(40), body: z.string().min(1).max(1000),
     receivedAt: z.string().datetime({ offset: true }).optional(), batteryPct: z.number().int().min(0).max(100).optional() });
   void app.register(async (s) => {
@@ -585,18 +618,23 @@ export function createBilling(deps: { db: Db; bus: Bus; verify: Verifier; webhoo
       });
     });
   });
-  /** The phone's own recent SMS and whether each has been matched to a payment yet. No learner or payment details. */
+  /** The phone's own recent SMS and whether each has been matched to a payment yet. No learner or payment details, and
+   *  no TrxIDs: each row carries a short tag, the first 8 hex of SHA-256(`${salt}\n${wallet}\n${TRXID}`) with a fresh
+   *  salt per answer. The phone computes the same tag for the SMS it holds and compares; a copied token can't turn the
+   *  list back into TrxIDs, since millions of TrxIDs share each tag. */
   app.get('/api/v2/billing/sms/recent', async (req) => {
     const dev = await smsDevice(req, '');
-    const { rows } = await db.query<any>(`SELECT trx_id, amount_paisa, received_at, balance_chain_ok, matched_payment_id IS NOT NULL matched, matched_at
+    const { rows } = await db.query<any>(`SELECT wallet, trx_id, amount_paisa, received_at, balance_chain_ok, matched_payment_id IS NOT NULL matched, matched_at
       FROM sms_inbox WHERE device_id = $1 ORDER BY seq DESC LIMIT 50`, [dev.id]);
-    return { device: { label: dev.label, wallet: dev.wallet }, sms: rows.map((r) => ({ trxId: r.trx_id, amountPaisa: Number(r.amount_paisa),
-      receivedAt: r.received_at, balanceChainOk: r.balance_chain_ok, matched: r.matched, matchedAt: r.matched_at })) };
+    const salt = randomBytes(16).toString('hex');
+    return { device: { label: dev.label, wallet: dev.wallet, keyRegistered: !!dev.public_key }, salt,
+      sms: rows.map((r) => ({ tag: trxTag(salt, r.wallet, r.trx_id), amountPaisa: Number(r.amount_paisa),
+        receivedAt: r.received_at, balanceChainOk: r.balance_chain_ok, matched: r.matched, matchedAt: r.matched_at })) };
   });
 
   app.get('/api/v2/management/billing/sms-devices', async (req) => {
     staff(req, 'finance', 'admin');
-    const { rows } = await db.query(`SELECT d.id, d.label, d.wallet, d.wallet_number, d.is_active, d.signed_only, d.last_seen_at, d.battery_pct,
+    const { rows } = await db.query(`SELECT d.id, d.label, d.wallet, d.wallet_number, d.is_active, d.public_key IS NOT NULL key_registered, d.key_registered_at, d.last_seen_at, d.battery_pct,
         (SELECT balance_paisa FROM sms_inbox s WHERE s.device_id = d.id AND s.balance_paisa IS NOT NULL ORDER BY seq DESC LIMIT 1) last_balance_paisa,
         (SELECT count(*)::int FROM sms_inbox s WHERE s.device_id = d.id AND s.balance_chain_ok = false) broken_chain_count
       FROM sms_devices d ORDER BY d.created_at`);
@@ -616,6 +654,19 @@ export function createBilling(deps: { db: Db; bus: Bus; verify: Verifier; webhoo
     const { rows } = await db.query(`UPDATE sms_devices SET is_active = false WHERE id = $1 RETURNING id`, [id]);
     if (!rows.length) throw notFound('device');
     return { disabled: true };
+  });
+  /** A lost, wiped or reinstalled phone: clears its key and issues a new token (shown once). The old token stops working. */
+  app.post('/api/v2/management/billing/sms-devices/:id/reset-key', async (req, reply) => {
+    const actor = staff(req, 'admin'); const { id } = z.object({ id: z.string().uuid() }).parse(req.params);
+    const token = newDeviceToken();
+    return db.tx(async (q) => {
+      const { rows } = await q.query(`UPDATE sms_devices SET token_hash = $2, public_key = NULL, key_registered_at = NULL WHERE id = $1 RETURNING id`,
+        [id, hashDeviceToken(token)]);
+      if (!rows.length) throw notFound('device');
+      await audit(q, 'billing', actor.userId, 'sms_device.reset_key', 'sms_device', id, {});
+      reply.header('cache-control', 'no-store');
+      return { id, token, note: 'shown once; the phone registers a new key with it' };
+    });
   });
   app.get('/api/v2/management/billing/sms-inbox', async (req) => {
     staff(req, 'finance', 'admin');
@@ -1075,6 +1126,11 @@ export function createBilling(deps: { db: Db; bus: Bus; verify: Verifier; webhoo
   }
   deps.bus.subscribe('billing', [Topics.userDeleted, CONFIG_TOPIC], onEvent);
   return { app, onEvent };
+}
+
+/** The tag /sms/recent sends instead of a TrxID; the Receiver app computes the same. */
+export function trxTag(salt: string, wallet: string, trxId: string): string {
+  return createHash('sha256').update(`${salt}\n${wallet}\n${trxId.toUpperCase()}`).digest('hex').slice(0, 8);
 }
 
 /** Levenshtein distance, for TrxIDs (short strings). */
