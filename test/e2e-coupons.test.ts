@@ -37,6 +37,10 @@ before(async () => {
 });
 const mk = (body: Record<string, unknown>) => call(billing.app, 'POST', '/api/v2/management/coupons', fin, { endsAt: iso(clock + 30 * DAY), ...body });
 const check = (tok: string, code: string, planCode = 'pro_season') => call(billing.app, 'POST', '/api/v2/billing/coupons/check', tok, { code, planCode });
+// The receiving wallet's forwarded SMS for a TrxID, as the forwarder phone would leave it (finance approves only against one).
+const receiverSms = (trxId: string, amountPaisa: number) => lite.query(`WITH d AS (INSERT INTO billing.sms_devices (label, wallet, wallet_number, token_hash, created_by)
+    VALUES ('test phone', 'bkash', '01711111111', convert_to(gen_random_uuid()::text, 'UTF8'), gen_random_uuid()) RETURNING id)
+  INSERT INTO billing.sms_inbox (device_id, wallet, amount_paisa, trx_id, received_at, raw_text) SELECT d.id, 'bkash', $2, $1, now(), 'test sms' FROM d`, [trxId, amountPaisa]);
 const checkout = (tok: string, couponCode?: string, planCode = 'pro_season') =>
   call(billing.app, 'POST', '/api/v2/billing/checkout', tok, { planCode, provider: 'manual', wallet: 'bkash', phone: '01812555019', ...(couponCode ? { couponCode } : {}) });
 
@@ -90,6 +94,7 @@ test('one use per learner; a failed payment gives the use back; approving the di
   assert.equal((await call(billing.app, 'POST', `/api/v2/management/billing/payments/${first.body.paymentId}/verify`, fin, { approve: false })).body.status, 'failed');
   const retry = await checkout(t, 'ONCE1'); assert.equal(retry.status, 201);
   await call(billing.app, 'POST', `/api/v2/billing/payments/${retry.body.paymentId}/manual`, t, { txnId: 'TRXONCE002' });
+  await receiverSms('TRXONCE002', Number(retry.body.amountPaisa));
   assert.equal((await call(billing.app, 'POST', `/api/v2/management/billing/payments/${retry.body.paymentId}/verify`, fin, { approve: true })).body.status, 'succeeded');
   const me = await call(billing.app, 'GET', '/api/v2/billing/me', t);
   assert.ok(me.body.entitlements.features.includes('unlimited_mocks'), 'paying the discounted amount is a full payment');

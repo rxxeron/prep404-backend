@@ -176,10 +176,17 @@ test('billing: signed webhook settles once, grants entitlement, renewals stack',
   await pump();
 });
 
+// The receiving wallet's forwarded SMS for a TrxID, as the forwarder phone would leave it (finance approves only against one).
+const receiverSms = (trxId: string, amountPaisa: number) => lite.query(`WITH d AS (INSERT INTO billing.sms_devices (label, wallet, wallet_number, token_hash, created_by)
+    VALUES ('test phone', 'bkash', '01711111111', convert_to(gen_random_uuid()::text, 'UTF8'), gen_random_uuid()) RETURNING id)
+  INSERT INTO billing.sms_inbox (device_id, wallet, amount_paisa, trx_id, received_at, raw_text) SELECT d.id, 'bkash', $2, $1, now(), 'test sms' FROM d`, [trxId, amountPaisa]);
+
 test('billing: manual payment needs finance approval', async () => {
   const co = await call(billing.app, 'POST', '/api/v2/billing/checkout', aTok, { planCode: 'pro_monthly', provider: 'manual', wallet: 'bkash', phone: '01812555019' });
   assert.equal((await call(billing.app, 'POST', `/api/v2/billing/payments/${co.body.paymentId}/manual`, aTok, { txnId: 'TXN9ABC12' })).status, 200);
   assert.equal((await call(billing.app, 'POST', `/api/v2/management/billing/payments/${co.body.paymentId}/verify`, aTok, { approve: true })).status, 403);
+  assert.equal((await call(billing.app, 'POST', `/api/v2/management/billing/payments/${co.body.paymentId}/verify`, finTok, { approve: true })).body.error, 'sms_required');
+  await receiverSms('TXN9ABC12', 29900);
   const v = await call(billing.app, 'POST', `/api/v2/management/billing/payments/${co.body.paymentId}/verify`, finTok, { approve: true });
   assert.equal(v.body.status, 'succeeded');
   assert.equal((await call(billing.app, 'POST', `/api/v2/management/billing/payments/${co.body.paymentId}/verify`, finTok, { approve: true })).status, 409);

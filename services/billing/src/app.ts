@@ -999,10 +999,24 @@ export function createBilling(deps: { db: Db; bus: Bus; verify: Verifier; webhoo
     return db.tx(async (q) => {
       // the history trigger records who made the change (payment_events.actor_id)
       await q.query(`SELECT set_config('billing.actor_id', $1, true)`, [actor.userId]);
-      const { rows: [p] } = await q.query<any>(`SELECT status, provider_txn_id, amount_paisa FROM payments WHERE id = $1 FOR UPDATE`, [id]);
+      const { rows: [p] } = await q.query<any>(`SELECT status, provider, wallet, provider_txn_id, amount_paisa, payer_phone FROM payments WHERE id = $1 FOR UPDATE`, [id]);
       if (!p || p.status !== 'under_review') throw conflict('not_under_review', 'payment is not awaiting review');
       if (!approve) { await q.query(`UPDATE payments SET status = 'failed', verified_by = $2 WHERE id = $1`, [id, actor.userId]); return { status: 'failed' }; }
+      if (p.provider !== 'manual') {
+        await settle(q, id, p.provider_txn_id, Number(p.amount_paisa), actor.userId);
+        return { status: 'succeeded' };
+      }
+      // Manual payments are approved only against the receiving wallet's own SMS for this TrxID; the learner's word alone
+      // is never enough. Without one the payment stays in review (a TrxID typo goes through link-sms instead).
+      const { rows: [s] } = await q.query<any>(`SELECT id, amount_paisa, sender_number FROM sms_inbox
+        WHERE wallet = $1 AND trx_id = upper($2) AND matched_payment_id IS NULL FOR UPDATE`, [p.wallet, p.provider_txn_id ?? '']);
+      if (!s) throw conflict('sms_required', 'no SMS from the receiving wallet shows this TrxID yet; the payment stays in review');
+      if (Number(s.amount_paisa) < Number(p.amount_paisa)) throw conflict('amount_short', 'the SMS amount is less than the payment');
       await settle(q, id, p.provider_txn_id, Number(p.amount_paisa), actor.userId);
+      await q.query(`UPDATE sms_inbox SET matched_payment_id = $2, matched_at = $3 WHERE id = $1`, [s.id, id, now()]);
+      await q.query(`UPDATE payments SET review_reason = 'sms_verified_by_staff' WHERE id = $1`, [id]);
+      await audit(q, 'billing', actor.userId, 'payment.verify_sms', 'payment', id,
+        { after: { smsId: s.id, senderMatches: !!p.payer_phone && s.sender_number === p.payer_phone } });
       return { status: 'succeeded' };
     });
   });

@@ -161,6 +161,18 @@ test('sms auto-match: device token, balance chain, TrxID reuse, SMS before or af
   const p6 = (await call(billing.app, 'POST', '/api/v2/billing/checkout', bTok, { planCode: 'pro_monthly', provider: 'manual', wallet: 'bkash', phone: '01999999999' })).body.paymentId;
   assert.equal((await call(billing.app, 'POST', `/api/v2/billing/payments/${p6}/manual`, bTok, { txnId: 'GGGG7777' })).body.status, 'under_review');
 
+  // 7. finance approves only against the receiving wallet's SMS: none → stays in review; short → refused; present → settles and the SMS is used up
+  const p7 = (await call(billing.app, 'POST', '/api/v2/billing/checkout', aTok, { planCode: 'pro_monthly', provider: 'manual', wallet: 'bkash', phone: '01812555019' })).body.paymentId;
+  await call(billing.app, 'POST', `/api/v2/billing/payments/${p7}/manual`, aTok, { txnId: 'HHHH8888' });
+  const noSms = await call(billing.app, 'POST', `/api/v2/management/billing/payments/${p7}/verify`, fin, { approve: true });
+  assert.deepEqual([noSms.status, noSms.body.error], [409, 'sms_required']);
+  assert.equal((await call(billing.app, 'GET', '/api/v2/management/billing/review', fin)).body.payments.some((p: any) => p.id === p7), true, 'still in review');
+  assert.equal((await call(billing.app, 'POST', `/api/v2/management/billing/payments/${p4}/verify`, fin, { approve: true })).body.error, 'amount_short');
+  assert.equal((await call(billing.app, 'POST', `/api/v2/management/billing/payments/${p5}/verify`, fin, { approve: true })).body.status, 'succeeded', 'finance may accept a sender mismatch after looking');
+  const used = (await lite.query<any>(`SELECT matched_payment_id FROM billing.sms_inbox WHERE trx_id = 'FFFF6666'`)).rows[0];
+  assert.equal(used.matched_payment_id, p5);
+  assert.equal((await call(billing.app, 'POST', `/api/v2/management/billing/payments/${p7}/verify`, fin, { approve: false })).body.status, 'failed', 'rejecting needs no SMS');
+
   const devs = await call(billing.app, 'GET', '/api/v2/management/billing/sms-devices', fin);
   assert.equal(devs.body.devices[0].broken_chain_count, 1); assert.ok(!JSON.stringify(devs.body).includes(dev.body.token), 'token never shown again');
   await call(billing.app, 'POST', `/api/v2/management/billing/sms-devices/${dev.body.id}/disable`, admin);

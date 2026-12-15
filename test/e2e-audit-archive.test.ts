@@ -75,6 +75,10 @@ test('consent ledger: one row per real change, never edited, chained, reset of A
 });
 
 let paymentId: string;
+// The receiving wallet's forwarded SMS for a TrxID, as the forwarder phone would leave it (finance approves only against one).
+const receiverSms = (trxId: string, amountPaisa: number) => lite.query(`WITH d AS (INSERT INTO billing.sms_devices (label, wallet, wallet_number, token_hash, created_by)
+    VALUES ('test phone', 'bkash', '01711111111', convert_to(gen_random_uuid()::text, 'UTF8'), gen_random_uuid()) RETURNING id)
+  INSERT INTO billing.sms_inbox (device_id, wallet, amount_paisa, trx_id, received_at, raw_text) SELECT d.id, 'bkash', $2, $1, now(), 'test sms' FROM d`, [trxId, amountPaisa]);
 // Fixtures a test needs, created on demand, so each test also runs on its own (node --test --test-name-pattern …).
 // In a full run the money test's own payment is reused, so nothing is created twice.
 const onboard = () => call(identity.app, 'PUT', '/api/v2/me/profile', uTok, { displayName: 'Rafi', email: 'rafi@example.com', phone: '+8801712345678' });
@@ -82,6 +86,7 @@ let paid: Promise<string> | undefined;
 const paidPayment = () => paid ??= (async () => {
   const co = await call(billing.app, 'POST', '/api/v2/billing/checkout', uTok, { planCode: 'pro_monthly', provider: 'manual', wallet: 'bkash', phone: '01812555019' });
   await call(billing.app, 'POST', `/api/v2/billing/payments/${co.body.paymentId}/manual`, uTok, { txnId: 'TRX9A1B2C4' });
+  await receiverSms('TRX9A1B2C4', 29900);
   await call(billing.app, 'POST', `/api/v2/management/billing/payments/${co.body.paymentId}/verify`, fin, { approve: true });
   return co.body.paymentId as string;
 })();
@@ -92,6 +97,7 @@ test('money: amounts and parties are fixed, nothing is deleted, every change is 
   assert.match((await fails(`UPDATE billing.payments SET amount_paisa = 1 WHERE id = $1`, [paymentId]))!, /cannot be changed/);
   assert.match((await fails(`UPDATE billing.payments SET user_id = gen_random_uuid() WHERE id = $1`, [paymentId]))!, /cannot be changed/);
   assert.match((await fails(`DELETE FROM billing.payments WHERE id = $1`, [paymentId]))!, /never deleted/);
+  await receiverSms('TRX9A1B2C3', 29900);
   assert.equal((await call(billing.app, 'POST', `/api/v2/management/billing/payments/${paymentId}/verify`, fin, { approve: true })).body.status, 'succeeded');
   const hist = (await lite.query<any>(`SELECT op, changes, actor_id FROM billing.payment_events WHERE entity = 'payment' AND entity_id = $1 ORDER BY id`, [paymentId])).rows;
   assert.equal(hist[0].op, 'insert'); assert.equal(Number(hist[0].changes.amount_paisa), 29900);
