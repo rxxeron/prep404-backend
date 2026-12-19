@@ -303,7 +303,10 @@ export function practice(app: FastifyInstance, deps: { db: Db; now: () => Date }
     const rawDiff = cleanStr(raw.difficulty)?.toLowerCase();
     const difficulty = rawDiff === 'easy' || rawDiff === 'medium' || rawDiff === 'hard' ? rawDiff : null;
     const rawQ = cleanStr(raw.q);
-    const searchQ = rawQ && rawQ.length >= 2 ? rawQ.slice(0, 80) : undefined;
+    if (rawQ !== undefined && rawQ.length < 2) {
+      throw new AppError(400, 'invalid_request', 'search query q must be at least 2 characters');
+    }
+    const searchQ = rawQ ? rawQ.slice(0, 80) : undefined;
     const rawAfter = cleanStr(raw.after);
     const after = rawAfter && /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(rawAfter) ? rawAfter : null;
     const rawLimit = Number(raw.limit ?? 20);
@@ -315,7 +318,7 @@ export function practice(app: FastifyInstance, deps: { db: Db; now: () => Date }
 
     const topics = parsedTopicIds ?? (parsedTopicId ? [parsedTopicId] : null);
     const like = searchQ ? `%${searchQ.replace(/[\\%_]/g, (c) => '\\' + c)}%` : null;
-    const { rows } = await db.query<any>(`SELECT question_id, topic_id, subject_code, difficulty, passage_id, stem, options, correct_option, explanation, hints, cardinality(hints) hint_levels
+    const { rows } = await db.query<any>(`SELECT question_id, topic_id, subject_code, difficulty, passage_id, stem, options, cardinality(hints) hint_levels
       FROM question_versions b WHERE is_current AND ${NOT_RESERVED}
         AND ($2::int[] IS NULL OR topic_id = ANY($2)) AND ($3::text IS NULL OR difficulty = $3)
         AND ($4::text IS NULL OR stem ILIKE $4) AND ($5::uuid IS NULL OR question_id > $5)
@@ -324,14 +327,11 @@ export function practice(app: FastifyInstance, deps: { db: Db; now: () => Date }
     const page = rows.slice(0, limit);
     const items = page.map((r) => {
       const parsedOpts: any[] = typeof r.options === 'string' ? JSON.parse(r.options) : (Array.isArray(r.options) ? r.options : []);
-      const correctPos = Number(r.correct_option ?? 0);
-      const correctLetter = correctPos >= 1 && correctPos <= 26 ? String.fromCharCode(64 + correctPos) : '';
       const enrichedOpts = parsedOpts.map((o: any, idx: number) => {
         const pos = Number(o?.position ?? idx + 1);
         const letter = pos >= 1 && pos <= 26 ? String.fromCharCode(64 + pos) : String(pos);
         const text = String(o?.body ?? o?.text ?? '');
-        const isCorrect = pos === correctPos;
-        return { ...o, position: pos, body: text, id: letter, key_original: letter, text, isCorrect, is_correct: isCorrect };
+        return { ...o, position: pos, body: text, id: letter, key_original: letter, text };
       });
       return {
         id: r.question_id,
@@ -348,11 +348,6 @@ export function practice(app: FastifyInstance, deps: { db: Db; now: () => Date }
         text: r.stem,
         question_text: r.stem,
         options: enrichedOpts,
-        correctOption: correctPos || null,
-        correctOptionId: correctLetter,
-        correct_option_id: correctLetter,
-        explanation: r.explanation ?? '',
-        hints: Array.isArray(r.hints) ? r.hints : [],
         hintLevels: r.hint_levels ?? 0,
       };
     });
