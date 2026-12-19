@@ -5,10 +5,26 @@ import type { Db } from '../../../packages/platform/src/db.ts';
 import { consumeOnce, audit, type Bus, type EventEnvelope } from '../../../packages/platform/src/events.ts';
 import { buildApp, user, staff, notFound, conflict, AppError, type Verifier } from '../../../packages/platform/src/http.ts';
 import { Topics, UserDeleted, BattleTopics, EntitlementChanged } from '../../../packages/platform/src/contracts.ts';
+import { AiMetricsTracker, evaluateHandover, type HandoverDecision } from './telemetry.ts';
 
 export interface ChatTurn { role: 'system' | 'user' | 'assistant'; content: string }
-export interface Completion { text: string; model: string; inputTokens?: number; outputTokens?: number }
-export type Llm = (node: { id: string; baseUrl: string }, turns: ChatTurn[], signal: AbortSignal) => Promise<Completion>;
+export interface LlmContext {
+  persona?: 'tutor' | 'bhaiya_mentor' | 'generate_variants';
+  socraticHintOnly?: boolean;
+  turnCount?: number;
+  subject?: string;
+}
+export interface Completion {
+  text: string;
+  model: string;
+  inputTokens?: number;
+  outputTokens?: number;
+  adapter?: string;
+  verificationPassed?: boolean;
+  leakDetected?: boolean;
+  handover?: Partial<HandoverDecision>;
+}
+export type Llm = (node: { id: string; baseUrl: string }, turns: ChatTurn[], signal: AbortSignal, ctx?: LlmContext) => Promise<Completion>;
 
 /** Ollama-compatible /api/chat client (the lab-PC fleet). */
 export const ollamaLlm = (model: string): Llm => async (node, turns, signal) => {
@@ -17,6 +33,50 @@ export const ollamaLlm = (model: string): Llm => async (node, turns, signal) => 
   if (!r.ok) throw new Error(`node ${node.id} returned ${r.status}`);
   const j: any = await r.json();
   return { text: String(j.message?.content ?? ''), model, inputTokens: j.prompt_eval_count, outputTokens: j.eval_count };
+};
+
+/** Modal.com OpenAI-compatible Multi-LoRA client (rxxeron/prep404-ai). */
+export const modalLlm = (opts: { baseUrl: string; token?: string; model?: string }): Llm => async (_node, turns, signal, ctx) => {
+  const headers: Record<string, string> = { 'content-type': 'application/json' };
+  if (opts.token) headers.authorization = `Bearer ${opts.token}`;
+  const r = await fetch(new URL('/v1/chat/completions', opts.baseUrl), {
+    method: 'POST',
+    signal,
+    headers,
+    body: JSON.stringify({
+      model: opts.model ?? 'prep404-auto',
+      messages: turns,
+      temperature: 0.3,
+      persona: ctx?.persona ?? 'tutor',
+      subject: ctx?.subject ?? '',
+      socratic_hint_only: ctx?.socraticHintOnly ?? (ctx?.persona === 'tutor'),
+      turn_count: ctx?.turnCount ?? 1,
+    }),
+  });
+  if (!r.ok) throw new Error(`modal returned ${r.status}`);
+  const j: any = await r.json();
+  const text = String(j.choices?.[0]?.message?.content ?? '');
+  const meta = j.prep404_meta ?? {};
+  const rawHandover = meta.handover;
+  const handover: Partial<HandoverDecision> | undefined = rawHandover
+    ? {
+        recommended: Boolean(rawHandover.recommended),
+        reason: rawHandover.reason,
+        priority: rawHandover.priority,
+        targetRoute: rawHandover.target_route === '/support' ? '/support' : '/mentors',
+        prefillSummary: rawHandover.prefill_summary,
+      }
+    : undefined;
+  return {
+    text,
+    model: String(j.model ?? opts.model ?? 'prep404-auto'),
+    inputTokens: j.usage?.prompt_tokens,
+    outputTokens: j.usage?.completion_tokens,
+    adapter: typeof meta.adapter === 'string' ? meta.adapter : undefined,
+    verificationPassed: typeof meta.verification_passed === 'boolean' ? meta.verification_passed : undefined,
+    leakDetected: typeof meta.leak_detected === 'boolean' ? meta.leak_detected : undefined,
+    handover,
+  };
 };
 
 const PROMPTS = {
@@ -28,8 +88,9 @@ const PROMPTS = {
 const LIMITS = { free: 10, ai_tutor: 200 };                 // requests per Asia/Dhaka day
 const HISTORY = 12;                                         // turns sent to the model
 
-export function createAi(deps: { db: Db; bus: Bus; verify: Verifier; llm: Llm; timeoutMs?: number; now?: () => Date }) {
+export function createAi(deps: { db: Db; bus: Bus; verify: Verifier; llm: Llm; modal?: { baseUrl: string; llm: Llm }; timeoutMs?: number; now?: () => Date }) {
   const { db } = deps; const now = deps.now ?? (() => new Date()); const app = buildApp('ai', deps.verify);
+  const metrics = new AiMetricsTracker(500);
   const day = () => new Date(now().getTime() + 6 * 3_600_000).toISOString().slice(0, 10);
 
   async function limitFor(userId: string) {
@@ -40,17 +101,31 @@ export function createAi(deps: { db: Db; bus: Bus; verify: Verifier; llm: Llm; t
     return until && new Date(until) > now() ? LIMITS.ai_tutor : LIMITS.free;
   }
 
-  /** Try fleet nodes in priority order; first healthy answer wins. */
-  async function complete(turns: ChatTurn[]) {
+  /** Try Modal primary (when configured) then fleet nodes in priority order; first healthy answer wins. */
+  async function complete(turns: ChatTurn[], ctx?: LlmContext) {
+    const persona = ctx?.persona ?? 'tutor';
+    if (deps.modal) {
+      const ctl = new AbortController(); const t = setTimeout(() => ctl.abort(), deps.timeoutMs ?? 60_000); const started = Date.now();
+      try {
+        const out = await deps.modal.llm({ id: 'modal-primary', baseUrl: deps.modal.baseUrl }, turns, ctl.signal, ctx);
+        if (!out.text.trim()) throw new Error('empty completion');
+        return { ...out, provider: 'modal' as const, nodeId: 'modal-primary', latencyMs: Date.now() - started };
+      } catch (err: any) {
+        const latencyMs = Date.now() - started;
+        app.log.warn({ event: 'ai.provider_error', provider: 'modal', nodeId: 'modal-primary', persona, latencyMs, err: err?.message ?? String(err) }, 'modal primary failed, falling back to fleet');
+      } finally { clearTimeout(t); }
+    }
     const { rows: nodes } = await db.query<any>(`SELECT id, base_url FROM fleet_nodes WHERE is_active ORDER BY priority DESC, last_ok_at DESC NULLS LAST`);
     for (const n of nodes) {
       const ctl = new AbortController(); const t = setTimeout(() => ctl.abort(), deps.timeoutMs ?? 60_000); const started = Date.now();
       try {
-        const out = await deps.llm({ id: n.id, baseUrl: n.base_url }, turns, ctl.signal);
+        const out = await deps.llm({ id: n.id, baseUrl: n.base_url }, turns, ctl.signal, ctx);
         if (!out.text.trim()) throw new Error('empty completion');
         await db.query(`UPDATE fleet_nodes SET last_ok_at = now() WHERE id = $1`, [n.id]);
-        return { ...out, nodeId: n.id as string, latencyMs: Date.now() - started };
-      } catch { /* next node */ } finally { clearTimeout(t); }
+        return { ...out, provider: 'fleet' as const, nodeId: n.id as string, latencyMs: Date.now() - started };
+      } catch (err: any) {
+        app.log.warn({ event: 'ai.provider_error', provider: 'fleet', nodeId: n.id, persona, latencyMs: Date.now() - started, err: err?.message ?? String(err) }, 'fleet node failed');
+      } finally { clearTimeout(t); }
     }
     throw new AppError(503, 'ai_unavailable', 'the tutor is busy, please try again shortly', { 'retry-after': '30' });
   }
@@ -82,14 +157,78 @@ export function createAi(deps: { db: Db; bus: Bus; verify: Verifier; llm: Llm; t
       return { used: Number((q[0] as any).requests), hist };
     });
     // the model call runs outside any transaction; any failure after the reservation gives the request back
+    const turnCount = pre.hist.filter((h: any) => h.role === 'user').length;
+    const reqStarted = Date.now();
     try {
-      const out = await complete([{ role: 'system', content: PROMPTS[c.persona as keyof typeof PROMPTS] }, ...pre.hist.map((h: any) => ({ role: h.role, content: h.body }))]);
+      const out = await complete(
+        [{ role: 'system', content: PROMPTS[c.persona as keyof typeof PROMPTS] }, ...pre.hist.map((h: any) => ({ role: h.role, content: h.body }))],
+        { persona: c.persona, socraticHintOnly: c.persona === 'tutor', turnCount },
+      );
+      const handover = evaluateHandover({
+        userText: body,
+        persona: c.persona,
+        turnCount,
+        verificationPassed: out.verificationPassed,
+        upstream: out.handover,
+      });
+      const outcome = out.verificationPassed === false ? 'verification_failed' : 'ok';
+      metrics.record({
+        at: now().toISOString(),
+        provider: out.provider,
+        nodeId: out.nodeId,
+        persona: c.persona,
+        adapter: out.adapter ?? out.model,
+        outcome,
+        errorCode: outcome === 'ok' ? '' : 'verification_failed',
+        latencyMs: out.latencyMs,
+        handoverRecommended: handover.recommended,
+        handoverReason: handover.reason,
+      });
+      app.log.info({
+        event: 'ai.request',
+        provider: out.provider,
+        nodeId: out.nodeId,
+        persona: c.persona,
+        adapter: out.adapter ?? out.model,
+        outcome,
+        latencyMs: out.latencyMs,
+        inputTokens: out.inputTokens ?? 0,
+        outputTokens: out.outputTokens ?? 0,
+        turnCount,
+        handoverRecommended: handover.recommended,
+        handoverReason: handover.reason,
+      }, 'ai chat completed');
       const { rows: [m] } = await db.query<any>(`INSERT INTO messages (conversation_id, role, body, model, node_id, input_tokens, output_tokens, latency_ms)
-        VALUES ($1, 'assistant', $2, $3, $4, $5, $6, $7) RETURNING id`, [id, out.text, out.model, out.nodeId ?? null, out.inputTokens ?? null, out.outputTokens ?? null, out.latencyMs]);
+        VALUES ($1, 'assistant', $2, $3, $4, $5, $6, $7) RETURNING id`, [id, out.text, out.model, out.provider === 'fleet' ? out.nodeId : null, out.inputTokens ?? null, out.outputTokens ?? null, out.latencyMs]);
       await db.query(`UPDATE usage_daily SET tokens = tokens + $3 WHERE user_id = $1 AND day = $2`, [me.userId, d, (out.inputTokens ?? 0) + (out.outputTokens ?? 0)])
         .catch((err) => app.log.warn({ err }, 'token count not recorded'));
-      return { messageId: m.id, reply: out.text, remainingToday: limit - pre.used };
-    } catch (e) {
+      return { messageId: m.id, reply: out.text, remainingToday: limit - pre.used, handover };
+    } catch (e: any) {
+      const latencyMs = Date.now() - reqStarted;
+      const handover = evaluateHandover({ userText: body, persona: c.persona, turnCount, runtimeError: true });
+      metrics.record({
+        at: now().toISOString(),
+        provider: deps.modal ? 'modal' : 'fleet',
+        nodeId: 'none',
+        persona: c.persona,
+        adapter: 'none',
+        outcome: 'error',
+        errorCode: String(e?.code ?? e?.name ?? 'ai_error'),
+        latencyMs,
+        handoverRecommended: handover.recommended,
+        handoverReason: handover.reason,
+      });
+      app.log.error({
+        event: 'ai.request',
+        provider: deps.modal ? 'modal' : 'fleet',
+        persona: c.persona,
+        outcome: 'error',
+        errorCode: String(e?.code ?? e?.name ?? 'ai_error'),
+        latencyMs,
+        turnCount,
+        handoverRecommended: handover.recommended,
+        handoverReason: handover.reason,
+      }, 'ai chat failed');
       await db.query(`UPDATE usage_daily SET requests = greatest(requests - 1, 0) WHERE user_id = $1 AND day = $2`, [me.userId, d])
         .catch((err) => app.log.error({ err }, 'quota refund failed'));
       throw e;
@@ -163,15 +302,32 @@ export function createAi(deps: { db: Db; bus: Bus; verify: Verifier; llm: Llm; t
 
   app.get('/api/v2/ai/fleet/status', async () => {
     const { rows: [s] } = await db.query<any>(`SELECT count(*) FILTER (WHERE is_active AND last_ok_at > now() - interval '5 minutes')::int healthy FROM fleet_nodes`);
-    return { available: s.healthy > 0 };                     // no node URLs are exposed publicly
+    const snap = metrics.snapshot();
+    const modalReady = Boolean(deps.modal) && !snap.degraded;
+    return { available: modalReady || s.healthy > 0 };       // no node URLs are exposed publicly
   });
 
-  /** Fleet nodes with health, for the admin panel. Base URLs are shown to staff only. */
+  /** Fleet nodes with health + rolling AI telemetry metrics, for the admin panel. Base URLs are shown to staff only. */
   app.get('/api/v2/management/ai/fleet', async (req) => {
     staff(req, 'admin', 'super_admin');
     const { rows } = await db.query(`SELECT id, base_url, priority, is_active, last_ok_at,
         (is_active AND last_ok_at > $1::timestamptz - interval '5 minutes') healthy FROM fleet_nodes ORDER BY priority DESC, id`, [now()]);
-    return { nodes: rows, available: rows.some((r: any) => r.healthy) };
+    const snap = metrics.snapshot();
+    return {
+      nodes: rows,
+      modalConfigured: Boolean(deps.modal),
+      available: (Boolean(deps.modal) && !snap.degraded) || rows.some((r: any) => r.healthy),
+      metrics: snap,
+    };
+  });
+
+  /** Rolling AI harness telemetry: error rate, failure rate, handover rate, p50/p95 latency, degraded state. */
+  app.get('/api/v2/management/ai/metrics', async (req) => {
+    staff(req, 'admin', 'super_admin', 'support', 'content_lead');
+    return {
+      modalConfigured: Boolean(deps.modal),
+      ...metrics.snapshot(),
+    };
   });
 
   /** Drafts of new questions modelled on a seed question, written by the fleet model. Nothing is saved here: a setter

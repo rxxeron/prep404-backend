@@ -1,0 +1,168 @@
+// E2E tests for Modal primary routing, structured AI telemetry (errorRate, failureRate, handoverRate), and human handover.
+import { test, before } from 'node:test';
+import assert from 'node:assert/strict';
+import { readdirSync, readFileSync } from 'node:fs';
+import { randomUUID } from 'node:crypto';
+import { PGlite } from '@electric-sql/pglite';
+import { btree_gist } from '@electric-sql/pglite/contrib/btree_gist';
+import { SignJWT, jwtVerify } from 'jose';
+import { pgliteDb, type Db } from '../packages/platform/src/db.ts';
+import { memoryBus } from '../packages/platform/src/events.ts';
+import { toPrincipal, type Verifier } from '../packages/platform/src/http.ts';
+import { createAi, type Llm } from '../services/ai/src/app.ts';
+
+const secret = new TextEncoder().encode('test-secret-test-secret-test-secret!!');
+const verify: Verifier = async (t) => toPrincipal((await jwtVerify(t, secret, { audience: 'authenticated' })).payload);
+const token = (sub: string, role?: string) =>
+  new SignJWT({ app_metadata: role ? { prep404_staff_role: role } : {} })
+    .setProtectedHeader({ alg: 'HS256' })
+    .setSubject(sub)
+    .setAudience('authenticated')
+    .setExpirationTime('1h')
+    .sign(secret);
+
+let lite: PGlite;
+let db: Db;
+let ai: ReturnType<typeof createAi>;
+const learnerId = randomUUID();
+const adminId = randomUUID();
+let learnerTok: string;
+let adminTok: string;
+
+let modalMode: 'ok' | 'fail' | 'verify_fail' = 'ok';
+let fleetShouldFail = false;
+
+const modalMock: Llm = async (_node, turns, _signal, ctx) => {
+  if (modalMode === 'fail') throw new Error('modal 503');
+  const lastUser = turns.at(-1)?.content ?? '';
+  return {
+    text: `modal[${ctx?.persona}]: ${lastUser}`,
+    model: 'prep404-gemma4-e4b',
+    adapter: ctx?.persona === 'bhaiya_mentor' ? 'bhaiya' : 'v4_verified',
+    inputTokens: 12,
+    outputTokens: 18,
+    verificationPassed: modalMode !== 'verify_fail',
+  };
+};
+
+const fleetMock: Llm = async (_node, turns) => {
+  if (fleetShouldFail) throw new Error('fleet down');
+  return { text: `fleet: ${turns.at(-1)?.content ?? ''}`, model: 'qwen2.5:7b-instruct', inputTokens: 8, outputTokens: 10 };
+};
+
+async function call(method: string, url: string, auth?: string, body?: unknown) {
+  const r = await ai.app.inject({
+    method,
+    url,
+    payload: body as any,
+    headers: auth ? { authorization: `Bearer ${auth}` } : {},
+  });
+  return { status: r.statusCode, body: r.body ? JSON.parse(r.body) : null };
+}
+
+before(async () => {
+  lite = new PGlite({ extensions: { btree_gist } });
+  const dir = new URL('../db/migrations/', import.meta.url);
+  for (const f of readdirSync(dir).sort()) await lite.exec(readFileSync(new URL(f, dir), 'utf8'));
+  db = pgliteDb(lite, 'ai');
+  ai = createAi({
+    db,
+    bus: memoryBus(),
+    verify,
+    llm: fleetMock,
+    modal: { baseUrl: 'https://modal.example', llm: modalMock },
+  });
+  [learnerTok, adminTok] = await Promise.all([token(learnerId), token(adminId, 'admin')]);
+  await lite.exec(`INSERT INTO ai.fleet_nodes (id, base_url, priority) VALUES ('lab1', 'https://lab1.example', 100);`);
+});
+
+test('ai modal: routes to Modal primary, reports fleet status available, and returns normal handover=false', async () => {
+  const st = await call('GET', '/api/v2/ai/fleet/status');
+  assert.deepEqual(st.body, { available: true });
+
+  const conv = await call('POST', '/api/v2/ai/conversations', learnerTok, { persona: 'tutor' });
+  const id = conv.body.conversationId;
+  const r = await call('POST', `/api/v2/ai/conversations/${id}/messages`, learnerTok, { body: 'Explain Newton 2nd law' });
+  assert.equal(r.status, 200);
+  assert.match(r.body.reply, /^modal\[tutor\]:/);
+  assert.equal(r.body.handover.recommended, false);
+  assert.equal(r.body.handover.reason, 'none');
+});
+
+test('ai handover: escalates explicit human requests, billing/safety, verification failures, and repeated confusion', async () => {
+  const conv = await call('POST', '/api/v2/ai/conversations', learnerTok, { persona: 'tutor' });
+  const id = conv.body.conversationId;
+
+  // 1. Explicit human mentor request (Bangla)
+  const rHuman = await call('POST', `/api/v2/ai/conversations/${id}/messages`, learnerTok, {
+    body: 'আমি লাইভ মেন্টর বা স্যারের সাথে কথা বলতে চাই',
+  });
+  assert.equal(rHuman.status, 200);
+  assert.equal(rHuman.body.handover.recommended, true);
+  assert.equal(rHuman.body.handover.reason, 'explicit_human_request');
+  assert.equal(rHuman.body.handover.targetRoute, '/mentors');
+
+  // 2. Billing escalation
+  const rBilling = await call('POST', `/api/v2/ai/conversations/${id}/messages`, learnerTok, {
+    body: 'My bKash payment failed and charged twice, need refund',
+  });
+  assert.equal(rBilling.status, 200);
+  assert.equal(rBilling.body.handover.recommended, true);
+  assert.equal(rBilling.body.handover.reason, 'safety_or_billing');
+  assert.equal(rBilling.body.handover.priority, 'urgent');
+  assert.equal(rBilling.body.handover.targetRoute, '/support');
+
+  // 3. Repeated confusion on turn >= 3
+  const rConfused = await call('POST', `/api/v2/ai/conversations/${id}/messages`, learnerTok, {
+    body: 'I still do not understand this step at all',
+  });
+  assert.equal(rConfused.status, 200);
+  assert.equal(rConfused.body.handover.recommended, true);
+  assert.equal(rConfused.body.handover.reason, 'repeated_confusion');
+
+  // 4. Verification failure counts as failureRate (not errorRate) and triggers handover
+  modalMode = 'verify_fail';
+  const rVerify = await call('POST', `/api/v2/ai/conversations/${id}/messages`, learnerTok, {
+    body: 'Solve x^2 = 9',
+  });
+  modalMode = 'ok';
+  assert.equal(rVerify.status, 200);
+  assert.equal(rVerify.body.handover.recommended, true);
+  assert.equal(rVerify.body.handover.reason, 'verification_failed');
+});
+
+test('ai telemetry: tracks fallback, errorRate, failureRate, handoverRate, and enforces staff RBAC', async () => {
+  const conv = await call('POST', '/api/v2/ai/conversations', learnerTok, { persona: 'bhaiya_mentor' });
+  const id = conv.body.conversationId;
+
+  // Modal fails -> falls back to fleet
+  modalMode = 'fail';
+  const rFallback = await call('POST', `/api/v2/ai/conversations/${id}/messages`, learnerTok, { body: 'Need study plan' });
+  assert.equal(rFallback.status, 200);
+  assert.match(rFallback.body.reply, /^fleet:/);
+
+  // Both Modal and fleet fail -> 503 + increments errorCount & failureCount
+  fleetShouldFail = true;
+  const rDown = await call('POST', `/api/v2/ai/conversations/${id}/messages`, learnerTok, { body: 'Hello?' });
+  assert.equal(rDown.status, 503);
+  modalMode = 'ok';
+  fleetShouldFail = false;
+
+  // Learner cannot read management metrics
+  assert.equal((await call('GET', '/api/v2/management/ai/metrics', learnerTok)).status, 403);
+
+  // Admin gets full rolling metrics
+  const m = await call('GET', '/api/v2/management/ai/metrics', adminTok);
+  assert.equal(m.status, 200);
+  assert.equal(m.body.modalConfigured, true);
+  assert.equal(m.body.totalRequests, 7);
+  assert.equal(m.body.errorCount, 1);
+  assert.equal(m.body.failureCount, 2); // 1 runtime error + 1 verification_failed
+  assert.equal(m.body.handoverCount, 5); // 4 from handover test + 1 runtime error
+  assert.ok(m.body.errorRate > 0 && m.body.errorRate < 1);
+  assert.ok(m.body.failureRate > m.body.errorRate);
+  assert.ok(m.body.handoverRate > 0);
+  assert.equal(m.body.recentErrors.length, 1);
+  assert.ok(m.body.byProvider.modal);
+  assert.ok(m.body.byProvider.fleet);
+});
