@@ -518,6 +518,114 @@ export function createProgress(deps: { db: Db; bus: Bus; verify: Verifier; now?:
     return { stats: stats ?? null, days };
   });
 
+  /** First-party batched learner behavior telemetry (open time, screen time, per-question answering time, interactions). */
+  app.post('/api/v2/telemetry/events', async (req, reply) => {
+    const me = user(req);
+    const itemSchema = z.object({
+      eventName: z.string().trim().min(1).max(80),
+      sessionId: z.string().trim().max(80).default(''),
+      screenName: z.string().trim().max(120).optional(),
+      platform: z.enum(['android', 'ios', 'web', 'desktop', 'unknown']).default('web'),
+      durationMs: z.number().int().min(0).max(86_400_000).optional(),
+      questionId: z.string().uuid().optional(),
+      subjectCode: z.string().trim().max(60).optional(),
+      topicId: z.number().int().positive().optional(),
+      properties: z.record(z.unknown()).default({}),
+      occurredAt: z.string().datetime().optional(),
+    });
+    const b = z.object({ events: z.array(itemSchema).min(1).max(50) }).parse(req.body);
+    const values: unknown[] = [];
+    const tuples: string[] = [];
+    let i = 1;
+    for (const ev of b.events) {
+      tuples.push(`($${i++}, $${i++}, $${i++}, $${i++}, $${i++}, $${i++}, $${i++}, $${i++}, $${i++}, $${i++}::jsonb, COALESCE($${i++}::timestamptz, now()))`);
+      values.push(
+        me.userId,
+        ev.sessionId,
+        ev.eventName,
+        ev.screenName ?? null,
+        ev.platform,
+        ev.durationMs ?? null,
+        ev.questionId ?? null,
+        ev.subjectCode ?? null,
+        ev.topicId ?? null,
+        JSON.stringify(ev.properties ?? {}),
+        ev.occurredAt ?? null,
+      );
+    }
+    await db.query(
+      `INSERT INTO learner_behavior_events
+        (user_id, session_id, event_name, screen_name, platform, duration_ms, question_id, subject_code, topic_id, properties, occurred_at)
+       VALUES ${tuples.join(', ')}`,
+      values,
+    );
+    return reply.status(202).send({ accepted: b.events.length });
+  });
+
+  /** Staff per-learner behavior & answering-time summary + chronological interaction timeline. */
+  app.get('/api/v2/management/learners/:userId/behavior', async (req) => {
+    staff(req, 'support', 'admin', 'super_admin', 'analyst');
+    const { userId } = z.object({ userId: z.string().uuid() }).parse(req.params);
+    const { limit } = z.object({ limit: z.coerce.number().int().min(10).max(200).default(80) }).parse(req.query);
+    const [summaryRes, screensRes, eventsRes] = await Promise.all([
+      db.query<any>(
+        `SELECT
+           count(*)::int AS total_events,
+           count(DISTINCT NULLIF(session_id, ''))::int AS total_sessions,
+           coalesce(sum(duration_ms) FILTER (WHERE event_name IN ('app_session_ended', 'app_backgrounded', 'screen_exited')), 0)::bigint AS total_open_ms,
+           round(avg(duration_ms) FILTER (WHERE event_name = 'question_answered' AND duration_ms IS NOT NULL))::int AS avg_answer_time_ms,
+           count(*) FILTER (WHERE event_name = 'question_answered')::int AS total_answered,
+           count(*) FILTER (WHERE event_name = 'question_skipped')::int AS total_skipped,
+           count(*) FILTER (WHERE event_name = 'question_option_selected')::int AS total_option_taps,
+           min(occurred_at) AS first_seen_at,
+           max(occurred_at) AS last_seen_at
+         FROM learner_behavior_events
+         WHERE user_id = $1`,
+        [userId],
+      ),
+      db.query<any>(
+        `SELECT
+           coalesce(screen_name, 'unknown') AS screen_name,
+           count(*) FILTER (WHERE event_name = 'screen_viewed')::int AS views,
+           coalesce(sum(duration_ms) FILTER (WHERE event_name = 'screen_exited'), 0)::bigint AS total_duration_ms
+         FROM learner_behavior_events
+         WHERE user_id = $1 AND screen_name IS NOT NULL
+         GROUP BY screen_name
+         ORDER BY total_duration_ms DESC, views DESC
+         LIMIT 12`,
+        [userId],
+      ),
+      db.query<any>(
+        `SELECT id, session_id, event_name, screen_name, platform, duration_ms, question_id, subject_code, topic_id, properties, occurred_at
+         FROM learner_behavior_events
+         WHERE user_id = $1
+         ORDER BY occurred_at DESC
+         LIMIT $2`,
+        [userId, limit],
+      ),
+    ]);
+    const s = summaryRes.rows[0] ?? {};
+    return {
+      summary: {
+        totalEvents: Number(s.total_events ?? 0),
+        totalSessions: Number(s.total_sessions ?? 0),
+        totalOpenMs: Number(s.total_open_ms ?? 0),
+        avgAnswerTimeMs: s.avg_answer_time_ms != null ? Number(s.avg_answer_time_ms) : null,
+        totalAnswered: Number(s.total_answered ?? 0),
+        totalSkipped: Number(s.total_skipped ?? 0),
+        totalOptionTaps: Number(s.total_option_taps ?? 0),
+        firstSeenAt: s.first_seen_at ?? null,
+        lastSeenAt: s.last_seen_at ?? null,
+      },
+      screens: screensRes.rows.map((r: any) => ({
+        screenName: r.screen_name,
+        views: Number(r.views ?? 0),
+        totalDurationMs: Number(r.total_duration_ms ?? 0),
+      })),
+      events: eventsRes.rows,
+    };
+  });
+
   /** In-app notification to every current learner. Recorded in broadcasts and the audit log. */
   app.post('/api/v2/management/notifications/broadcast', { bodyLimit: 2 * 1024 * 1024 }, async (req, reply) => {
     const me = staff(req, 'admin', 'super_admin');
