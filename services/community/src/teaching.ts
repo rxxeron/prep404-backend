@@ -101,6 +101,7 @@ export function teaching(app: FastifyInstance, db: Db, cfg: Settings, now: () =>
 
   async function teacher(req: FastifyRequest): Promise<Principal> {
     const me = user(req);
+    if (me.staffRole === 'super_admin' || me.staffRole === 'admin') return me;
     if (me.isGuest || !(await approved(db, me.userId, 'teacher'))) throw forbidden('an approved teacher account is required');
     return me;
   }
@@ -131,8 +132,29 @@ export function teaching(app: FastifyInstance, db: Db, cfg: Settings, now: () =>
   });
   app.get('/api/v2/educators/me', async (req) => {
     const me = user(req);
-    const { rows } = await db.query(`SELECT role, status, display_name, institution, subjects, languages, bio, applied_at, decided_at, decision_reason
+    const { rows } = await db.query<any>(`SELECT role, status, display_name, institution, subjects, languages, bio, applied_at, decided_at, decision_reason
       FROM educators WHERE user_id = $1 ORDER BY role`, [me.userId]);
+    if (me.staffRole === 'super_admin') {
+      const existing = new Set(rows.map((r: any) => String(r.role)));
+      const ts = now().toISOString();
+      for (const role of ['mentor', 'teacher'] as const) {
+        if (!existing.has(role)) {
+          rows.push({
+            role,
+            status: 'approved',
+            display_name: 'Prep404 Super Admin',
+            institution: 'Prep404',
+            subjects: [],
+            languages: ['bn', 'en'],
+            bio: null,
+            applied_at: ts,
+            decided_at: ts,
+            decision_reason: 'super_admin universal portal access',
+          });
+        }
+      }
+      rows.sort((a: any, b: any) => String(a.role).localeCompare(String(b.role)));
+    }
     return { roles: rows };
   });
   app.get('/api/v2/management/educators', async (req) => {
@@ -168,6 +190,14 @@ export function teaching(app: FastifyInstance, db: Db, cfg: Settings, now: () =>
     const b = z.object({ name: z.string().trim().min(2).max(80), subject: z.string().trim().max(60).optional(), track: z.enum(TRACKS).optional() }).parse(req.body);
     const max = await cfg.get('teaching.max_classes_per_teacher');
     const out = await db.tx(async (q) => {
+      if (me.staffRole === 'super_admin' || me.staffRole === 'admin') {
+        await q.query(
+          `INSERT INTO educators (user_id, role, status, display_name, institution, subjects, languages, decided_at, decision_reason)
+           VALUES ($1, 'teacher', 'approved', 'Prep404 Admin', 'Prep404', '{}', ARRAY['bn','en'], now(), 'staff auto-provisioned')
+           ON CONFLICT (user_id, role) DO UPDATE SET status = 'approved' WHERE educators.status <> 'approved'`,
+          [me.userId],
+        );
+      }
       await q.query(`SELECT 1 FROM educators WHERE user_id = $1 AND role = 'teacher' FOR UPDATE`, [me.userId]);  // one teacher's creates in turn
       const { rows: [n] } = await q.query<any>(`SELECT count(*)::int n FROM classes WHERE teacher_id = $1 AND NOT is_archived`, [me.userId]);
       if (n.n >= max) throw conflict('class_limit', `you can run ${max} classes; archive one first`);
