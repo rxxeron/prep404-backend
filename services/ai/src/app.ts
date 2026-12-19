@@ -7,6 +7,13 @@ import { buildApp, user, staff, notFound, conflict, AppError, type Verifier } fr
 import { Topics, UserDeleted, BattleTopics, EntitlementChanged } from '../../../packages/platform/src/contracts.ts';
 import { AiMetricsTracker, evaluateHandover, toPrometheusText, type HandoverDecision } from './telemetry.ts';
 import { diagnoseMistakePrerequisites, expandGraphQuery } from './graph.ts';
+import {
+  NO_REPEAT_WINDOW_DAYS,
+  UNIVERSITY_BLUEPRINTS,
+  allocateByMarkingDistribution,
+  getUniversityBlueprint,
+  normalizeStemHash,
+} from './blueprints.ts';
 
 export interface ChatTurn { role: 'system' | 'user' | 'assistant'; content: string }
 export interface LlmContext {
@@ -363,6 +370,385 @@ export function createAi(deps: { db: Db; bus: Bus; verify: Verifier; llm: Llm; m
     return { prerequisites: diagnoseMistakePrerequisites(b.missedTopics, b.maxHops) };
   });
 
+  /** List supported university marking distributions by subject. */
+  app.get('/api/v2/ai/blueprints', async () => ({
+    noRepeatWindowDays: NO_REPEAT_WINDOW_DAYS,
+    blueprints: Object.values(UNIVERSITY_BLUEPRINTS),
+  }));
+
+  /** Record a learner's mistake/exposure so AI personalizes future drills and enforces 7-day no-repeat. */
+  app.post('/api/v2/ai/mistakes/record', async (req, reply) => {
+    const me = user(req);
+    const b = z.object({
+      universityCode: z.string().trim().min(2).max(40).default('DU_KA'),
+      subjectName: z.string().trim().min(2).max(80),
+      topicName: z.string().trim().min(2).max(200),
+      questionRef: z.string().trim().max(120).optional(),
+      stem: z.string().trim().min(5).max(4000).optional(),
+      isWrong: z.boolean().default(true),
+    }).parse(req.body);
+    const uni = b.universityCode.toUpperCase();
+    const at = now();
+    if (b.stem) {
+      await db.query(
+        `INSERT INTO learner_question_exposure (user_id, stem_hash, question_ref, university_code, subject_name, seen_at)
+         VALUES ($1, $2, $3, $4, $5, $6)`,
+        [me.userId, normalizeStemHash(b.stem), b.questionRef ?? null, uni, b.subjectName, at],
+      );
+    }
+    if (b.isWrong) {
+      await db.query(
+        `INSERT INTO learner_mistake_signals (user_id, subject_name, topic_name, university_code, wrong_count, last_wrong_at)
+         VALUES ($1, $2, $3, $4, 1, $5)
+         ON CONFLICT (user_id, subject_name, topic_name, university_code)
+         DO UPDATE SET wrong_count = learner_mistake_signals.wrong_count + 1, last_wrong_at = $5`,
+        [me.userId, b.subjectName, b.topicName, uni, at],
+      );
+    }
+    return reply.status(201).send({ recorded: true, universityCode: uni, isWrong: b.isWrong });
+  });
+
+  /** 1-tap AI -> Human Mentor / Support handover ticket creation from a conversation. */
+  app.post('/api/v2/ai/conversations/:id/handover', async (req, reply) => {
+    const me = user(req);
+    const { id } = z.object({ id: z.string().uuid() }).parse(req.params);
+    const b = z.object({
+      reason: z.string().trim().min(2).max(80).default('explicit_human_request'),
+      priority: z.enum(['normal', 'high', 'urgent']).default('high'),
+      targetRoute: z.enum(['/mentors', '/support']).default('/mentors'),
+      note: z.string().trim().max(1000).optional(),
+    }).parse(req.body);
+    const { rows: [c] } = await db.query<any>(
+      `SELECT id, persona FROM conversations WHERE id = $1 AND user_id = $2 AND deleted_at IS NULL`,
+      [id, me.userId],
+    );
+    if (!c) throw notFound('conversation');
+    const { rows: last } = await db.query<any>(
+      `SELECT body FROM messages WHERE conversation_id = $1 AND role = 'user' ORDER BY id DESC LIMIT 1`,
+      [id],
+    );
+    const summary = (b.note?.trim() || String(last[0]?.body ?? 'Learner requested human mentor handover')).slice(0, 500);
+    const { rows: [ticket] } = await db.query<any>(
+      `INSERT INTO handover_tickets (conversation_id, user_id, reason, priority, target_route, summary, created_at)
+       VALUES ($1, $2, $3, $4, $5, $6, $7) RETURNING id, status, priority, target_route, created_at`,
+      [id, me.userId, b.reason, b.priority, b.targetRoute, summary, now()],
+    );
+    return reply.status(201).send({
+      ticketId: ticket.id,
+      status: ticket.status,
+      priority: ticket.priority,
+      targetRoute: ticket.target_route,
+      summary,
+    });
+  });
+
+  const GeneratedMcq = z.object({
+    stem: z.string().min(5).max(4000),
+    topic: z.string().max(200).optional(),
+    explanation: z.string().max(4000).default(''),
+    options: z.array(z.object({ body: z.string().min(1).max(500), isCorrect: z.boolean() })).length(4),
+  }).refine((v) => v.options.filter((o) => o.isCorrect).length === 1);
+
+  function parseJsonBlock(text: string): any {
+    try {
+      const i = text.indexOf('{');
+      const j = text.lastIndexOf('}');
+      return i >= 0 && j > i ? JSON.parse(text.slice(i, j + 1)) : null;
+    } catch {
+      return null;
+    }
+  }
+
+  /** Staff: generate MCQs distributed by university & subject marking weights, enforcing strict 7-day no-repeat. */
+  app.post('/api/v2/management/ai/generate-blueprint-questions', async (req) => {
+    const me = staff(req, 'question_setter', 'content_lead', 'reviewer', 'admin', 'super_admin');
+    const b = z.object({
+      universityCode: z.string().trim().min(2).max(40).default('BUET'),
+      totalQuestions: z.number().int().min(1).max(30).default(10),
+      difficulty: z.enum(['easy', 'medium', 'hard']).default('medium'),
+      language: z.enum(['bn', 'en', 'mixed']).default('mixed'),
+      customDistribution: z.array(z.object({
+        subject: z.string().trim().min(2).max(80),
+        weightPercent: z.number().min(1).max(100),
+        marksPerQuestion: z.number().min(0.25).max(10).default(1),
+      })).min(1).max(8).optional(),
+    }).parse(req.body);
+
+    const bp = getUniversityBlueprint(b.universityCode);
+    const allocations = allocateByMarkingDistribution(b.customDistribution ?? bp.subjects, b.totalQuestions);
+    const cutoff = new Date(now().getTime() - NO_REPEAT_WINDOW_DAYS * 86_400_000);
+    const { rows: recentRows } = await db.query<any>(
+      `SELECT stem_hash, stem FROM generated_questions WHERE university_code = $1 AND created_at >= $2 ORDER BY created_at DESC LIMIT 200`,
+      [bp.code, cutoff],
+    );
+    const recentHashes = new Set<string>(recentRows.map((r: any) => String(r.stem_hash)));
+    const avoidSamples = recentRows.slice(0, 6).map((r: any) => String(r.stem).slice(0, 120));
+
+    const generated: any[] = [];
+    let skippedRepeats = 0;
+
+    for (const alloc of allocations) {
+      const prompt = [
+        `Write ${alloc.count} brand-new multiple-choice questions for ${bp.name} (${bp.code}) university admission in Bangladesh.`,
+        `Subject: ${alloc.subject} (marking weight: ${alloc.weightPercent}%, ${alloc.marksPerQuestion} mark each, negative mark: -${bp.negativeMark}).`,
+        `Difficulty: ${b.difficulty}. Language: ${b.language === 'bn' ? 'Bangla' : b.language === 'en' ? 'English' : 'Bangla or English'}.`,
+        'Use LaTeX between $ signs for maths. Exactly 4 options and exactly 1 correct option.',
+        ...(avoidSamples.length ? ['Do NOT repeat or paraphrase any of these recent questions:', ...avoidSamples.map((s, i) => `${i + 1}. ${s}`)] : []),
+        'Reply with JSON only: {"questions":[{"stem":"...","topic":"...","options":[{"body":"...","isCorrect":true},...],"explanation":"..."}]}',
+      ].join('\n');
+
+      const out = await complete([{ role: 'user', content: prompt }], { persona: 'generate_variants', socraticHintOnly: false, subject: alloc.subject });
+      const raw = parseJsonBlock(out.text);
+      const list = Array.isArray(raw?.questions) ? raw.questions : Array.isArray(raw?.variants) ? raw.variants : [];
+
+      for (const item of list) {
+        const parsed = GeneratedMcq.safeParse(item);
+        if (!parsed.success) continue;
+        const hash = normalizeStemHash(parsed.data.stem);
+        if (recentHashes.has(hash)) {
+          skippedRepeats += 1;
+          continue;
+        }
+        recentHashes.add(hash);
+        const { rows: [saved] } = await db.query<any>(
+          `INSERT INTO generated_questions
+            (university_code, subject_name, topic_name, difficulty, stem_hash, stem, options, explanation, marks_per_question, negative_mark, created_by, created_at)
+           VALUES ($1, $2, $3, $4, $5, $6, $7::jsonb, $8, $9, $10, $11, $12)
+           RETURNING id`,
+          [bp.code, alloc.subject, parsed.data.topic ?? null, b.difficulty, hash, parsed.data.stem, JSON.stringify(parsed.data.options),
+            parsed.data.explanation, alloc.marksPerQuestion, bp.negativeMark, me.userId, now()],
+        );
+        generated.push({
+          id: saved.id,
+          universityCode: bp.code,
+          subject: alloc.subject,
+          topic: parsed.data.topic ?? null,
+          marksPerQuestion: alloc.marksPerQuestion,
+          negativeMark: bp.negativeMark,
+          ...parsed.data,
+        });
+        if (generated.filter((g) => g.subject === alloc.subject).length >= alloc.count) break;
+      }
+    }
+
+    await db.tx((q) => audit(q, 'ai', me.userId, 'ai.generate_blueprint_questions', 'question', null, {
+      after: { universityCode: bp.code, requested: b.totalQuestions, generated: generated.length, skippedRepeats },
+    }));
+    if (!generated.length) throw new AppError(502, 'bad_model_output', 'all generated questions were invalid or repeated within the last 7 days');
+
+    return {
+      universityCode: bp.code,
+      universityName: bp.name,
+      negativeMark: bp.negativeMark,
+      noRepeatWindowDays: NO_REPEAT_WINDOW_DAYS,
+      subjectAllocation: allocations,
+      skippedRepeats,
+      questions: generated,
+    };
+  });
+
+  /** Learner: personalized exam/drill based on Mistake Vault + Graph RAG prerequisites + university marking distribution (7-day no-repeat). */
+  app.post('/api/v2/ai/personalized-exam', async (req) => {
+    const me = user(req);
+    const b = z.object({
+      universityCode: z.string().trim().min(2).max(40).default('BUET'),
+      totalQuestions: z.number().int().min(1).max(20).default(6),
+      difficulty: z.enum(['easy', 'medium', 'hard']).default('medium'),
+      language: z.enum(['bn', 'en', 'mixed']).default('mixed'),
+    }).parse(req.body);
+
+    const bp = getUniversityBlueprint(b.universityCode);
+    const cutoff = new Date(now().getTime() - NO_REPEAT_WINDOW_DAYS * 86_400_000);
+
+    const { rows: mistakes } = await db.query<any>(
+      `SELECT subject_name, topic_name, wrong_count FROM learner_mistake_signals
+       WHERE user_id = $1 ORDER BY wrong_count DESC, last_wrong_at DESC LIMIT 10`,
+      [me.userId],
+    );
+    const { rows: seenRows } = await db.query<any>(
+      `SELECT stem_hash FROM learner_question_exposure WHERE user_id = $1 AND seen_at >= $2`,
+      [me.userId, cutoff],
+    );
+    const seenHashes = new Set<string>(seenRows.map((r: any) => String(r.stem_hash)));
+
+    const missedTopicNames = mistakes.map((m: any) => String(m.topic_name));
+    const prerequisiteGaps = missedTopicNames.length ? diagnoseMistakePrerequisites(missedTopicNames, 2) : [];
+
+    // Boost subject weights slightly toward the learner's mistake subjects while keeping university distribution
+    const mistakeCountsBySubj = new Map<string, number>();
+    for (const m of mistakes) {
+      const k = String(m.subject_name).toLowerCase();
+      mistakeCountsBySubj.set(k, (mistakeCountsBySubj.get(k) ?? 0) + Number(m.wrong_count));
+    }
+    const weightedSubjects = bp.subjects.map((s) => {
+      const boost = Math.min(20, (mistakeCountsBySubj.get(s.subject.toLowerCase()) ?? 0) * 5);
+      return { ...s, weightPercent: s.weightPercent + boost };
+    });
+    const allocations = allocateByMarkingDistribution(weightedSubjects, b.totalQuestions);
+
+    const questions: any[] = [];
+    let skippedRepeats = 0;
+
+    for (const alloc of allocations) {
+      const focusForSubj = [
+        ...mistakes.filter((m: any) => String(m.subject_name).toLowerCase() === alloc.subject.toLowerCase()).map((m: any) => String(m.topic_name)),
+        ...prerequisiteGaps.filter((p) => p.subject.toLowerCase() === alloc.subject.toLowerCase()).map((p) => p.topic),
+      ].slice(0, 4);
+
+      const prompt = [
+        `Create ${alloc.count} personalized admission MCQ(s) for ${bp.name} (${bp.code}), subject: ${alloc.subject}.`,
+        focusForSubj.length
+          ? `Prioritize fixing the learner's weak/prerequisite topics: ${focusForSubj.join(', ')}.`
+          : `Cover core high-yield HSC ${alloc.subject} topics for ${bp.code}.`,
+        `Difficulty: ${b.difficulty}. Language: ${b.language}. Use LaTeX ($...$). Exactly 4 options, 1 correct.`,
+        'Reply with JSON only: {"questions":[{"stem":"...","topic":"...","options":[{"body":"...","isCorrect":true},...],"explanation":"..."}]}',
+      ].join('\n');
+
+      const out = await complete([{ role: 'user', content: prompt }], { persona: 'tutor', socraticHintOnly: false, subject: alloc.subject });
+      const raw = parseJsonBlock(out.text);
+      const list = Array.isArray(raw?.questions) ? raw.questions : Array.isArray(raw?.variants) ? raw.variants : [];
+
+      for (const item of list) {
+        const parsed = GeneratedMcq.safeParse(item);
+        if (!parsed.success) continue;
+        const hash = normalizeStemHash(parsed.data.stem);
+        if (seenHashes.has(hash)) {
+          skippedRepeats += 1;
+          continue;
+        }
+        seenHashes.add(hash);
+        await db.query(
+          `INSERT INTO learner_question_exposure (user_id, stem_hash, university_code, subject_name, seen_at)
+           VALUES ($1, $2, $3, $4, $5)`,
+          [me.userId, hash, bp.code, alloc.subject, now()],
+        );
+        questions.push({
+          universityCode: bp.code,
+          subject: alloc.subject,
+          topic: parsed.data.topic ?? focusForSubj[0] ?? alloc.subject,
+          marksPerQuestion: alloc.marksPerQuestion,
+          negativeMark: bp.negativeMark,
+          personalizedFromMistakes: focusForSubj.length > 0,
+          ...parsed.data,
+        });
+        if (questions.filter((q) => q.subject === alloc.subject).length >= alloc.count) break;
+      }
+    }
+
+    if (!questions.length) throw new AppError(502, 'bad_model_output', 'no fresh non-repeated questions could be generated; try again');
+
+    const aiActionPlan = {
+      focusTopics: missedTopicNames.slice(0, 5),
+      prerequisiteGaps: prerequisiteGaps.slice(0, 5),
+      recommendation: prerequisiteGaps.length
+        ? `Revise foundational topic "${prerequisiteGaps[0].topic}" first — it unlocks ${prerequisiteGaps[0].unlocksMissedTopics.join(', ')}.`
+        : missedTopicNames.length
+          ? `Drill your recent weak topic "${missedTopicNames[0]}" before taking a timed ${bp.code} mock.`
+          : `You have a clean slate for ${bp.code}; complete this balanced blueprint drill to calibrate your Mistake Vault.`,
+    };
+
+    return {
+      universityCode: bp.code,
+      universityName: bp.name,
+      negativeMark: bp.negativeMark,
+      noRepeatWindowDays: NO_REPEAT_WINDOW_DAYS,
+      subjectAllocation: allocations,
+      skippedRepeats,
+      aiActionPlan,
+      questions,
+    };
+  });
+
+  /** Staff: blind-solve AI cross-check verifier for draft or reported questions. */
+  app.post('/api/v2/management/ai/crosscheck-question', async (req) => {
+    const me = staff(req, 'reviewer', 'content_lead', 'question_setter', 'admin', 'super_admin');
+    const b = z.object({
+      stem: z.string().trim().min(5).max(4000),
+      options: z.array(z.string().trim().min(1).max(500)).length(4),
+      claimedCorrectIndex: z.number().int().min(0).max(3),
+      explanation: z.string().max(4000).optional(),
+      subjectName: z.string().trim().max(80).optional(),
+    }).parse(req.body);
+
+    const prompt = [
+      'You are an independent QA cross-checker for Bangladeshi university admission MCQs.',
+      'Solve the question BLIND from first principles, then report your derived option index (0-3), confidence (0-1), any KaTeX/unit/ambiguity issues, and a brief suggested fix if needed.',
+      'Reply with JSON only: {"derivedIndex":0,"confidence":0.95,"issues":[],"suggestedFix":""}',
+      '',
+      `Subject: ${b.subjectName ?? 'General'}`,
+      `Question: ${b.stem}`,
+      ...b.options.map((opt, idx) => `${idx} (${String.fromCharCode(65 + idx)}). ${opt}`),
+    ].join('\n');
+
+    const out = await complete([{ role: 'user', content: prompt }], { persona: 'generate_variants', socraticHintOnly: false, subject: b.subjectName });
+    const raw = parseJsonBlock(out.text) ?? {};
+    const derivedIndex = Number.isInteger(raw.derivedIndex) && raw.derivedIndex >= 0 && raw.derivedIndex <= 3 ? Number(raw.derivedIndex) : null;
+    const confidence = typeof raw.confidence === 'number' ? Math.max(0, Math.min(1, raw.confidence)) : 0.5;
+    const issues: string[] = Array.isArray(raw.issues) ? raw.issues.map((x: unknown) => String(x)).slice(0, 8) : [];
+    const agreement = derivedIndex === b.claimedCorrectIndex;
+    const status = derivedIndex === null ? 'flag' : !agreement ? 'conflict' : issues.length > 0 ? 'flag' : 'pass';
+
+    await db.tx((q) => audit(q, 'ai', me.userId, 'ai.crosscheck_question', 'question', null, {
+      after: { status, agreement, derivedIndex, claimedCorrectIndex: b.claimedCorrectIndex, issuesCount: issues.length },
+    }));
+
+    return {
+      status,
+      agreement,
+      claimedCorrectIndex: b.claimedCorrectIndex,
+      aiDerivedIndex: derivedIndex,
+      confidence,
+      issues,
+      suggestedFix: String(raw.suggestedFix ?? ''),
+      model: out.model,
+    };
+  });
+
+  /** Staff/Mentor: AI co-pilot to draft a Socratic mentor reply OR cross-check a mentor's written reply before sending. */
+  app.post('/api/v2/management/ai/mentor-assist', async (req) => {
+    const me = staff(req, 'admin', 'super_admin', 'support', 'content_lead', 'reviewer');
+    const b = z.object({
+      mode: z.enum(['draft', 'verify']),
+      learnerQuestion: z.string().trim().min(3).max(4000),
+      questionContext: z.string().trim().max(4000).optional(),
+      mentorDraftReply: z.string().trim().max(4000).optional(),
+      subjectName: z.string().trim().max(80).optional(),
+    }).parse(req.body);
+
+    if (b.mode === 'verify' && !b.mentorDraftReply) {
+      throw new AppError(400, 'mentor_reply_required', 'mentorDraftReply is required when mode is verify');
+    }
+
+    const prompt = b.mode === 'draft'
+      ? [
+          'You are assisting a human Prep404 mentor. Write a warm, accurate Socratic reply in the same language as the learner (Bangla or English) with LaTeX ($...$) for formulas.',
+          ...(b.questionContext ? [`Question context: ${b.questionContext}`] : []),
+          `Learner doubt: ${b.learnerQuestion}`,
+        ].join('\n')
+      : [
+          'You are cross-checking a human mentor reply for technical accuracy, LaTeX validity, and clarity before it is sent to a Bangladeshi admission student.',
+          'Reply with JSON only: {"approved":true,"issues":[],"improvedReply":"..."}',
+          ...(b.questionContext ? [`Question context: ${b.questionContext}`] : []),
+          `Learner doubt: ${b.learnerQuestion}`,
+          `Mentor draft reply: ${b.mentorDraftReply}`,
+        ].join('\n');
+
+    const out = await complete([{ role: 'user', content: prompt }], { persona: 'tutor', socraticHintOnly: false, subject: b.subjectName });
+    await db.tx((q) => audit(q, 'ai', me.userId, `ai.mentor_assist.${b.mode}`, 'mentor_reply', null, { after: { mode: b.mode, model: out.model } }));
+
+    if (b.mode === 'draft') {
+      return { mode: 'draft', suggestedReply: out.text, model: out.model };
+    }
+    const raw = parseJsonBlock(out.text) ?? {};
+    return {
+      mode: 'verify',
+      approved: typeof raw.approved === 'boolean' ? raw.approved : true,
+      issues: Array.isArray(raw.issues) ? raw.issues.map((x: unknown) => String(x)) : [],
+      improvedReply: String(raw.improvedReply ?? b.mentorDraftReply),
+      model: out.model,
+    };
+  });
+
   /** Drafts of new questions modelled on a seed question, written by the fleet model. Nothing is saved here: a setter
    *  edits a draft and submits it through content, where it goes to review like any other question. */
   app.post('/api/v2/management/ai/generate-variants', async (req) => {
@@ -400,9 +786,11 @@ export function createAi(deps: { db: Db; bus: Bus; verify: Verifier; llm: Llm; m
             revision = EXCLUDED.revision WHERE entitlements.revision < EXCLUDED.revision`, [p.userId, p.features, p.validUntil, JSON.stringify(p.coverage), p.revision]);
       } else if (env.topic === Topics.userDeleted) {
         const { userId } = UserDeleted.parse(env.payload);
-        await q.query(`DELETE FROM conversations WHERE user_id = $1`, [userId]);   // cascades to messages + reports
+        await q.query(`DELETE FROM conversations WHERE user_id = $1`, [userId]);   // cascades to messages + reports + handover_tickets
         await q.query(`DELETE FROM usage_daily WHERE user_id = $1`, [userId]);
         await q.query(`DELETE FROM entitlements WHERE user_id = $1`, [userId]);
+        await q.query(`DELETE FROM learner_question_exposure WHERE user_id = $1`, [userId]);
+        await q.query(`DELETE FROM learner_mistake_signals WHERE user_id = $1`, [userId]);
       }
     });
   }
