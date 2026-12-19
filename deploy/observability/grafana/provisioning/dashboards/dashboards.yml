@@ -1,0 +1,7 @@
+apiVersion: 1
+providers:
+  - name: Prep404 Dashboards
+    folder: Prep404
+    type: file
+    options:
+      path: /etc/grafana/provisioning/dashboards

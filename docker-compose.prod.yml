@@ -22,6 +22,7 @@ x-prod: &prod
   PII_KEYS: ${PII_KEYS:?run deploy/lightsail/setup.sh to create .env}
   PII_LOOKUP_KEY: ${PII_LOOKUP_KEY:?run deploy/lightsail/setup.sh to create .env}
   PUBLIC_API_BASE: https://${DOMAIN:?set DOMAIN in .env}
+  SENTRY_DSN: ${SENTRY_DSN:-}
   LOG_LEVEL: info
 
 x-limits: &limits
@@ -129,7 +130,9 @@ services:
       <<: *prod
       SUPABASE_JWT_SECRET: ${SUPABASE_JWT_SECRET:-}
       DATABASE_URL: postgres://svc_ai:${SVC_PASSWORD}@postgres:5432/prep404
-      AI_MODEL: ${AI_MODEL:-qwen2.5:7b-instruct}
+      AI_MODEL: ${AI_MODEL:-prep404-auto}
+      MODAL_API_URL: ${MODAL_API_URL:-}
+      MODAL_API_TOKEN: ${MODAL_API_TOKEN:-}
   billing:
     <<: *limits
     ports: !reset []

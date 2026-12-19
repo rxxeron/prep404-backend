@@ -1,0 +1,20 @@
+global:
+  scrape_interval: 15s
+  evaluation_interval: 15s
+
+scrape_configs:
+  - job_name: prep404-ai-service
+    metrics_path: /metrics
+    static_configs:
+      - targets: ["ai:4146"]
+        labels:
+          service: ai
+          environment: production
+
+  - job_name: prep404-gateway
+    metrics_path: /health
+    static_configs:
+      - targets: ["gateway:4140"]
+        labels:
+          service: gateway
+          environment: production

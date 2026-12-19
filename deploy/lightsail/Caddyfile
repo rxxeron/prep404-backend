@@ -2,7 +2,23 @@
 # (the domain's A record must point at the server's static IP, and ports 80/443 must be open).
 {$DOMAIN} {
 	encode gzip
-	reverse_proxy gateway:4140
+	header {
+		Strict-Transport-Security "max-age=31536000; includeSubDomains; preload"
+		X-Content-Type-Options "nosniff"
+		Referrer-Policy "strict-origin-when-cross-origin"
+		Permissions-Policy "camera=(), microphone=(), geolocation=()"
+		-Server
+	}
+	handle /grafana* {
+		header {
+			X-Robots-Tag "noindex, nofollow"
+			Content-Security-Policy "frame-ancestors 'self' https://admin.prep404.app"
+		}
+		reverse_proxy grafana:3000
+	}
+	handle {
+		reverse_proxy gateway:4140
+	}
 }
 
 # Read-only database viewer (pgweb) gated by Google OAuth + Prep404 Admin/Super-Admin RBAC.

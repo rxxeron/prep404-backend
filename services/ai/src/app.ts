@@ -5,18 +5,89 @@ import type { Db } from '../../../packages/platform/src/db.ts';
 import { consumeOnce, audit, type Bus, type EventEnvelope } from '../../../packages/platform/src/events.ts';
 import { buildApp, user, staff, notFound, conflict, AppError, type Verifier } from '../../../packages/platform/src/http.ts';
 import { Topics, UserDeleted, BattleTopics, EntitlementChanged } from '../../../packages/platform/src/contracts.ts';
+import { AiMetricsTracker, evaluateHandover, toPrometheusText, type HandoverDecision } from './telemetry.ts';
+import { diagnoseMistakePrerequisites, expandGraphQuery } from './graph.ts';
+import {
+  NO_REPEAT_WINDOW_DAYS,
+  UNIVERSITY_BLUEPRINTS,
+  allocateByMarkingDistribution,
+  getUniversityBlueprint,
+  normalizeStemHash,
+} from './blueprints.ts';
 
 export interface ChatTurn { role: 'system' | 'user' | 'assistant'; content: string }
-export interface Completion { text: string; model: string; inputTokens?: number; outputTokens?: number }
-export type Llm = (node: { id: string; baseUrl: string }, turns: ChatTurn[], signal: AbortSignal) => Promise<Completion>;
+export interface LlmContext {
+  persona?: 'tutor' | 'bhaiya_mentor' | 'generate_variants';
+  socraticHintOnly?: boolean;
+  turnCount?: number;
+  subject?: string;
+  maxTokens?: number;
+  temperature?: number;
+}
+export interface Completion {
+  text: string;
+  model: string;
+  inputTokens?: number;
+  outputTokens?: number;
+  adapter?: string;
+  verificationPassed?: boolean;
+  leakDetected?: boolean;
+  handover?: Partial<HandoverDecision>;
+}
+export type Llm = (node: { id: string; baseUrl: string }, turns: ChatTurn[], signal: AbortSignal, ctx?: LlmContext) => Promise<Completion>;
 
 /** Ollama-compatible /api/chat client (the lab-PC fleet). */
-export const ollamaLlm = (model: string): Llm => async (node, turns, signal) => {
+export const ollamaLlm = (model: string): Llm => async (node, turns, signal, ctx) => {
   const r = await fetch(new URL('/api/chat', node.baseUrl), { method: 'POST', signal, headers: { 'content-type': 'application/json' },
-    body: JSON.stringify({ model, messages: turns, stream: false, options: { temperature: 0.3 } }) });
+    body: JSON.stringify({ model, messages: turns, stream: false, options: { temperature: ctx?.temperature ?? 0.3, ...(ctx?.maxTokens ? { num_predict: ctx.maxTokens } : {}) } }) });
   if (!r.ok) throw new Error(`node ${node.id} returned ${r.status}`);
   const j: any = await r.json();
   return { text: String(j.message?.content ?? ''), model, inputTokens: j.prompt_eval_count, outputTokens: j.eval_count };
+};
+
+/** Modal.com OpenAI-compatible Multi-LoRA client (rxxeron/prep404-ai). */
+export const modalLlm = (opts: { baseUrl: string; token?: string; model?: string }): Llm => async (_node, turns, signal, ctx) => {
+  const headers: Record<string, string> = { 'content-type': 'application/json' };
+  if (opts.token) headers.authorization = `Bearer ${opts.token}`;
+  const r = await fetch(new URL('/v1/chat/completions', opts.baseUrl), {
+    method: 'POST',
+    signal,
+    headers,
+    body: JSON.stringify({
+      model: opts.model ?? 'prep404-auto',
+      messages: turns,
+      temperature: ctx?.temperature ?? 0.3,
+      ...(ctx?.maxTokens ? { max_tokens: ctx.maxTokens } : {}),
+      persona: ctx?.persona ?? 'tutor',
+      subject: ctx?.subject ?? '',
+      socratic_hint_only: ctx?.socraticHintOnly ?? (ctx?.persona === 'tutor'),
+      turn_count: ctx?.turnCount ?? 1,
+    }),
+  });
+  if (!r.ok) throw new Error(`modal returned ${r.status}`);
+  const j: any = await r.json();
+  const text = String(j.choices?.[0]?.message?.content ?? '');
+  const meta = j.prep404_meta ?? {};
+  const rawHandover = meta.handover;
+  const handover: Partial<HandoverDecision> | undefined = rawHandover
+    ? {
+        recommended: Boolean(rawHandover.recommended),
+        reason: rawHandover.reason,
+        priority: rawHandover.priority,
+        targetRoute: rawHandover.target_route === '/support' ? '/support' : '/mentors',
+        prefillSummary: rawHandover.prefill_summary,
+      }
+    : undefined;
+  return {
+    text,
+    model: String(j.model ?? opts.model ?? 'prep404-auto'),
+    inputTokens: j.usage?.prompt_tokens,
+    outputTokens: j.usage?.completion_tokens,
+    adapter: typeof meta.adapter === 'string' ? meta.adapter : undefined,
+    verificationPassed: typeof meta.verification_passed === 'boolean' ? meta.verification_passed : undefined,
+    leakDetected: typeof meta.leak_detected === 'boolean' ? meta.leak_detected : undefined,
+    handover,
+  };
 };
 
 const PROMPTS = {
@@ -28,8 +99,9 @@ const PROMPTS = {
 const LIMITS = { free: 10, ai_tutor: 200 };                 // requests per Asia/Dhaka day
 const HISTORY = 12;                                         // turns sent to the model
 
-export function createAi(deps: { db: Db; bus: Bus; verify: Verifier; llm: Llm; timeoutMs?: number; now?: () => Date }) {
+export function createAi(deps: { db: Db; bus: Bus; verify: Verifier; llm: Llm; modal?: { baseUrl: string; llm: Llm }; timeoutMs?: number; now?: () => Date }) {
   const { db } = deps; const now = deps.now ?? (() => new Date()); const app = buildApp('ai', deps.verify);
+  const metrics = new AiMetricsTracker(500);
   const day = () => new Date(now().getTime() + 6 * 3_600_000).toISOString().slice(0, 10);
 
   async function limitFor(userId: string) {
@@ -40,17 +112,31 @@ export function createAi(deps: { db: Db; bus: Bus; verify: Verifier; llm: Llm; t
     return until && new Date(until) > now() ? LIMITS.ai_tutor : LIMITS.free;
   }
 
-  /** Try fleet nodes in priority order; first healthy answer wins. */
-  async function complete(turns: ChatTurn[]) {
+  /** Try Modal primary (when configured) then fleet nodes in priority order; first healthy answer wins. */
+  async function complete(turns: ChatTurn[], ctx?: LlmContext) {
+    const persona = ctx?.persona ?? 'tutor';
+    if (deps.modal) {
+      const ctl = new AbortController(); const t = setTimeout(() => ctl.abort(), deps.timeoutMs ?? 60_000); const started = Date.now();
+      try {
+        const out = await deps.modal.llm({ id: 'modal-primary', baseUrl: deps.modal.baseUrl }, turns, ctl.signal, ctx);
+        if (!out.text.trim()) throw new Error('empty completion');
+        return { ...out, provider: 'modal' as const, nodeId: 'modal-primary', latencyMs: Date.now() - started };
+      } catch (err: any) {
+        const latencyMs = Date.now() - started;
+        app.log.warn({ event: 'ai.provider_error', provider: 'modal', nodeId: 'modal-primary', persona, latencyMs, err: err?.message ?? String(err) }, 'modal primary failed, falling back to fleet');
+      } finally { clearTimeout(t); }
+    }
     const { rows: nodes } = await db.query<any>(`SELECT id, base_url FROM fleet_nodes WHERE is_active ORDER BY priority DESC, last_ok_at DESC NULLS LAST`);
     for (const n of nodes) {
       const ctl = new AbortController(); const t = setTimeout(() => ctl.abort(), deps.timeoutMs ?? 60_000); const started = Date.now();
       try {
-        const out = await deps.llm({ id: n.id, baseUrl: n.base_url }, turns, ctl.signal);
+        const out = await deps.llm({ id: n.id, baseUrl: n.base_url }, turns, ctl.signal, ctx);
         if (!out.text.trim()) throw new Error('empty completion');
         await db.query(`UPDATE fleet_nodes SET last_ok_at = now() WHERE id = $1`, [n.id]);
-        return { ...out, nodeId: n.id as string, latencyMs: Date.now() - started };
-      } catch { /* next node */ } finally { clearTimeout(t); }
+        return { ...out, provider: 'fleet' as const, nodeId: n.id as string, latencyMs: Date.now() - started };
+      } catch (err: any) {
+        app.log.warn({ event: 'ai.provider_error', provider: 'fleet', nodeId: n.id, persona, latencyMs: Date.now() - started, err: err?.message ?? String(err) }, 'fleet node failed');
+      } finally { clearTimeout(t); }
     }
     throw new AppError(503, 'ai_unavailable', 'the tutor is busy, please try again shortly', { 'retry-after': '30' });
   }
@@ -82,14 +168,78 @@ export function createAi(deps: { db: Db; bus: Bus; verify: Verifier; llm: Llm; t
       return { used: Number((q[0] as any).requests), hist };
     });
     // the model call runs outside any transaction; any failure after the reservation gives the request back
+    const turnCount = pre.hist.filter((h: any) => h.role === 'user').length;
+    const reqStarted = Date.now();
     try {
-      const out = await complete([{ role: 'system', content: PROMPTS[c.persona as keyof typeof PROMPTS] }, ...pre.hist.map((h: any) => ({ role: h.role, content: h.body }))]);
+      const out = await complete(
+        [{ role: 'system', content: PROMPTS[c.persona as keyof typeof PROMPTS] }, ...pre.hist.map((h: any) => ({ role: h.role, content: h.body }))],
+        { persona: c.persona, socraticHintOnly: c.persona === 'tutor', turnCount },
+      );
+      const handover = evaluateHandover({
+        userText: body,
+        persona: c.persona,
+        turnCount,
+        verificationPassed: out.verificationPassed,
+        upstream: out.handover,
+      });
+      const outcome = out.verificationPassed === false ? 'verification_failed' : 'ok';
+      metrics.record({
+        at: now().toISOString(),
+        provider: out.provider,
+        nodeId: out.nodeId,
+        persona: c.persona,
+        adapter: out.adapter ?? out.model,
+        outcome,
+        errorCode: outcome === 'ok' ? '' : 'verification_failed',
+        latencyMs: out.latencyMs,
+        handoverRecommended: handover.recommended,
+        handoverReason: handover.reason,
+      });
+      app.log.info({
+        event: 'ai.request',
+        provider: out.provider,
+        nodeId: out.nodeId,
+        persona: c.persona,
+        adapter: out.adapter ?? out.model,
+        outcome,
+        latencyMs: out.latencyMs,
+        inputTokens: out.inputTokens ?? 0,
+        outputTokens: out.outputTokens ?? 0,
+        turnCount,
+        handoverRecommended: handover.recommended,
+        handoverReason: handover.reason,
+      }, 'ai chat completed');
       const { rows: [m] } = await db.query<any>(`INSERT INTO messages (conversation_id, role, body, model, node_id, input_tokens, output_tokens, latency_ms)
-        VALUES ($1, 'assistant', $2, $3, $4, $5, $6, $7) RETURNING id`, [id, out.text, out.model, out.nodeId ?? null, out.inputTokens ?? null, out.outputTokens ?? null, out.latencyMs]);
+        VALUES ($1, 'assistant', $2, $3, $4, $5, $6, $7) RETURNING id`, [id, out.text, out.model, out.provider === 'fleet' ? out.nodeId : null, out.inputTokens ?? null, out.outputTokens ?? null, out.latencyMs]);
       await db.query(`UPDATE usage_daily SET tokens = tokens + $3 WHERE user_id = $1 AND day = $2`, [me.userId, d, (out.inputTokens ?? 0) + (out.outputTokens ?? 0)])
         .catch((err) => app.log.warn({ err }, 'token count not recorded'));
-      return { messageId: m.id, reply: out.text, remainingToday: limit - pre.used };
-    } catch (e) {
+      return { messageId: m.id, reply: out.text, remainingToday: limit - pre.used, handover };
+    } catch (e: any) {
+      const latencyMs = Date.now() - reqStarted;
+      const handover = evaluateHandover({ userText: body, persona: c.persona, turnCount, runtimeError: true });
+      metrics.record({
+        at: now().toISOString(),
+        provider: deps.modal ? 'modal' : 'fleet',
+        nodeId: 'none',
+        persona: c.persona,
+        adapter: 'none',
+        outcome: 'error',
+        errorCode: String(e?.code ?? e?.name ?? 'ai_error'),
+        latencyMs,
+        handoverRecommended: handover.recommended,
+        handoverReason: handover.reason,
+      });
+      app.log.error({
+        event: 'ai.request',
+        provider: deps.modal ? 'modal' : 'fleet',
+        persona: c.persona,
+        outcome: 'error',
+        errorCode: String(e?.code ?? e?.name ?? 'ai_error'),
+        latencyMs,
+        turnCount,
+        handoverRecommended: handover.recommended,
+        handoverReason: handover.reason,
+      }, 'ai chat failed');
       await db.query(`UPDATE usage_daily SET requests = greatest(requests - 1, 0) WHERE user_id = $1 AND day = $2`, [me.userId, d])
         .catch((err) => app.log.error({ err }, 'quota refund failed'));
       throw e;
@@ -163,15 +313,467 @@ export function createAi(deps: { db: Db; bus: Bus; verify: Verifier; llm: Llm; t
 
   app.get('/api/v2/ai/fleet/status', async () => {
     const { rows: [s] } = await db.query<any>(`SELECT count(*) FILTER (WHERE is_active AND last_ok_at > now() - interval '5 minutes')::int healthy FROM fleet_nodes`);
-    return { available: s.healthy > 0 };                     // no node URLs are exposed publicly
+    const snap = metrics.snapshot();
+    const modalReady = Boolean(deps.modal) && !snap.degraded;
+    return { available: modalReady || s.healthy > 0 };       // no node URLs are exposed publicly
   });
 
-  /** Fleet nodes with health, for the admin panel. Base URLs are shown to staff only. */
+  /** Fleet nodes with health + rolling AI telemetry metrics, for the admin panel. Base URLs are shown to staff only. */
   app.get('/api/v2/management/ai/fleet', async (req) => {
     staff(req, 'admin', 'super_admin');
     const { rows } = await db.query(`SELECT id, base_url, priority, is_active, last_ok_at,
         (is_active AND last_ok_at > $1::timestamptz - interval '5 minutes') healthy FROM fleet_nodes ORDER BY priority DESC, id`, [now()]);
-    return { nodes: rows, available: rows.some((r: any) => r.healthy) };
+    const snap = metrics.snapshot();
+    return {
+      nodes: rows,
+      modalConfigured: Boolean(deps.modal),
+      available: (Boolean(deps.modal) && !snap.degraded) || rows.some((r: any) => r.healthy),
+      metrics: snap,
+    };
+  });
+
+  /** Rolling AI harness telemetry: error rate, failure rate, handover rate, p50/p95 latency, degraded state. */
+  app.get('/api/v2/management/ai/metrics', async (req) => {
+    staff(req, 'admin', 'super_admin', 'support', 'content_lead');
+    return {
+      modalConfigured: Boolean(deps.modal),
+      ...metrics.snapshot(),
+    };
+  });
+
+  /** Internal Prometheus scrape endpoint (Docker network only; never exposed publicly by nginx). */
+  app.get('/metrics', async (_req, reply) => {
+    return reply.type('text/plain; version=0.0.4; charset=utf-8').send(toPrometheusText(metrics.snapshot()));
+  });
+
+  /** Staff-authenticated Prometheus exposition endpoint via gateway. */
+  app.get('/api/v2/management/ai/prometheus', async (req, reply) => {
+    staff(req, 'admin', 'super_admin', 'support', 'analyst');
+    return reply.type('text/plain; version=0.0.4; charset=utf-8').send(toPrometheusText(metrics.snapshot()));
+  });
+
+  /** Graph RAG query expansion over syllabus neighbours and prerequisites. */
+  app.post('/api/v2/ai/graph/expand', async (req) => {
+    user(req);
+    const b = z.object({
+      query: z.string().trim().min(2).max(1000),
+      subject: z.string().trim().max(80).optional(),
+      maxHops: z.number().int().min(1).max(3).default(2),
+    }).parse(req.body);
+    return expandGraphQuery(b.query, b.subject ?? '', b.maxHops);
+  });
+
+  /** Mistake Vault Graph RAG: recommend foundational prerequisite topics for missed topics. */
+  app.post('/api/v2/ai/graph/prerequisites', async (req) => {
+    user(req);
+    const b = z.object({
+      missedTopics: z.array(z.string().trim().min(2).max(200)).min(1).max(20),
+      maxHops: z.number().int().min(1).max(3).default(2),
+    }).parse(req.body);
+    return { prerequisites: diagnoseMistakePrerequisites(b.missedTopics, b.maxHops) };
+  });
+
+  /** List supported university marking distributions by subject. */
+  app.get('/api/v2/ai/blueprints', async () => ({
+    noRepeatWindowDays: NO_REPEAT_WINDOW_DAYS,
+    blueprints: Object.values(UNIVERSITY_BLUEPRINTS),
+  }));
+
+  /** Record a learner's mistake/exposure so AI personalizes future drills and enforces 7-day no-repeat. */
+  app.post('/api/v2/ai/mistakes/record', async (req, reply) => {
+    const me = user(req);
+    const b = z.object({
+      universityCode: z.string().trim().min(2).max(40).default('DU_KA'),
+      subjectName: z.string().trim().min(2).max(80),
+      topicName: z.string().trim().min(2).max(200),
+      questionRef: z.string().trim().max(120).optional(),
+      stem: z.string().trim().min(5).max(4000).optional(),
+      isWrong: z.boolean().default(true),
+    }).parse(req.body);
+    const uni = b.universityCode.toUpperCase();
+    const at = now();
+    if (b.stem) {
+      await db.query(
+        `INSERT INTO learner_question_exposure (user_id, stem_hash, question_ref, university_code, subject_name, seen_at)
+         VALUES ($1, $2, $3, $4, $5, $6)`,
+        [me.userId, normalizeStemHash(b.stem), b.questionRef ?? null, uni, b.subjectName, at],
+      );
+    }
+    if (b.isWrong) {
+      await db.query(
+        `INSERT INTO learner_mistake_signals (user_id, subject_name, topic_name, university_code, wrong_count, last_wrong_at)
+         VALUES ($1, $2, $3, $4, 1, $5)
+         ON CONFLICT (user_id, subject_name, topic_name, university_code)
+         DO UPDATE SET wrong_count = learner_mistake_signals.wrong_count + 1, last_wrong_at = $5`,
+        [me.userId, b.subjectName, b.topicName, uni, at],
+      );
+    }
+    return reply.status(201).send({ recorded: true, universityCode: uni, isWrong: b.isWrong });
+  });
+
+  /** 1-tap AI -> Human Mentor / Support handover ticket creation from a conversation. */
+  app.post('/api/v2/ai/conversations/:id/handover', async (req, reply) => {
+    const me = user(req);
+    const { id } = z.object({ id: z.string().uuid() }).parse(req.params);
+    const b = z.object({
+      reason: z.string().trim().min(2).max(80).default('explicit_human_request'),
+      priority: z.enum(['normal', 'high', 'urgent']).default('high'),
+      targetRoute: z.enum(['/mentors', '/support']).default('/mentors'),
+      note: z.string().trim().max(1000).optional(),
+    }).parse(req.body);
+    const { rows: [c] } = await db.query<any>(
+      `SELECT id, persona FROM conversations WHERE id = $1 AND user_id = $2 AND deleted_at IS NULL`,
+      [id, me.userId],
+    );
+    if (!c) throw notFound('conversation');
+    const { rows: last } = await db.query<any>(
+      `SELECT body FROM messages WHERE conversation_id = $1 AND role = 'user' ORDER BY id DESC LIMIT 1`,
+      [id],
+    );
+    const summary = (b.note?.trim() || String(last[0]?.body ?? 'Learner requested human mentor handover')).slice(0, 500);
+    const { rows: [ticket] } = await db.query<any>(
+      `INSERT INTO handover_tickets (conversation_id, user_id, reason, priority, target_route, summary, created_at)
+       VALUES ($1, $2, $3, $4, $5, $6, $7) RETURNING id, status, priority, target_route, created_at`,
+      [id, me.userId, b.reason, b.priority, b.targetRoute, summary, now()],
+    );
+    return reply.status(201).send({
+      ticketId: ticket.id,
+      status: ticket.status,
+      priority: ticket.priority,
+      targetRoute: ticket.target_route,
+      summary,
+    });
+  });
+
+  const GeneratedMcq = z.object({
+    stem: z.string().min(5).max(4000),
+    topic: z.string().max(200).optional(),
+    explanation: z.string().max(4000).default(''),
+    options: z.array(z.object({ body: z.string().min(1).max(500), isCorrect: z.boolean() })).length(4),
+  }).refine((v) => v.options.filter((o) => o.isCorrect).length === 1);
+
+  function parseJsonBlock(text: string): any {
+    try {
+      const i = text.indexOf('{');
+      const j = text.lastIndexOf('}');
+      return i >= 0 && j > i ? JSON.parse(text.slice(i, j + 1)) : null;
+    } catch {
+      return null;
+    }
+  }
+
+  /** Staff: generate MCQs distributed by university & subject marking weights, enforcing strict 7-day no-repeat. */
+  app.post('/api/v2/management/ai/generate-blueprint-questions', async (req) => {
+    const me = staff(req, 'question_setter', 'content_lead', 'reviewer', 'admin', 'super_admin');
+    const b = z.object({
+      universityCode: z.string().trim().min(2).max(40).default('BUET'),
+      totalQuestions: z.number().int().min(1).max(30).default(10),
+      difficulty: z.enum(['easy', 'medium', 'hard']).default('medium'),
+      language: z.enum(['bn', 'en', 'mixed']).default('mixed'),
+      customDistribution: z.array(z.object({
+        subject: z.string().trim().min(2).max(80),
+        weightPercent: z.number().min(1).max(100),
+        marksPerQuestion: z.number().min(0.25).max(10).default(1),
+      })).min(1).max(8).optional(),
+    }).parse(req.body);
+
+    const bp = getUniversityBlueprint(b.universityCode);
+    const allocations = allocateByMarkingDistribution(b.customDistribution ?? bp.subjects, b.totalQuestions);
+    const cutoff = new Date(now().getTime() - NO_REPEAT_WINDOW_DAYS * 86_400_000);
+    const { rows: recentRows } = await db.query<any>(
+      `SELECT stem_hash, stem FROM generated_questions WHERE university_code = $1 AND created_at >= $2 ORDER BY created_at DESC LIMIT 200`,
+      [bp.code, cutoff],
+    );
+    const recentHashes = new Set<string>(recentRows.map((r: any) => String(r.stem_hash)));
+    const avoidSamples = recentRows.slice(0, 6).map((r: any) => String(r.stem).slice(0, 120));
+
+    const generated: any[] = [];
+    let skippedRepeats = 0;
+
+    for (const alloc of allocations) {
+      const prompt = [
+        `Write ${alloc.count} brand-new multiple-choice questions for ${bp.name} (${bp.code}) university admission in Bangladesh.`,
+        `Subject: ${alloc.subject} (marking weight: ${alloc.weightPercent}%, ${alloc.marksPerQuestion} mark each, negative mark: -${bp.negativeMark}).`,
+        `Difficulty: ${b.difficulty}. Language: ${b.language === 'bn' ? 'Bangla' : b.language === 'en' ? 'English' : 'Bangla or English'}.`,
+        'Use LaTeX between $ signs for maths. Exactly 4 options and exactly 1 correct option.',
+        ...(avoidSamples.length ? ['Do NOT repeat or paraphrase any of these recent questions:', ...avoidSamples.map((s, i) => `${i + 1}. ${s}`)] : []),
+        'Reply with JSON only: {"questions":[{"stem":"...","topic":"...","options":[{"body":"...","isCorrect":true},...],"explanation":"..."}]}',
+      ].join('\n');
+
+      const out = await complete([{ role: 'user', content: prompt }], { persona: 'generate_variants', socraticHintOnly: false, subject: alloc.subject });
+      const raw = parseJsonBlock(out.text);
+      const list = Array.isArray(raw?.questions) ? raw.questions : Array.isArray(raw?.variants) ? raw.variants : [];
+
+      for (const item of list) {
+        const parsed = GeneratedMcq.safeParse(item);
+        if (!parsed.success) continue;
+        const hash = normalizeStemHash(parsed.data.stem);
+        if (recentHashes.has(hash)) {
+          skippedRepeats += 1;
+          continue;
+        }
+        recentHashes.add(hash);
+        const { rows: [saved] } = await db.query<any>(
+          `INSERT INTO generated_questions
+            (university_code, subject_name, topic_name, difficulty, stem_hash, stem, options, explanation, marks_per_question, negative_mark, created_by, created_at)
+           VALUES ($1, $2, $3, $4, $5, $6, $7::jsonb, $8, $9, $10, $11, $12)
+           RETURNING id`,
+          [bp.code, alloc.subject, parsed.data.topic ?? null, b.difficulty, hash, parsed.data.stem, JSON.stringify(parsed.data.options),
+            parsed.data.explanation, alloc.marksPerQuestion, bp.negativeMark, me.userId, now()],
+        );
+        generated.push({
+          id: saved.id,
+          universityCode: bp.code,
+          subject: alloc.subject,
+          topic: parsed.data.topic ?? null,
+          marksPerQuestion: alloc.marksPerQuestion,
+          negativeMark: bp.negativeMark,
+          ...parsed.data,
+        });
+        if (generated.filter((g) => g.subject === alloc.subject).length >= alloc.count) break;
+      }
+    }
+
+    await db.tx((q) => audit(q, 'ai', me.userId, 'ai.generate_blueprint_questions', 'question', null, {
+      after: { universityCode: bp.code, requested: b.totalQuestions, generated: generated.length, skippedRepeats },
+    }));
+    if (!generated.length) throw new AppError(502, 'bad_model_output', 'all generated questions were invalid or repeated within the last 7 days');
+
+    return {
+      universityCode: bp.code,
+      universityName: bp.name,
+      negativeMark: bp.negativeMark,
+      noRepeatWindowDays: NO_REPEAT_WINDOW_DAYS,
+      subjectAllocation: allocations,
+      skippedRepeats,
+      questions: generated,
+    };
+  });
+
+  /** Learner: personalized exam/drill based on Mistake Vault + Graph RAG prerequisites + university marking distribution (7-day no-repeat). */
+  app.post('/api/v2/ai/personalized-exam', async (req) => {
+    const me = user(req);
+    const b = z.object({
+      universityCode: z.string().trim().min(2).max(40).default('BUET'),
+      totalQuestions: z.number().int().min(1).max(20).default(6),
+      difficulty: z.enum(['easy', 'medium', 'hard']).default('medium'),
+      language: z.enum(['bn', 'en', 'mixed']).default('mixed'),
+    }).parse(req.body);
+
+    const bp = getUniversityBlueprint(b.universityCode);
+    const cutoff = new Date(now().getTime() - NO_REPEAT_WINDOW_DAYS * 86_400_000);
+
+    const { rows: mistakes } = await db.query<any>(
+      `SELECT subject_name, topic_name, wrong_count FROM learner_mistake_signals
+       WHERE user_id = $1 ORDER BY wrong_count DESC, last_wrong_at DESC LIMIT 10`,
+      [me.userId],
+    );
+    const { rows: seenRows } = await db.query<any>(
+      `SELECT stem_hash FROM learner_question_exposure WHERE user_id = $1 AND seen_at >= $2`,
+      [me.userId, cutoff],
+    );
+    const seenHashes = new Set<string>(seenRows.map((r: any) => String(r.stem_hash)));
+
+    const missedTopicNames = mistakes.map((m: any) => String(m.topic_name));
+    const prerequisiteGaps = missedTopicNames.length ? diagnoseMistakePrerequisites(missedTopicNames, 2) : [];
+
+    // Boost subject weights slightly toward the learner's mistake subjects while keeping university distribution
+    const mistakeCountsBySubj = new Map<string, number>();
+    for (const m of mistakes) {
+      const k = String(m.subject_name).toLowerCase();
+      mistakeCountsBySubj.set(k, (mistakeCountsBySubj.get(k) ?? 0) + Number(m.wrong_count));
+    }
+    const weightedSubjects = bp.subjects.map((s) => {
+      const boost = Math.min(20, (mistakeCountsBySubj.get(s.subject.toLowerCase()) ?? 0) * 5);
+      return { ...s, weightPercent: s.weightPercent + boost };
+    });
+    const allocations = allocateByMarkingDistribution(weightedSubjects, b.totalQuestions);
+
+    const questions: any[] = [];
+    let skippedRepeats = 0;
+
+    for (const alloc of allocations) {
+      const focusForSubj = [
+        ...mistakes.filter((m: any) => String(m.subject_name).toLowerCase() === alloc.subject.toLowerCase()).map((m: any) => String(m.topic_name)),
+        ...prerequisiteGaps.filter((p) => p.subject.toLowerCase() === alloc.subject.toLowerCase()).map((p) => p.topic),
+      ].slice(0, 4);
+
+      const prompt = [
+        `Create ${alloc.count} personalized admission MCQ(s) for ${bp.name} (${bp.code}), subject: ${alloc.subject}.`,
+        focusForSubj.length
+          ? `Prioritize fixing the learner's weak/prerequisite topics: ${focusForSubj.join(', ')}.`
+          : `Cover core high-yield HSC ${alloc.subject} topics for ${bp.code}.`,
+        `Difficulty: ${b.difficulty}. Language: ${b.language}. Use LaTeX ($...$). Exactly 4 options, 1 correct.`,
+        'Reply with JSON only: {"questions":[{"stem":"...","topic":"...","options":[{"body":"...","isCorrect":true},...],"explanation":"..."}]}',
+      ].join('\n');
+
+      const out = await complete([{ role: 'user', content: prompt }], { persona: 'tutor', socraticHintOnly: false, subject: alloc.subject });
+      const raw = parseJsonBlock(out.text);
+      const list = Array.isArray(raw?.questions) ? raw.questions : Array.isArray(raw?.variants) ? raw.variants : [];
+
+      for (const item of list) {
+        const parsed = GeneratedMcq.safeParse(item);
+        if (!parsed.success) continue;
+        const hash = normalizeStemHash(parsed.data.stem);
+        if (seenHashes.has(hash)) {
+          skippedRepeats += 1;
+          continue;
+        }
+        seenHashes.add(hash);
+        await db.query(
+          `INSERT INTO learner_question_exposure (user_id, stem_hash, university_code, subject_name, seen_at)
+           VALUES ($1, $2, $3, $4, $5)`,
+          [me.userId, hash, bp.code, alloc.subject, now()],
+        );
+        questions.push({
+          universityCode: bp.code,
+          subject: alloc.subject,
+          topic: parsed.data.topic ?? focusForSubj[0] ?? alloc.subject,
+          marksPerQuestion: alloc.marksPerQuestion,
+          negativeMark: bp.negativeMark,
+          personalizedFromMistakes: focusForSubj.length > 0,
+          ...parsed.data,
+        });
+        if (questions.filter((q) => q.subject === alloc.subject).length >= alloc.count) break;
+      }
+    }
+
+    if (!questions.length) throw new AppError(502, 'bad_model_output', 'no fresh non-repeated questions could be generated; try again');
+
+    const aiActionPlan = {
+      focusTopics: missedTopicNames.slice(0, 5),
+      prerequisiteGaps: prerequisiteGaps.slice(0, 5),
+      recommendation: prerequisiteGaps.length
+        ? `Revise foundational topic "${prerequisiteGaps[0].topic}" first — it unlocks ${prerequisiteGaps[0].unlocksMissedTopics.join(', ')}.`
+        : missedTopicNames.length
+          ? `Drill your recent weak topic "${missedTopicNames[0]}" before taking a timed ${bp.code} mock.`
+          : `You have a clean slate for ${bp.code}; complete this balanced blueprint drill to calibrate your Mistake Vault.`,
+    };
+
+    return {
+      universityCode: bp.code,
+      universityName: bp.name,
+      negativeMark: bp.negativeMark,
+      noRepeatWindowDays: NO_REPEAT_WINDOW_DAYS,
+      subjectAllocation: allocations,
+      skippedRepeats,
+      aiActionPlan,
+      questions,
+    };
+  });
+
+  /** Staff: blind-solve AI cross-check verifier for draft or reported questions. */
+  app.post('/api/v2/management/ai/crosscheck-question', async (req) => {
+    const me = staff(req, 'reviewer', 'content_lead', 'question_setter', 'admin', 'super_admin');
+    const b = z.object({
+      stem: z.string().trim().min(5).max(4000),
+      options: z.array(z.string().trim().min(1).max(500)).length(4),
+      claimedCorrectIndex: z.number().int().min(0).max(3),
+      explanation: z.string().max(4000).optional(),
+      subjectName: z.string().trim().max(80).optional(),
+    }).parse(req.body);
+
+    const prompt = [
+      'You are an independent QA cross-checker for Bangladeshi university admission MCQs.',
+      'Solve the question BLIND from first principles, then report your derived option index (0-3), confidence (0-1), any KaTeX/unit/ambiguity issues, and a brief suggested fix if needed.',
+      'Reply with JSON only: {"derivedIndex":0,"confidence":0.95,"issues":[],"suggestedFix":""}',
+      '',
+      `Subject: ${b.subjectName ?? 'General'}`,
+      `Question: ${b.stem}`,
+      ...b.options.map((opt, idx) => `${idx} (${String.fromCharCode(65 + idx)}). ${opt}`),
+    ].join('\n');
+
+    const out = await complete([{ role: 'user', content: prompt }], {
+      persona: 'generate_variants',
+      socraticHintOnly: false,
+      subject: b.subjectName,
+      maxTokens: 160,
+      temperature: 0.05,
+    });
+    const raw = parseJsonBlock(out.text) ?? {};
+    const derivedIndex = Number.isInteger(raw.derivedIndex) && raw.derivedIndex >= 0 && raw.derivedIndex <= 3 ? Number(raw.derivedIndex) : null;
+    const confidence = typeof raw.confidence === 'number' ? Math.max(0, Math.min(1, raw.confidence)) : 0.5;
+    const issues: string[] = Array.isArray(raw.issues) ? raw.issues.map((x: unknown) => String(x)).slice(0, 8) : [];
+    const agreement = derivedIndex === b.claimedCorrectIndex;
+    const status = derivedIndex === null ? 'flag' : !agreement ? 'conflict' : issues.length > 0 ? 'flag' : 'pass';
+
+    await db.tx((q) => audit(q, 'ai', me.userId, 'ai.crosscheck_question', 'question', null, {
+      after: { status, agreement, derivedIndex, claimedCorrectIndex: b.claimedCorrectIndex, issuesCount: issues.length },
+    }));
+
+    return {
+      status,
+      agreement,
+      claimedCorrectIndex: b.claimedCorrectIndex,
+      aiDerivedIndex: derivedIndex,
+      confidence,
+      issues,
+      suggestedFix: String(raw.suggestedFix ?? ''),
+      model: out.model,
+    };
+  });
+
+  const runMentorAssist = async (actorUserId: string, body: unknown) => {
+    const b = z.object({
+      mode: z.enum(['draft', 'verify']),
+      learnerQuestion: z.string().trim().min(3).max(4000),
+      questionContext: z.string().trim().max(4000).optional(),
+      mentorDraftReply: z.string().trim().max(4000).optional(),
+      subjectName: z.string().trim().max(80).optional(),
+    }).parse(body);
+
+    if (b.mode === 'verify' && !b.mentorDraftReply) {
+      throw new AppError(400, 'mentor_reply_required', 'mentorDraftReply is required when mode is verify');
+    }
+
+    const prompt = b.mode === 'draft'
+      ? [
+          'You are assisting a human Prep404 mentor. Write a concise, warm, accurate Socratic reply (3-5 sentences max) in the same language as the learner (Bangla or English) with LaTeX ($...$) for formulas.',
+          ...(b.questionContext ? [`Question context: ${b.questionContext}`] : []),
+          `Learner doubt: ${b.learnerQuestion}`,
+        ].join('\n')
+      : [
+          'Cross-check this mentor reply for technical accuracy, LaTeX validity, and clarity. Be brief.',
+          'Reply with compact JSON only: {"approved":true,"issues":[],"improvedReply":""}. Leave improvedReply as "" if approved is true. Max 3 short issues.',
+          ...(b.questionContext ? [`Question context: ${b.questionContext}`] : []),
+          `Learner doubt: ${b.learnerQuestion}`,
+          `Mentor draft reply: ${b.mentorDraftReply}`,
+        ].join('\n');
+
+    const out = await complete([{ role: 'user', content: prompt }], {
+      persona: 'tutor',
+      socraticHintOnly: false,
+      subject: b.subjectName,
+      maxTokens: b.mode === 'verify' ? 200 : 260,
+      temperature: b.mode === 'verify' ? 0.05 : 0.25,
+    });
+    await db.tx((q) => audit(q, 'ai', actorUserId, `ai.mentor_assist.${b.mode}`, 'mentor_reply', null, { after: { mode: b.mode, model: out.model } }));
+
+    if (b.mode === 'draft') {
+      return { mode: 'draft', suggestedReply: out.text, model: out.model };
+    }
+    const raw = parseJsonBlock(out.text) ?? {};
+    const approved = typeof raw.approved === 'boolean' ? raw.approved : true;
+    const rawImproved = typeof raw.improvedReply === 'string' ? raw.improvedReply.trim() : '';
+    return {
+      mode: 'verify',
+      approved,
+      issues: Array.isArray(raw.issues) ? raw.issues.map((x: unknown) => String(x)).slice(0, 5) : [],
+      improvedReply: rawImproved || (approved ? '' : String(b.mentorDraftReply ?? '')),
+      model: out.model,
+    };
+  };
+
+  /** Staff/Mentor: AI co-pilot to draft a Socratic mentor reply OR cross-check a mentor's written reply before sending. */
+  app.post('/api/v2/management/ai/mentor-assist', async (req) => {
+    const me = staff(req, 'admin', 'super_admin', 'support', 'content_lead', 'reviewer');
+    return runMentorAssist(me.userId, req.body);
+  });
+
+  /** Mentor Portal (mentor.prep404.app): AI co-pilot draft & cross-check for authenticated mentors. */
+  app.post('/api/v2/ai/mentor-assist', async (req) => {
+    const me = user(req);
+    return runMentorAssist(me.userId, req.body);
   });
 
   /** Drafts of new questions modelled on a seed question, written by the fleet model. Nothing is saved here: a setter
@@ -211,9 +813,11 @@ export function createAi(deps: { db: Db; bus: Bus; verify: Verifier; llm: Llm; t
             revision = EXCLUDED.revision WHERE entitlements.revision < EXCLUDED.revision`, [p.userId, p.features, p.validUntil, JSON.stringify(p.coverage), p.revision]);
       } else if (env.topic === Topics.userDeleted) {
         const { userId } = UserDeleted.parse(env.payload);
-        await q.query(`DELETE FROM conversations WHERE user_id = $1`, [userId]);   // cascades to messages + reports
+        await q.query(`DELETE FROM conversations WHERE user_id = $1`, [userId]);   // cascades to messages + reports + handover_tickets
         await q.query(`DELETE FROM usage_daily WHERE user_id = $1`, [userId]);
         await q.query(`DELETE FROM entitlements WHERE user_id = $1`, [userId]);
+        await q.query(`DELETE FROM learner_question_exposure WHERE user_id = $1`, [userId]);
+        await q.query(`DELETE FROM learner_mistake_signals WHERE user_id = $1`, [userId]);
       }
     });
   }
