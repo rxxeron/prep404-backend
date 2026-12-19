@@ -704,16 +704,14 @@ export function createAi(deps: { db: Db; bus: Bus; verify: Verifier; llm: Llm; m
     };
   });
 
-  /** Staff/Mentor: AI co-pilot to draft a Socratic mentor reply OR cross-check a mentor's written reply before sending. */
-  app.post('/api/v2/management/ai/mentor-assist', async (req) => {
-    const me = staff(req, 'admin', 'super_admin', 'support', 'content_lead', 'reviewer');
+  const runMentorAssist = async (actorUserId: string, body: unknown) => {
     const b = z.object({
       mode: z.enum(['draft', 'verify']),
       learnerQuestion: z.string().trim().min(3).max(4000),
       questionContext: z.string().trim().max(4000).optional(),
       mentorDraftReply: z.string().trim().max(4000).optional(),
       subjectName: z.string().trim().max(80).optional(),
-    }).parse(req.body);
+    }).parse(body);
 
     if (b.mode === 'verify' && !b.mentorDraftReply) {
       throw new AppError(400, 'mentor_reply_required', 'mentorDraftReply is required when mode is verify');
@@ -734,7 +732,7 @@ export function createAi(deps: { db: Db; bus: Bus; verify: Verifier; llm: Llm; m
         ].join('\n');
 
     const out = await complete([{ role: 'user', content: prompt }], { persona: 'tutor', socraticHintOnly: false, subject: b.subjectName });
-    await db.tx((q) => audit(q, 'ai', me.userId, `ai.mentor_assist.${b.mode}`, 'mentor_reply', null, { after: { mode: b.mode, model: out.model } }));
+    await db.tx((q) => audit(q, 'ai', actorUserId, `ai.mentor_assist.${b.mode}`, 'mentor_reply', null, { after: { mode: b.mode, model: out.model } }));
 
     if (b.mode === 'draft') {
       return { mode: 'draft', suggestedReply: out.text, model: out.model };
@@ -747,6 +745,18 @@ export function createAi(deps: { db: Db; bus: Bus; verify: Verifier; llm: Llm; m
       improvedReply: String(raw.improvedReply ?? b.mentorDraftReply),
       model: out.model,
     };
+  };
+
+  /** Staff/Mentor: AI co-pilot to draft a Socratic mentor reply OR cross-check a mentor's written reply before sending. */
+  app.post('/api/v2/management/ai/mentor-assist', async (req) => {
+    const me = staff(req, 'admin', 'super_admin', 'support', 'content_lead', 'reviewer');
+    return runMentorAssist(me.userId, req.body);
+  });
+
+  /** Mentor Portal (mentor.prep404.app): AI co-pilot draft & cross-check for authenticated mentors. */
+  app.post('/api/v2/ai/mentor-assist', async (req) => {
+    const me = user(req);
+    return runMentorAssist(me.userId, req.body);
   });
 
   /** Drafts of new questions modelled on a seed question, written by the fleet model. Nothing is saved here: a setter
