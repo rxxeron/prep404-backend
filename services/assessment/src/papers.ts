@@ -103,16 +103,29 @@ export function paperCache(deps: { db: Queryable; kv: KV; now: () => Date; maxVe
       if (!v) throw new Error(`question version ${r.questionId}@${r.version} is missing`); return v; });
   }
 
-  /** Exam settings for a start: a 2-second copy (cancellation and rescheduling take effect within that). */
-  function exam(examId: string): Promise<any> {
-    const hit = exams.get(examId); if (hit && Date.now() - hit.at < (deps.examTtlMs ?? 2_000)) return Promise.resolve(hit.row);
-    return once(`exam:${examId}`, async () => {
+  const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+
+  /** Exam settings for a start: a 2-second copy (cancellation and rescheduling take effect within that). Accepts UUID or slug. */
+  function exam(examIdOrSlug: string): Promise<any> {
+    const hit = exams.get(examIdOrSlug); if (hit && Date.now() - hit.at < (deps.examTtlMs ?? 2_000)) return Promise.resolve(hit.row);
+    return once(`exam:${examIdOrSlug}`, async () => {
       stats.dbExamLoads++;
-      const { rows: [row] } = await db.query<any>(`SELECT * FROM exam_projection WHERE exam_id = $1`, [examId]);
-      exams.set(examId, { at: Date.now(), row: row ?? null }); return row ?? null;
+      const byUuid = UUID_RE.test(examIdOrSlug);
+      const { rows: [row] } = await db.query<any>(
+        byUuid ? `SELECT * FROM exam_projection WHERE exam_id = $1` : `SELECT * FROM exam_projection WHERE slug = $1`,
+        [examIdOrSlug],
+      );
+      const entry = { at: Date.now(), row: row ?? null };
+      exams.set(examIdOrSlug, entry);
+      if (row?.exam_id && row.exam_id !== examIdOrSlug) exams.set(row.exam_id, entry);
+      return row ?? null;
     });
   }
-  const forgetExam = (examId: string) => exams.delete(examId);
+  const forgetExam = (examId: string) => {
+    const hit = exams.get(examId);
+    exams.delete(examId);
+    if (hit?.row?.slug) exams.delete(hit.row.slug);
+  };
 
   /** Current versions of a subject that sit in no open fixed exam: what a dynamic paper may draw from. */
   function pool(subjectCode: string): Promise<Ref[]> {
