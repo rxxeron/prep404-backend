@@ -129,7 +129,9 @@ services:
       <<: *prod
       SUPABASE_JWT_SECRET: ${SUPABASE_JWT_SECRET:-}
       DATABASE_URL: postgres://svc_ai:${SVC_PASSWORD}@postgres:5432/prep404
-      AI_MODEL: ${AI_MODEL:-qwen2.5:7b-instruct}
+      AI_MODEL: ${AI_MODEL:-prep404-auto}
+      MODAL_API_URL: ${MODAL_API_URL:-}
+      MODAL_API_TOKEN: ${MODAL_API_TOKEN:-}
   billing:
     <<: *limits
     ports: !reset []
