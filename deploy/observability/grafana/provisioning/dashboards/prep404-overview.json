@@ -1,0 +1,62 @@
+{
+  "uid": "prep404-ai-gateway-overview",
+  "title": "Prep404 Gateway & AI Harness Overview",
+  "schemaVersion": 39,
+  "version": 1,
+  "refresh": "15s",
+  "panels": [
+    {
+      "id": 1,
+      "type": "stat",
+      "title": "AI Error Rate (Rolling 500)",
+      "gridPos": { "h": 6, "w": 6, "x": 0, "y": 0 },
+      "targets": [{ "expr": "prep404_ai_error_rate", "refId": "A" }],
+      "fieldConfig": { "defaults": { "unit": "percentunit" } }
+    },
+    {
+      "id": 2,
+      "type": "stat",
+      "title": "AI Failure Rate (Error + Verifier)",
+      "gridPos": { "h": 6, "w": 6, "x": 6, "y": 0 },
+      "targets": [{ "expr": "prep404_ai_failure_rate", "refId": "A" }],
+      "fieldConfig": { "defaults": { "unit": "percentunit" } }
+    },
+    {
+      "id": 3,
+      "type": "stat",
+      "title": "Human Handover Rate",
+      "gridPos": { "h": 6, "w": 6, "x": 12, "y": 0 },
+      "targets": [{ "expr": "prep404_ai_handover_rate", "refId": "A" }],
+      "fieldConfig": { "defaults": { "unit": "percentunit" } }
+    },
+    {
+      "id": 4,
+      "type": "stat",
+      "title": "AI Degraded Status (1 = Degraded)",
+      "gridPos": { "h": 6, "w": 6, "x": 18, "y": 0 },
+      "targets": [{ "expr": "prep404_ai_degraded", "refId": "A" }]
+    },
+    {
+      "id": 5,
+      "type": "timeseries",
+      "title": "AI Latency p50 & p95 (ms)",
+      "gridPos": { "h": 8, "w": 12, "x": 0, "y": 6 },
+      "targets": [
+        { "expr": "prep404_ai_latency_p50_ms", "legendFormat": "p50 ms", "refId": "A" },
+        { "expr": "prep404_ai_latency_p95_ms", "legendFormat": "p95 ms", "refId": "B" }
+      ]
+    },
+    {
+      "id": 6,
+      "type": "timeseries",
+      "title": "AI Requests, Errors, Failures & Handovers",
+      "gridPos": { "h": 8, "w": 12, "x": 12, "y": 6 },
+      "targets": [
+        { "expr": "prep404_ai_requests_total", "legendFormat": "requests", "refId": "A" },
+        { "expr": "prep404_ai_errors_total", "legendFormat": "errors", "refId": "B" },
+        { "expr": "prep404_ai_failures_total", "legendFormat": "failures", "refId": "C" },
+        { "expr": "prep404_ai_handovers_total", "legendFormat": "handovers", "refId": "D" }
+      ]
+    }
+  ]
+}

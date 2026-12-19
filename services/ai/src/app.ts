@@ -5,7 +5,8 @@ import type { Db } from '../../../packages/platform/src/db.ts';
 import { consumeOnce, audit, type Bus, type EventEnvelope } from '../../../packages/platform/src/events.ts';
 import { buildApp, user, staff, notFound, conflict, AppError, type Verifier } from '../../../packages/platform/src/http.ts';
 import { Topics, UserDeleted, BattleTopics, EntitlementChanged } from '../../../packages/platform/src/contracts.ts';
-import { AiMetricsTracker, evaluateHandover, type HandoverDecision } from './telemetry.ts';
+import { AiMetricsTracker, evaluateHandover, toPrometheusText, type HandoverDecision } from './telemetry.ts';
+import { diagnoseMistakePrerequisites, expandGraphQuery } from './graph.ts';
 
 export interface ChatTurn { role: 'system' | 'user' | 'assistant'; content: string }
 export interface LlmContext {
@@ -328,6 +329,38 @@ export function createAi(deps: { db: Db; bus: Bus; verify: Verifier; llm: Llm; m
       modalConfigured: Boolean(deps.modal),
       ...metrics.snapshot(),
     };
+  });
+
+  /** Internal Prometheus scrape endpoint (Docker network only; never exposed publicly by nginx). */
+  app.get('/metrics', async (_req, reply) => {
+    return reply.type('text/plain; version=0.0.4; charset=utf-8').send(toPrometheusText(metrics.snapshot()));
+  });
+
+  /** Staff-authenticated Prometheus exposition endpoint via gateway. */
+  app.get('/api/v2/management/ai/prometheus', async (req, reply) => {
+    staff(req, 'admin', 'super_admin', 'support', 'analyst');
+    return reply.type('text/plain; version=0.0.4; charset=utf-8').send(toPrometheusText(metrics.snapshot()));
+  });
+
+  /** Graph RAG query expansion over syllabus neighbours and prerequisites. */
+  app.post('/api/v2/ai/graph/expand', async (req) => {
+    user(req);
+    const b = z.object({
+      query: z.string().trim().min(2).max(1000),
+      subject: z.string().trim().max(80).optional(),
+      maxHops: z.number().int().min(1).max(3).default(2),
+    }).parse(req.body);
+    return expandGraphQuery(b.query, b.subject ?? '', b.maxHops);
+  });
+
+  /** Mistake Vault Graph RAG: recommend foundational prerequisite topics for missed topics. */
+  app.post('/api/v2/ai/graph/prerequisites', async (req) => {
+    user(req);
+    const b = z.object({
+      missedTopics: z.array(z.string().trim().min(2).max(200)).min(1).max(20),
+      maxHops: z.number().int().min(1).max(3).default(2),
+    }).parse(req.body);
+    return { prerequisites: diagnoseMistakePrerequisites(b.missedTopics, b.maxHops) };
   });
 
   /** Drafts of new questions modelled on a seed question, written by the fleet model. Nothing is saved here: a setter

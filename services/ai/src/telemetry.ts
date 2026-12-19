@@ -247,3 +247,39 @@ export class AiMetricsTracker {
     };
   }
 }
+
+export function toPrometheusText(snap: AiMetricsSnapshot): string {
+  const lines = [
+    '# HELP prep404_ai_requests_total Rolling window AI requests observed.',
+    '# TYPE prep404_ai_requests_total gauge',
+    `prep404_ai_requests_total ${snap.totalRequests}`,
+    '# HELP prep404_ai_errors_total Rolling window AI runtime/provider errors.',
+    '# TYPE prep404_ai_errors_total gauge',
+    `prep404_ai_errors_total ${snap.errorCount}`,
+    '# HELP prep404_ai_failures_total Rolling window AI failures (runtime errors + verifier failures).',
+    '# TYPE prep404_ai_failures_total gauge',
+    `prep404_ai_failures_total ${snap.failureCount}`,
+    '# HELP prep404_ai_handovers_total Rolling window human mentor/support handovers.',
+    '# TYPE prep404_ai_handovers_total gauge',
+    `prep404_ai_handovers_total ${snap.handoverCount}`,
+    '# HELP prep404_ai_error_rate Rolling AI runtime error rate (0..1).',
+    '# TYPE prep404_ai_error_rate gauge',
+    `prep404_ai_error_rate ${snap.errorRate}`,
+    '# HELP prep404_ai_failure_rate Rolling AI total failure rate (0..1).',
+    '# TYPE prep404_ai_failure_rate gauge',
+    `prep404_ai_failure_rate ${snap.failureRate}`,
+    '# HELP prep404_ai_handover_rate Rolling AI human handover rate (0..1).',
+    '# TYPE prep404_ai_handover_rate gauge',
+    `prep404_ai_handover_rate ${snap.handoverRate}`,
+    '# HELP prep404_ai_latency_p50_ms Rolling AI p50 latency in milliseconds.',
+    '# TYPE prep404_ai_latency_p50_ms gauge',
+    `prep404_ai_latency_p50_ms ${snap.p50LatencyMs}`,
+    '# HELP prep404_ai_latency_p95_ms Rolling AI p95 latency in milliseconds.',
+    '# TYPE prep404_ai_latency_p95_ms gauge',
+    `prep404_ai_latency_p95_ms ${snap.p95LatencyMs}`,
+    '# HELP prep404_ai_degraded Whether AI error/failure rate crossed degraded threshold (1=yes, 0=no).',
+    '# TYPE prep404_ai_degraded gauge',
+    `prep404_ai_degraded ${snap.degraded ? 1 : 0}`,
+  ];
+  return `${lines.join('\n')}\n`;
+}

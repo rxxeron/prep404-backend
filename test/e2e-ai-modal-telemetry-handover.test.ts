@@ -165,4 +165,33 @@ test('ai telemetry: tracks fallback, errorRate, failureRate, handoverRate, and e
   assert.equal(m.body.recentErrors.length, 1);
   assert.ok(m.body.byProvider.modal);
   assert.ok(m.body.byProvider.fleet);
+
+  // Prometheus exposition endpoint (internal + staff gateway)
+  const promInternal = await ai.app.inject({ method: 'GET', url: '/metrics' });
+  assert.equal(promInternal.statusCode, 200);
+  assert.match(promInternal.body, /prep404_ai_requests_total 7/);
+  assert.match(promInternal.body, /prep404_ai_error_rate /);
+  assert.match(promInternal.body, /prep404_ai_failure_rate /);
+
+  const promStaff = await ai.app.inject({ method: 'GET', url: '/api/v2/management/ai/prometheus', headers: { authorization: `Bearer ${adminTok}` } });
+  assert.equal(promStaff.statusCode, 200);
+  assert.match(promStaff.body, /prep404_ai_handovers_total 5/);
+  assert.equal((await ai.app.inject({ method: 'GET', url: '/api/v2/management/ai/prometheus', headers: { authorization: `Bearer ${learnerTok}` } })).statusCode, 403);
+});
+
+test('ai graph rag: expands syllabus prerequisites and diagnoses Mistake Vault prerequisites', async () => {
+  const exp = await call('POST', '/api/v2/ai/graph/expand', learnerTok, {
+    query: 'Orbital Velocity & Escape Velocity',
+    subject: 'Physics',
+  });
+  assert.equal(exp.status, 200);
+  assert.ok(exp.body.prerequisiteTopics.includes('Circular Motion & Banking'));
+  assert.ok(exp.body.prerequisiteTopics.includes('Work-Energy Theorem'));
+
+  const mv = await call('POST', '/api/v2/ai/graph/prerequisites', learnerTok, {
+    missedTopics: ['Benzene Electrophilic Substitution', 'Aldehydes Ketones & Carboxylic Acids'],
+  });
+  assert.equal(mv.status, 200);
+  assert.ok(mv.body.prerequisites.length >= 2);
+  assert.equal(mv.body.prerequisites[0].unlocksMissedTopics.length, 2);
 });
