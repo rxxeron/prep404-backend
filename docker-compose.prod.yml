@@ -22,6 +22,7 @@ x-prod: &prod
   PII_KEYS: ${PII_KEYS:?run deploy/lightsail/setup.sh to create .env}
   PII_LOOKUP_KEY: ${PII_LOOKUP_KEY:?run deploy/lightsail/setup.sh to create .env}
   PUBLIC_API_BASE: https://${DOMAIN:?set DOMAIN in .env}
+  SENTRY_DSN: ${SENTRY_DSN:-}
   LOG_LEVEL: info
 
 x-limits: &limits
