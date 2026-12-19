@@ -2,14 +2,14 @@
 import { test, before } from 'node:test';
 import assert from 'node:assert/strict';
 import { readdirSync, readFileSync } from 'node:fs';
-import { randomUUID } from 'node:crypto';
+import { randomUUID, generateKeyPairSync, sign as cryptoSign } from 'node:crypto';
 import { PGlite } from '@electric-sql/pglite';
 import { btree_gist } from '@electric-sql/pglite/contrib/btree_gist';
 import { SignJWT, jwtVerify } from 'jose';
 import { pgliteDb } from '../packages/platform/src/db.ts';
 import { memoryBus } from '../packages/platform/src/events.ts';
 import { toPrincipal, type Verifier } from '../packages/platform/src/http.ts';
-import { createBilling } from '../services/billing/src/app.ts';
+import { createBilling, trxTag } from '../services/billing/src/app.ts';
 import { parsePaymentSms, judge } from '../services/billing/src/gateways.ts';
 
 const secret = new TextEncoder().encode('test-secret-test-secret-test-secret!!');
@@ -259,6 +259,66 @@ test('manual checkout: amounts run out when too many are open on one wallet', as
   assert.deepEqual([busy.status, busy.body.error], [503, 'manual_busy']);
   clock += 31 * 60_000;                                       // expired checkouts free their amounts
   assert.equal((await call(billing.app, 'POST', '/api/v2/billing/checkout', bTok, { planCode: 'pro_monthly', provider: 'manual', wallet: 'nagad', phone: '01812555019' })).status, 201);
+});
+
+test('receiver phone: own key registered on first connect, then every request signed; scrambled TrxIDs; admin reset', async () => {
+  const dev = await call(billing.app, 'POST', '/api/v2/management/billing/sms-devices', admin, { label: 'Nagad phone', wallet: 'nagad', walletNumber: '01722222222' });
+  let token: string = dev.body.token;
+  const phoneKey = generateKeyPairSync('ec', { namedCurve: 'prime256v1' });
+  const spki = phoneKey.publicKey.export({ format: 'der', type: 'spki' }).toString('base64');
+  const signed = (method: string, path: string, raw: string, ts = String(clock), key = phoneKey.privateKey) => ({ 'x-device-token': token, 'x-device-timestamp': ts,
+    'x-device-signature': cryptoSign('sha256', Buffer.from(`${ts}\n${method}\n${path}\n${raw}`), { key, dsaEncoding: 'der' }).toString('base64'), 'content-type': 'application/json' });
+  const ING = '/api/v2/billing/sms/ingest', REC = '/api/v2/billing/sms/recent', KEY = '/api/v2/billing/sms/key';
+  const msg = (trx: string) => JSON.stringify({ sender: 'NAGAD', body: `Money Received. Amount: Tk 299.00 Sender: 01812555019 Ref: x TxnID: ${trx} Balance: Tk 299.00`, batteryPct: 80 });
+  // no key yet: the token alone still works (an older forwarder), but signing without a registered key is refused
+  assert.equal((await call(billing.app, 'GET', REC, undefined, undefined, { 'x-device-token': token })).status, 200);
+  assert.equal((await call(billing.app, 'GET', REC, undefined, undefined, signed('GET', REC, ''))).body.error, 'key_not_registered');
+  // register: the body must be signed by the key it registers
+  const keyBody = JSON.stringify({ publicKey: spki });
+  const other = generateKeyPairSync('ec', { namedCurve: 'prime256v1' });
+  assert.equal((await call(billing.app, 'POST', KEY, undefined, keyBody, signed('POST', KEY, keyBody, String(clock), other.privateKey))).body.error, 'bad_signature', 'proof of holding the key');
+  const rsa = generateKeyPairSync('rsa', { modulusLength: 2048 }).publicKey.export({ format: 'der', type: 'spki' }).toString('base64');
+  assert.equal((await call(billing.app, 'POST', KEY, undefined, JSON.stringify({ publicKey: rsa }), { 'x-device-token': token, 'content-type': 'application/json' })).body.error, 'bad_key');
+  const reg = await call(billing.app, 'POST', KEY, undefined, keyBody, signed('POST', KEY, keyBody));
+  assert.deepEqual([reg.status, reg.body.registered, reg.body.device.wallet], [200, true, 'nagad']);
+  assert.equal((await call(billing.app, 'POST', KEY, undefined, keyBody, signed('POST', KEY, keyBody))).body.registered, true, 'same key again is fine');
+  const otherBody = JSON.stringify({ publicKey: other.publicKey.export({ format: 'der', type: 'spki' }).toString('base64') });
+  const steal = await call(billing.app, 'POST', KEY, undefined, otherBody, signed('POST', KEY, otherBody, String(clock), other.privateKey));
+  assert.deepEqual([steal.status, steal.body.error], [409, 'key_already_registered'], 'a copied token cannot swap in another key');
+  // now the token alone is useless
+  const raw = msg('N7777777');
+  for (const r of [await call(billing.app, 'POST', ING, undefined, raw, { 'x-device-token': token, 'content-type': 'application/json' }),
+    await call(billing.app, 'GET', REC, undefined, undefined, { 'x-device-token': token })]) assert.deepEqual([r.status, r.body.error], [401, 'signature_required']);
+  const ok = await call(billing.app, 'POST', ING, undefined, raw, signed('POST', ING, raw));
+  assert.deepEqual([ok.status, ok.body.accepted, ok.body.trxId], [200, true, 'N7777777']);
+  assert.equal((await call(billing.app, 'POST', ING, undefined, raw, signed('POST', ING, raw))).body.duplicate, true, 'a resend is harmless');
+  const raw2 = msg('N8888888');
+  assert.equal((await call(billing.app, 'POST', ING, undefined, raw2, signed('POST', ING, msg('N9999999')))).body.error, 'bad_signature', 'signature covers the body');
+  assert.equal((await call(billing.app, 'POST', ING, undefined, raw2, signed('POST', REC, raw2))).body.error, 'bad_signature', 'and the route');
+  assert.equal((await call(billing.app, 'POST', ING, undefined, raw2, { ...signed('POST', ING, raw2), 'x-device-signature': 'é'.repeat(96) })).body.error, 'bad_signature', 'not base64');
+  assert.equal((await call(billing.app, 'POST', ING, undefined, raw2, signed('POST', ING, raw2, String(clock - 10 * 60_000)))).body.error, 'stale_request');
+  assert.equal((await call(billing.app, 'POST', ING, undefined, raw2, { ...signed('POST', ING, raw2), 'x-device-token': 'p404sms_not_a_real_device_token' })).status, 401);
+  // recent: tags, not TrxIDs; the phone recomputes the tag for the SMS it holds
+  const recent = await call(billing.app, 'GET', REC, undefined, undefined, signed('GET', REC, ''));
+  assert.equal(recent.status, 200); assert.equal(recent.body.device.wallet, 'nagad'); assert.equal(recent.body.device.keyRegistered, true);
+  assert.match(recent.body.salt, /^[0-9a-f]{32}$/);
+  assert.deepEqual(recent.body.sms.map((x: any) => [x.tag, x.amountPaisa, x.matched]), [[trxTag(recent.body.salt, 'nagad', 'N7777777'), 29900, false]]);
+  const again = await call(billing.app, 'GET', REC, undefined, undefined, signed('GET', REC, ''));
+  assert.notEqual(again.body.sms[0].tag, recent.body.sms[0].tag, 'a fresh salt each time, so tags cannot be lined up across answers');
+  const text = JSON.stringify(recent.body);
+  assert.ok(!text.includes('N7777777') && !text.includes('01812555019'), 'no TrxIDs, payer numbers or payment ids go back to the phone');
+  const devs = (await call(billing.app, 'GET', '/api/v2/management/billing/sms-devices', fin)).body.devices;
+  assert.equal(devs.find((d: any) => d.id === dev.body.id).key_registered, true);
+  // reset: admin only; new token, old token dead, key cleared so the phone registers again
+  assert.equal((await call(billing.app, 'POST', `/api/v2/management/billing/sms-devices/${dev.body.id}/reset-key`, fin)).status, 403);
+  const reset = await call(billing.app, 'POST', `/api/v2/management/billing/sms-devices/${dev.body.id}/reset-key`, admin);
+  assert.equal(reset.status, 200); assert.match(reset.body.token, /^p404sms_/);
+  assert.equal((await call(billing.app, 'GET', REC, undefined, undefined, signed('GET', REC, ''))).status, 401, 'old token stops working');
+  token = reset.body.token;
+  const fresh = generateKeyPairSync('ec', { namedCurve: 'prime256v1' });
+  const freshBody = JSON.stringify({ publicKey: fresh.publicKey.export({ format: 'der', type: 'spki' }).toString('base64') });
+  assert.equal((await call(billing.app, 'POST', KEY, undefined, freshBody, signed('POST', KEY, freshBody, String(clock), fresh.privateKey))).body.registered, true);
+  assert.equal((await call(billing.app, 'GET', REC, undefined, undefined, signed('GET', REC, '', String(clock), fresh.privateKey))).status, 200);
 });
 
 test('cancel: needs confirm, ends paid access now, back to free', async () => {
