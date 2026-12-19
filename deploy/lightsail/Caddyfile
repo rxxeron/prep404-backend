@@ -2,7 +2,12 @@
 # (the domain's A record must point at the server's static IP, and ports 80/443 must be open).
 {$DOMAIN} {
 	encode gzip
-	reverse_proxy gateway:4140
+	handle /grafana* {
+		reverse_proxy grafana:3000
+	}
+	handle {
+		reverse_proxy gateway:4140
+	}
 }
 
 # Read-only database viewer (pgweb) gated by Google OAuth + Prep404 Admin/Super-Admin RBAC.
