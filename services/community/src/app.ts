@@ -230,19 +230,36 @@ export function createCommunity(deps: { db: Db; bus: Bus; verify: Verifier; now?
     });
     return reply.status(201).send(out);
   });
-  const thread = async (id: string) => (await db.query<any>(`SELECT author_type, body, at FROM mentor_messages WHERE request_id = $1 ORDER BY id`, [id])).rows
-    .map((m) => ({ from: m.author_type, body: m.body, at: m.at }));     // mentors are shown as "Mentor", never by name or id
+  const thread = async (id: string) => (await db.query<any>(`SELECT id, author_type, body, at FROM mentor_messages WHERE request_id = $1 ORDER BY id`, [id])).rows
+    .map((m) => ({
+      id: String(m.id),
+      from: m.author_type,
+      authorType: m.author_type,
+      authorName: m.author_type === 'mentor' ? 'Mentor' : 'You',
+      body: m.body,
+      at: m.at,
+      createdAt: m.at,
+    }));     // mentors are shown as "Mentor", never by name or id
+  const mapLearnerRequest = (r: any) => ({
+    ...r,
+    questionId: r.question_id ?? null,
+    rating: r.learner_rating ?? null,
+    createdAt: r.created_at,
+    updatedAt: r.updated_at ?? r.created_at,
+  });
   app.get('/api/v2/mentor/requests', async (req) => {
     const me = user(req);
     const { rows } = await db.query(`SELECT id, subject, status, question_id, language, learner_rating, created_at, updated_at FROM mentor_requests
       WHERE learner_id = $1 ORDER BY updated_at DESC LIMIT 50`, [me.userId]);
-    return { items: rows };
+    const items = rows.map(mapLearnerRequest);
+    return { items, requests: items };
   });
   app.get('/api/v2/mentor/requests/:id', async (req) => {
     const me = user(req); const { id } = z.object({ id: z.string().uuid() }).parse(req.params);
-    const { rows: [r] } = await db.query<any>(`SELECT id, subject, status, question_id, language, learner_rating, created_at FROM mentor_requests WHERE id = $1 AND learner_id = $2`, [id, me.userId]);
+    const { rows: [r] } = await db.query<any>(`SELECT id, subject, status, question_id, language, learner_rating, created_at, updated_at FROM mentor_requests WHERE id = $1 AND learner_id = $2`, [id, me.userId]);
     if (!r) throw notFound('request');
-    return { ...r, messages: await thread(id) };
+    const mapped = mapLearnerRequest(r);
+    return { ...mapped, request: mapped, messages: await thread(id) };
   });
   app.post('/api/v2/mentor/requests/:id/messages', async (req, reply) => {
     const me = user(req); const { id } = z.object({ id: z.string().uuid() }).parse(req.params);
