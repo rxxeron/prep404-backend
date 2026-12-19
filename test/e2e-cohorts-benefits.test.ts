@@ -133,6 +133,7 @@ test('batches, plans registration windows, cohorts self-enrollment, staff benefi
     planCode: 'eng_sprint_27',
     provider: 'manual',
     wallet: 'bkash',
+    phone: '01812555019',
   });
   assert.equal(earlyCheckout.status, 409);
 

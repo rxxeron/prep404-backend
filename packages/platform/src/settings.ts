@@ -28,6 +28,10 @@ export const SettingDefs = {
   'teaching.max_classes_per_teacher': z.number().int().min(1).max(200),
   'teaching.max_open_assignments': z.number().int().min(1).max(200),
   'billing.checkout_abandon_min': z.number().int().min(5).max(1440),
+  /** minutes a manual bKash / Nagad checkout waits for the money; an SMS after that goes to finance, not straight through */
+  'billing.manual_checkout_expiry_min': z.number().int().min(10).max(1440),
+  /** a manual checkout asks for the price minus 1 to this many taka, different from other open checkouts, so the SMS amount pins it */
+  'billing.manual_amount_offset_max_taka': z.number().int().min(1).max(50),
 } as const;
 export type SettingKey = keyof typeof SettingDefs;
 export type SettingValue<K extends SettingKey> = z.infer<(typeof SettingDefs)[K]>;
