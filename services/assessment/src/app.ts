@@ -261,26 +261,27 @@ export function createAssessment(deps: { db: Db; kv: KV; bus: Bus; verify: Verif
     // exam settings and the paper come from memory: the database sees only the attempt's own small writes
     const ex = await papers.exam(examId);
     if (!ex || ex.status === 'cancelled') throw notFound('exam');
+    const resolvedExamId = ex.exam_id as string;
     const sections = ex.dynamic_sections ? (typeof ex.dynamic_sections === 'string' ? JSON.parse(ex.dynamic_sections) : ex.dynamic_sections) as { subjectCode: string; count: number }[] : null;
     const drawn = sections ? await drawPaper(sections) : null;
     // the paper is resolved before the attempt commits, so a failed load never uses up an attempt
-    const items = drawn ? (await papers.versionsOf(drawn)).map((v, i) => publicItem(v, i + 1)) : (await papers.fixed(examId, ex.version)).items;
+    const items = drawn ? (await papers.versionsOf(drawn)).map((v, i) => publicItem(v, i + 1)) : (await papers.fixed(resolvedExamId, ex.version)).items;
     let out: { attemptId: string; replay: boolean; deadline?: Date; ranked?: boolean };
     try { out = await db.tx(async (q) => {
       const again = await replayOf(q); if (again) return { attemptId: again, replay: true };
       if (t < new Date(ex.opens_at) || t >= new Date(ex.closes_at)) throw new AppError(409, 'exam_not_open', 'exam is not open');
       // one start at a time per learner and exam, so the attempt count can't be passed by two parallel starts
-      await q.query(`SELECT pg_advisory_xact_lock(hashtext($1))`, [`attempt:${me.userId}:${examId}`]);
-      const { rows: prior } = await q.query<any>(`SELECT is_ranked FROM attempt_guards WHERE user_id = $1 AND exam_id = $2`, [me.userId, examId]);
+      await q.query(`SELECT pg_advisory_xact_lock(hashtext($1))`, [`attempt:${me.userId}:${resolvedExamId}`]);
+      const { rows: prior } = await q.query<any>(`SELECT is_ranked FROM attempt_guards WHERE user_id = $1 AND exam_id = $2`, [me.userId, resolvedExamId]);
       if (prior.length >= ex.max_attempts) throw conflict('attempt_limit', 'no attempts left for this exam');
       // guests take every exam, but unranked: no leaderboard entry until they make an account
       const ranked = ex.is_ranked && !me.isGuest && !prior.some((p) => p.is_ranked);
       const id = randomUUID();
       // deadline: the smaller of duration and the exam window
       const deadline = new Date(Math.min(t.getTime() + ex.duration_sec * 1000, new Date(ex.closes_at).getTime()));
-      await q.query(`INSERT INTO attempt_guards VALUES ($1, $2, $3, $4, $5, $6)`, [id, examId, me.userId, t, ranked, idem ?? null]);
+      await q.query(`INSERT INTO attempt_guards VALUES ($1, $2, $3, $4, $5, $6)`, [id, resolvedExamId, me.userId, t, ranked, idem ?? null]);
       await q.query(`INSERT INTO attempts (id, exam_id, exam_version, user_id, is_ranked, started_at, deadline_at) VALUES ($1,$2,$3,$4,$5,$6,$7)`,
-        [id, examId, ex.version, me.userId, ranked, t, deadline]);
+        [id, resolvedExamId, ex.version, me.userId, ranked, t, deadline]);
       if (drawn) await q.query(`INSERT INTO attempt_papers SELECT $1, $2, p, qid, v FROM unnest($3::int[], $4::uuid[], $5::int[]) AS x(p, qid, v)`,
         [id, t, drawn.map((_, i) => i + 1), drawn.map((r) => r.questionId), drawn.map((r) => r.version)]);
       // No per-start read of the exam row: thousands of starts share it. A cancellation drops the cached settings, so
@@ -294,7 +295,7 @@ export function createAssessment(deps: { db: Db; kv: KV; bus: Bus; verify: Verif
       throw err;
     }
     if (out.replay) return reply.status(200).send(await loadPaper(out.attemptId, me.userId));
-    return reply.status(201).send({ attemptId: out.attemptId, examId, status: 'in_progress', isRanked: out.ranked, deadlineAt: out.deadline,
+    return reply.status(201).send({ attemptId: out.attemptId, examId: resolvedExamId, status: 'in_progress', isRanked: out.ranked, deadlineAt: out.deadline,
       items: learnerItems(items), saved: null });
   });
 
