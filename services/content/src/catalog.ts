@@ -10,7 +10,7 @@ import { requirePermission, notFound, AppError } from '../../../packages/platfor
 import { CatalogChanged, Topics } from '../../../packages/platform/src/contracts.ts';
 
 const CATALOG_ROLES = ['content_lead', 'admin', 'super_admin'] as const;
-const OFFICIAL = /^https:\/\/([a-z0-9-]+\.)+(edu|edu\.bd|ac\.bd)(:\d+)?(\/|$)/i;   // the host must be official, not just contain it
+const OFFICIAL = /^https:\/\/([a-z0-9-]+\.)+(edu|edu\.bd|ac\.bd|gov\.bd)(:\d+)?(\/|$)/i;   // the host must be official, not just contain it
 const day = z.string().regex(/^\d{4}-\d{2}-\d{2}$/);
 
 /** Sends the institution's full, current unit list. Consumers replace what they hold for it. */
