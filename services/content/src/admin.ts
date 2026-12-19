@@ -126,14 +126,16 @@ export function contentAdmin(app: FastifyInstance, deps: { db: Db }) {
   // ---------- catalog management: everything, including inactive rows ----------
   app.get('/api/v2/management/catalog/institutions', async (req) => {
     requirePermission(req, ['blueprints', 'exams'], ...CATALOG_ROLES);
-    const { rows } = await db.query(`SELECT i.id, i.code, i.name, i.kind, i.website, i.admission_url, i.campus, i.logo_url, i.is_active, i.updated_at,
+    const { rows } = await db.query(`SELECT i.id, i.code, i.name, i.kind, i.website, i.admission_url, i.campus, i.logo_url,
+        i.exam_format_type, i.exam_pattern_summary, i.is_active, i.updated_at,
         coalesce((SELECT json_agg(json_build_object('id', u.id, 'code', u.code, 'name', u.name, 'examFormat', u.exam_format, 'examDate', u.exam_date,
           'examDateSource', u.exam_date_source, 'isActive', u.is_active) ORDER BY u.code) FROM admission_units u WHERE u.institution_id = i.id), '[]') units,
         coalesce((SELECT json_agg(json_build_object('id', p.id, 'slug', p.slug, 'name', p.name, 'degree', p.degree, 'track', p.track,
-          'durationYears', p.duration_years, 'totalCredits', p.total_credits, 'isActive', p.is_active) ORDER BY p.name) FROM programs p WHERE p.institution_id = i.id), '[]') programs,
+          'academicUnitId', p.academic_unit_id, 'durationYears', p.duration_years, 'totalCredits', p.total_credits, 'isActive', p.is_active) ORDER BY p.name) FROM programs p WHERE p.institution_id = i.id), '[]') programs,
         coalesce((SELECT json_agg(json_build_object('id', c.id, 'label', c.label, 'semester', c.semester, 'applicationsOpen', c.applications_open, 'applicationsClose', c.applications_close,
           'examDate', c.exam_date, 'applicationFeePaisa', c.application_fee_paisa, 'sourceUrl', c.source_url, 'requirements', c.requirements, 'questionTypes', c.question_types) ORDER BY c.label)
-          FROM admission_cycles c WHERE c.institution_id = i.id), '[]') cycles
+          FROM admission_cycles c WHERE c.institution_id = i.id), '[]') cycles,
+        (SELECT count(*)::int FROM blueprints b JOIN admission_units u ON u.id = b.unit_id WHERE u.institution_id = i.id AND b.is_active) AS pattern_count
       FROM institutions i ORDER BY i.name`);
     return { institutions: rows };
   });
