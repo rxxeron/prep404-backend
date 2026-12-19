@@ -3,6 +3,7 @@ import Fastify, { type FastifyInstance, type FastifyRequest } from 'fastify';
 import { createRemoteJWKSet, jwtVerify, type JWTPayload } from 'jose';
 import { ZodError, type ZodTypeAny, type z } from 'zod';
 import { randomUUID } from 'node:crypto';
+import { initSentry, captureUnhandled } from './sentry.ts';
 
 export class AppError extends Error {
   constructor(public status: number, public code: string, message: string, public headers: Record<string, string> = {}) { super(message); }
@@ -129,6 +130,7 @@ export const redactUrl = (url: string) => url.replace(SECRET_QUERY, '$1[redacted
 declare module 'fastify' { interface FastifyRequest { principal?: Principal } }
 
 export function buildApp(service: string, verify: Verifier): FastifyInstance {
+  initSentry(service);
   const app = Fastify({
     logger: { level: process.env.LOG_LEVEL ?? 'info', redact: ['req.headers.authorization'],
       serializers: { req: (req: any) => ({ method: req.method, url: redactUrl(req.url ?? ''), hostname: req.hostname, remoteAddress: req.ip, remotePort: req.socket?.remotePort }) } },
@@ -167,6 +169,7 @@ export function buildApp(service: string, verify: Verifier): FastifyInstance {
     if (typeof err.statusCode === 'number' && err.statusCode >= 400 && err.statusCode < 500)
       return reply.status(err.statusCode).send({ error: err.code ? String(err.code).toLowerCase() : 'bad_request', message: err.message });
     req.log.error({ err }, 'unhandled');
+    captureUnhandled(err, { service, requestId: req.id, path: safePath, userId: req.principal?.userId });
     return reply.status(500).send({ error: 'internal', requestId: req.id });
   });
   app.get('/health', async () => ({ service, ok: true }));
