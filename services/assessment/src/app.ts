@@ -233,7 +233,7 @@ export function createAssessment(deps: { db: Db; kv: KV; bus: Bus; verify: Verif
           AND ($3::text IS NULL OR p.institution_code = $3)
           AND ($5::text IS NULL OR p.category_slug = $5)
         ORDER BY p.closes_at DESC LIMIT 100`, [t, new Date(t.getTime() - f.days * DAY), inst, me, cat]);
-      return { view: f.view, exams: rows.map(({ my_attempt_id, my_status, my_score, ...e }: any) =>
+      return { success: true, view: f.view, exams: rows.map(({ my_attempt_id, my_status, my_score, ...e }: any) =>
         ({ ...mapExam(e), mine: my_attempt_id ? { attemptId: my_attempt_id, status: my_status, score: my_score === null ? null : Number(my_score) } : null })) };
     }
     const [from, to] = f.view === 'today' ? [dayStart, new Date(dayStart.getTime() + DAY)] : [t, new Date(t.getTime() + f.upcomingHours * 3_600_000)];
@@ -243,7 +243,7 @@ export function createAssessment(deps: { db: Db; kv: KV; bus: Bus; verify: Verif
          AND ($4::text IS NULL OR p.institution_code = $4)
          AND ($5::text IS NULL OR p.category_slug = $5)
        ORDER BY p.closes_at LIMIT 100`, [t, from, to, inst, cat]);
-    return { view: f.view, exams: rows.map(mapExam) };
+    return { success: true, view: f.view, exams: rows.map(mapExam) };
   };
   app.get('/api/v2/exams/feed', handleExamFeed);
   app.get('/api/v2/exams', handleExamFeed);
@@ -457,16 +457,23 @@ export function createAssessment(deps: { db: Db; kv: KV; bus: Bus; verify: Verif
     const { limit } = z.object({ limit: z.coerce.number().int().min(1).max(100).default(25) }).parse(req.query);
     reply.header('cache-control', 'public, max-age=15, stale-while-revalidate=45');
     if (overall && overall.limit >= limit && Date.now() - overall.at < 60_000) return { ...(overall.body as any), entries: (overall.body as any).entries.slice(0, limit) };
-    const { rows } = await db.query<any>(`SELECT user_id, count(DISTINCT exam_id)::int exams, round(avg(score), 1) avg_score, round(sum(score), 1) total_score,
+    let { rows } = await db.query<any>(`SELECT user_id, count(DISTINCT exam_id)::int exams, round(avg(score), 1) avg_score, round(sum(score), 1) total_score,
         round(coalesce(sum(correct_count) * 100.0 / nullif(sum(correct_count + wrong_count), 0), 0), 1) accuracy,
         round(sum(score) * 1.5 + avg(score) * 5 + count(DISTINCT exam_id) * 20)::int prep_rating
       FROM attempts WHERE is_ranked AND status = 'graded' GROUP BY user_id
       ORDER BY prep_rating DESC, avg_score DESC, total_score DESC LIMIT $1`, [Math.max(limit, 25)]);
+    if (!rows.length) {
+      ({ rows } = await db.query<any>(`SELECT user_id, count(*)::int exams, round(avg(correct_count), 1) avg_score, round(sum(correct_count), 1) total_score,
+          round(coalesce(sum(correct_count) * 100.0 / nullif(sum(correct_count + wrong_count), 0), 0), 1) accuracy,
+          round(sum(correct_count) * 1.5 + avg(correct_count) * 5 + count(*) * 10)::int prep_rating
+        FROM practice_sessions WHERE status = 'graded' GROUP BY user_id
+        ORDER BY prep_rating DESC, avg_score DESC, total_score DESC LIMIT $1`, [Math.max(limit, 25)]));
+    }
     const entries = await named(rows.map((r, i) => ({ rank: i + 1, userId: r.user_id, exams: r.exams, avgScore: Number(r.avg_score),
-      totalScore: Number(r.total_score), accuracyPct: Number(r.accuracy), prepRating: r.prep_rating })));
-    const body = { generatedAt: new Date().toISOString(), entries };
+      totalScore: Number(r.total_score), score: Number(r.total_score), accuracyPct: Number(r.accuracy), prepRating: r.prep_rating, prep_rating: r.prep_rating })));
+    const body = { generatedAt: new Date().toISOString(), entries, rankings: entries };
     overall = { at: Date.now(), limit: Math.max(limit, 25), body };
-    return { ...body, entries: entries.slice(0, limit) };
+    return { ...body, entries: entries.slice(0, limit), rankings: entries.slice(0, limit) };
   });
 
   app.post('/api/v2/question-reports', async (req, reply) => {

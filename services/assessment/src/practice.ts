@@ -226,26 +226,132 @@ export function practice(app: FastifyInstance, deps: { db: Db; now: () => Date }
     }) };
   });
 
-  /** Learner question browse (v1 GET /questions): approved bank, no key, nothing from an exam that has not closed. */
+  const SUBJECT_ID_TO_CODE: Record<string, string> = {
+    '1': 'english',
+    '2': 'general_mathematics',
+    '3': 'higher_mathematics',
+    '4': 'physics',
+    '5': 'chemistry',
+    '6': 'biology',
+    '7': 'analytical',
+    '8': 'bangla',
+    '9': 'ict',
+    '10': 'gk',
+    '91': 'gk',
+  };
+
+  const normalizeSubjectCodes = (raw?: string): string[] | null => {
+    const v = raw?.trim().toLowerCase();
+    if (!v || v === 'all' || v === 'any') return null;
+    if (SUBJECT_ID_TO_CODE[v]) return [SUBJECT_ID_TO_CODE[v]];
+    if (v.includes('higher') && v.includes('math')) return ['higher_mathematics'];
+    if (v.includes('general') && v.includes('math')) return ['general_mathematics'];
+    if (v === 'math' || v === 'mathematics') return ['higher_mathematics', 'general_mathematics'];
+    if (v.includes('phys')) return ['physics'];
+    if (v.includes('chem')) return ['chemistry'];
+    if (v.includes('bio')) return ['biology'];
+    if (v.includes('eng')) return ['english'];
+    if (v.includes('bangla') || v.includes('bengali')) return ['bangla'];
+    if (v.includes('analyt') || v.includes('reason') || v.includes('iq')) return ['analytical'];
+    if (v === 'ict' || v.includes('information')) return ['ict'];
+    if (v === 'gk' || v.includes('general_knowledge') || v.includes('knowledge')) return ['gk'];
+    return [v];
+  };
+
+  const UNI_SUBJECTS: Record<string, string[]> = {
+    BUET: ['physics', 'chemistry', 'higher_mathematics'],
+    CKRUET: ['physics', 'chemistry', 'higher_mathematics'],
+    RUET: ['physics', 'chemistry', 'higher_mathematics'],
+    KUET: ['physics', 'chemistry', 'higher_mathematics'],
+    CUET: ['physics', 'chemistry', 'higher_mathematics'],
+    AUST: ['physics', 'chemistry', 'higher_mathematics', 'english'],
+    MEDICAL: ['biology', 'chemistry', 'physics', 'english', 'gk'],
+    MBBS: ['biology', 'chemistry', 'physics', 'english', 'gk'],
+    DU: ['physics', 'chemistry', 'higher_mathematics', 'biology', 'english', 'bangla'],
+    DU_KA: ['physics', 'chemistry', 'higher_mathematics', 'biology', 'english', 'bangla'],
+    DU_KHA: ['english', 'bangla', 'gk', 'analytical'],
+    DU_GA: ['english', 'bangla', 'general_mathematics', 'analytical', 'gk'],
+    GST: ['physics', 'chemistry', 'higher_mathematics', 'biology', 'english', 'bangla'],
+    NSU: ['english', 'general_mathematics', 'higher_mathematics', 'analytical'],
+    BRACU: ['english', 'general_mathematics', 'higher_mathematics', 'physics', 'analytical'],
+    EWU: ['english', 'general_mathematics', 'higher_mathematics', 'analytical'],
+    IUB: ['english', 'general_mathematics', 'higher_mathematics', 'analytical'],
+    AIUB: ['english', 'general_mathematics', 'higher_mathematics', 'physics', 'ict'],
+    UIU: ['english', 'general_mathematics', 'higher_mathematics', 'physics', 'ict'],
+    BUP: ['english', 'general_mathematics', 'analytical', 'gk'],
+  };
+
+  const universitySubjects = (raw?: string): string[] | null => {
+    const key = raw?.trim().toUpperCase().replace(/[^A-Z0-9_]/g, '');
+    if (!key || key === 'ALL') return null;
+    if (UNI_SUBJECTS[key]) return UNI_SUBJECTS[key];
+    for (const [k, list] of Object.entries(UNI_SUBJECTS)) {
+      if (key.startsWith(k) || k.startsWith(key)) return list;
+    }
+    return null;
+  };
+
+  /** Learner question browse (v1 GET /questions): approved bank, nothing from an exam that has not closed. */
   app.get('/api/v2/questions', async (req) => {
     user(req);
-    const f = z.object({ topicId: z.coerce.number().int().positive().optional(),
-      topicIds: z.string().regex(/^\d+(,\d+){0,49}$/).transform((s) => s.split(',').map(Number)).optional(),
-      subjectCode: z.string().trim().min(1).max(40).optional(),
-      difficulty: z.enum(['easy', 'medium', 'hard']).optional(), q: z.string().trim().min(2).max(80).optional(),
-      after: z.string().uuid().optional(), limit: z.coerce.number().int().min(1).max(100).default(20) }).parse(req.query);
-    const topics = f.topicIds ?? (f.topicId ? [f.topicId] : null);
-    const like = f.q ? `%${f.q.replace(/[\\%_]/g, (c) => '\\' + c)}%` : null;
+    const raw = (req.query ?? {}) as Record<string, unknown>;
+    const cleanStr = (v: unknown) => (typeof v === 'string' && v.trim().length > 0 ? v.trim() : undefined);
+    const rawTopicId = cleanStr(raw.topicId);
+    const parsedTopicId = rawTopicId && /^\d+$/.test(rawTopicId) && Number(rawTopicId) > 0 ? Number(rawTopicId) : undefined;
+    const rawTopicIds = cleanStr(raw.topicIds);
+    const parsedTopicIds = rawTopicIds && /^\d+(,\d+){0,49}$/.test(rawTopicIds) ? rawTopicIds.split(',').map(Number) : undefined;
+    const rawDiff = cleanStr(raw.difficulty)?.toLowerCase();
+    const difficulty = rawDiff === 'easy' || rawDiff === 'medium' || rawDiff === 'hard' ? rawDiff : null;
+    const rawQ = cleanStr(raw.q);
+    if (rawQ !== undefined && rawQ.length < 2) {
+      throw new AppError(400, 'invalid_request', 'search query q must be at least 2 characters');
+    }
+    const searchQ = rawQ ? rawQ.slice(0, 80) : undefined;
+    const rawAfter = cleanStr(raw.after);
+    const after = rawAfter && /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(rawAfter) ? rawAfter : null;
+    const rawLimit = Number(raw.limit ?? 20);
+    const limit = Number.isFinite(rawLimit) ? Math.max(1, Math.min(100, Math.trunc(rawLimit))) : 20;
+
+    const subjectCodes =
+      normalizeSubjectCodes(cleanStr(raw.subjectCode) ?? cleanStr(raw.subject) ?? cleanStr(raw.subjectId))
+      ?? universitySubjects(cleanStr(raw.targetUni) ?? cleanStr(raw.university) ?? cleanStr(raw.institutionCode));
+
+    const topics = parsedTopicIds ?? (parsedTopicId ? [parsedTopicId] : null);
+    const like = searchQ ? `%${searchQ.replace(/[\\%_]/g, (c) => '\\' + c)}%` : null;
     const { rows } = await db.query<any>(`SELECT question_id, topic_id, subject_code, difficulty, passage_id, stem, options, cardinality(hints) hint_levels
       FROM question_versions b WHERE is_current AND ${NOT_RESERVED}
         AND ($2::int[] IS NULL OR topic_id = ANY($2)) AND ($3::text IS NULL OR difficulty = $3)
         AND ($4::text IS NULL OR stem ILIKE $4) AND ($5::uuid IS NULL OR question_id > $5)
-        AND ($7::text IS NULL OR subject_code = $7)
-      ORDER BY question_id LIMIT $6`, [deps.now(), topics, f.difficulty ?? null, like, f.after ?? null, f.limit + 1, f.subjectCode ?? null]);
-    const page = rows.slice(0, f.limit);
-    const items = page.map((r) => ({ id: r.question_id, questionId: r.question_id, topicId: r.topic_id, subjectCode: r.subject_code, difficulty: r.difficulty, passageId: r.passage_id,
-      stem: r.stem, options: typeof r.options === 'string' ? JSON.parse(r.options) : r.options, hintLevels: r.hint_levels ?? 0 }));
-    return { items, questions: items, next: rows.length > f.limit ? page.at(-1).question_id : null };
+        AND ($7::text[] IS NULL OR subject_code = ANY($7))
+      ORDER BY question_id LIMIT $6`, [deps.now(), topics, difficulty, like, after, limit + 1, subjectCodes]);
+    const page = rows.slice(0, limit);
+    const items = page.map((r) => {
+      const parsedOpts: any[] = typeof r.options === 'string' ? JSON.parse(r.options) : (Array.isArray(r.options) ? r.options : []);
+      const enrichedOpts = parsedOpts.map((o: any, idx: number) => {
+        const pos = Number(o?.position ?? idx + 1);
+        const letter = pos >= 1 && pos <= 26 ? String.fromCharCode(64 + pos) : String(pos);
+        const text = String(o?.body ?? o?.text ?? '');
+        return { ...o, position: pos, body: text, id: letter, key_original: letter, text };
+      });
+      return {
+        id: r.question_id,
+        questionId: r.question_id,
+        topicId: r.topic_id,
+        subjectCode: r.subject_code,
+        subject: r.subject_code,
+        subjectName: r.subject_code,
+        subjectId: r.subject_code,
+        difficulty: r.difficulty,
+        passageId: r.passage_id,
+        stem: r.stem,
+        stem_primary: r.stem,
+        text: r.stem,
+        question_text: r.stem,
+        options: enrichedOpts,
+        hintLevels: r.hint_levels ?? 0,
+      };
+    });
+    return { items, questions: items, next: rows.length > limit ? page.at(-1).question_id : null };
   });
 
   app.get('/api/v2/me/question-reports', async (req) => {
