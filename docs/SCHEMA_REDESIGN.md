@@ -58,8 +58,9 @@ Payments and logs are kept for future audits, so nothing in them is ever destroy
 - The SMS balance chain already works this way.
 
 **Account deletion and audits don't conflict.**
-- Names, emails and phone numbers live only in `identity`, and deleting an account erases them there.
-- Payments, logs and archives store only the `user_id`. They stay complete for audits but no longer identify the person.
+- Names, emails and profile phone numbers live in `identity`, and deleting an account erases them there.
+- Payment records are never deleted. Payments, logs and archives are keyed by `user_id` and stay complete for audits.
+- A manual bKash/Nagad payment also keeps the payer's wallet number (`billing.payments.payer_phone`) as proof of who paid. It stays on the payment, in `payment_events` and in archives after the account is deleted.
 - Raw SMS and webhook payloads can hold a phone number, so they are kept as received for the payment audit and are readable only through the billing role.
 
 **Retention periods are your decision.** Tax and VAT rules set how long financial records must be kept, so confirm the periods with your accountant. Until then, the design defaults to keeping everything: archives never expire unless you set a period.
