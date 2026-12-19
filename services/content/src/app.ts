@@ -9,6 +9,7 @@ import { ExamPublished, QuestionApproved, QuestionWithdrawn, BlueprintPublished,
 import { catalog } from './catalog.ts';
 import { contentAdmin } from './admin.ts';
 import { schedules } from './schedules.ts';
+import { questionSets } from './question-sets.ts';
 
 const QuestionIn = z.object({
   stem: z.string().min(1).max(10_000), explanation: z.string().max(20_000).nullish(),
@@ -483,6 +484,8 @@ export function createContent(deps: { db: Db; verify: Verifier; now?: () => Date
     });
   });
 
-  const sched = schedules(app, { db, publish: publishExam, now: deps.now ?? (() => new Date()) });
+  const nowFn = deps.now ?? (() => new Date());
+  const sched = schedules(app, { db, publish: publishExam, now: nowFn });
+  questionSets(app, { db, now: nowFn });
   return { app, generateSchedules: sched.generateAll };
 }
