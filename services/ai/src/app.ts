@@ -21,6 +21,8 @@ export interface LlmContext {
   socraticHintOnly?: boolean;
   turnCount?: number;
   subject?: string;
+  maxTokens?: number;
+  temperature?: number;
 }
 export interface Completion {
   text: string;
@@ -35,9 +37,9 @@ export interface Completion {
 export type Llm = (node: { id: string; baseUrl: string }, turns: ChatTurn[], signal: AbortSignal, ctx?: LlmContext) => Promise<Completion>;
 
 /** Ollama-compatible /api/chat client (the lab-PC fleet). */
-export const ollamaLlm = (model: string): Llm => async (node, turns, signal) => {
+export const ollamaLlm = (model: string): Llm => async (node, turns, signal, ctx) => {
   const r = await fetch(new URL('/api/chat', node.baseUrl), { method: 'POST', signal, headers: { 'content-type': 'application/json' },
-    body: JSON.stringify({ model, messages: turns, stream: false, options: { temperature: 0.3 } }) });
+    body: JSON.stringify({ model, messages: turns, stream: false, options: { temperature: ctx?.temperature ?? 0.3, ...(ctx?.maxTokens ? { num_predict: ctx.maxTokens } : {}) } }) });
   if (!r.ok) throw new Error(`node ${node.id} returned ${r.status}`);
   const j: any = await r.json();
   return { text: String(j.message?.content ?? ''), model, inputTokens: j.prompt_eval_count, outputTokens: j.eval_count };
@@ -54,7 +56,8 @@ export const modalLlm = (opts: { baseUrl: string; token?: string; model?: string
     body: JSON.stringify({
       model: opts.model ?? 'prep404-auto',
       messages: turns,
-      temperature: 0.3,
+      temperature: ctx?.temperature ?? 0.3,
+      ...(ctx?.maxTokens ? { max_tokens: ctx.maxTokens } : {}),
       persona: ctx?.persona ?? 'tutor',
       subject: ctx?.subject ?? '',
       socratic_hint_only: ctx?.socraticHintOnly ?? (ctx?.persona === 'tutor'),
@@ -680,7 +683,13 @@ export function createAi(deps: { db: Db; bus: Bus; verify: Verifier; llm: Llm; m
       ...b.options.map((opt, idx) => `${idx} (${String.fromCharCode(65 + idx)}). ${opt}`),
     ].join('\n');
 
-    const out = await complete([{ role: 'user', content: prompt }], { persona: 'generate_variants', socraticHintOnly: false, subject: b.subjectName });
+    const out = await complete([{ role: 'user', content: prompt }], {
+      persona: 'generate_variants',
+      socraticHintOnly: false,
+      subject: b.subjectName,
+      maxTokens: 160,
+      temperature: 0.05,
+    });
     const raw = parseJsonBlock(out.text) ?? {};
     const derivedIndex = Number.isInteger(raw.derivedIndex) && raw.derivedIndex >= 0 && raw.derivedIndex <= 3 ? Number(raw.derivedIndex) : null;
     const confidence = typeof raw.confidence === 'number' ? Math.max(0, Math.min(1, raw.confidence)) : 0.5;
@@ -719,30 +728,38 @@ export function createAi(deps: { db: Db; bus: Bus; verify: Verifier; llm: Llm; m
 
     const prompt = b.mode === 'draft'
       ? [
-          'You are assisting a human Prep404 mentor. Write a warm, accurate Socratic reply in the same language as the learner (Bangla or English) with LaTeX ($...$) for formulas.',
+          'You are assisting a human Prep404 mentor. Write a concise, warm, accurate Socratic reply (3-5 sentences max) in the same language as the learner (Bangla or English) with LaTeX ($...$) for formulas.',
           ...(b.questionContext ? [`Question context: ${b.questionContext}`] : []),
           `Learner doubt: ${b.learnerQuestion}`,
         ].join('\n')
       : [
-          'You are cross-checking a human mentor reply for technical accuracy, LaTeX validity, and clarity before it is sent to a Bangladeshi admission student.',
-          'Reply with JSON only: {"approved":true,"issues":[],"improvedReply":"..."}',
+          'Cross-check this mentor reply for technical accuracy, LaTeX validity, and clarity. Be brief.',
+          'Reply with compact JSON only: {"approved":true,"issues":[],"improvedReply":""}. Leave improvedReply as "" if approved is true. Max 3 short issues.',
           ...(b.questionContext ? [`Question context: ${b.questionContext}`] : []),
           `Learner doubt: ${b.learnerQuestion}`,
           `Mentor draft reply: ${b.mentorDraftReply}`,
         ].join('\n');
 
-    const out = await complete([{ role: 'user', content: prompt }], { persona: 'tutor', socraticHintOnly: false, subject: b.subjectName });
+    const out = await complete([{ role: 'user', content: prompt }], {
+      persona: 'tutor',
+      socraticHintOnly: false,
+      subject: b.subjectName,
+      maxTokens: b.mode === 'verify' ? 200 : 260,
+      temperature: b.mode === 'verify' ? 0.05 : 0.25,
+    });
     await db.tx((q) => audit(q, 'ai', actorUserId, `ai.mentor_assist.${b.mode}`, 'mentor_reply', null, { after: { mode: b.mode, model: out.model } }));
 
     if (b.mode === 'draft') {
       return { mode: 'draft', suggestedReply: out.text, model: out.model };
     }
     const raw = parseJsonBlock(out.text) ?? {};
+    const approved = typeof raw.approved === 'boolean' ? raw.approved : true;
+    const rawImproved = typeof raw.improvedReply === 'string' ? raw.improvedReply.trim() : '';
     return {
       mode: 'verify',
-      approved: typeof raw.approved === 'boolean' ? raw.approved : true,
-      issues: Array.isArray(raw.issues) ? raw.issues.map((x: unknown) => String(x)) : [],
-      improvedReply: String(raw.improvedReply ?? b.mentorDraftReply),
+      approved,
+      issues: Array.isArray(raw.issues) ? raw.issues.map((x: unknown) => String(x)).slice(0, 5) : [],
+      improvedReply: rawImproved || (approved ? '' : String(b.mentorDraftReply ?? '')),
       model: out.model,
     };
   };
