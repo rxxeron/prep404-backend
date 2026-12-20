@@ -512,7 +512,7 @@ export function createAssessment(deps: { db: Db; kv: KV; bus: Bus; verify: Verif
         round(coalesce(sum(correct_count) * 100.0 / nullif(sum(correct_count + wrong_count), 0), 0), 1) accuracy,
         round(sum(score) * 1.5 + avg(score) * 5 + count(DISTINCT exam_id) * 20)::int prep_rating
       FROM attempts WHERE is_ranked AND status = 'graded' GROUP BY user_id
-      ORDER BY prep_rating DESC, avg_score DESC, total_score DESC LIMIT $1`, [Math.max(limit, 25)]);
+      ORDER BY total_score DESC, accuracy DESC, prep_rating DESC LIMIT $1`, [Math.max(limit, 25)]);
     if (!rows.length) {
       ({ rows } = await db.query<any>(`SELECT user_id, count(*)::int exams, round(avg(correct_count), 1) avg_score, round(sum(correct_count), 1) total_score,
           round(coalesce(sum(correct_count) * 100.0 / nullif(sum(correct_count + wrong_count), 0), 0), 1) accuracy,
