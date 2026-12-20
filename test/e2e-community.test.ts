@@ -100,6 +100,10 @@ test('mentors: contact details refused, limit of 3 open, claim, reply redacted, 
   assert.equal((await call(community.app, 'GET', '/api/v2/management/mentor/requests', tok[0])).status, 403);
   const q = await call(community.app, 'GET', '/api/v2/management/mentor/requests?status=open', mentor);
   assert.equal(q.body.stats.open, 3); assert.ok(!JSON.stringify(q.body.items).includes(U[1]), 'mentors do not see the learner id');
+  // the learner, given a mentor role, still can't handle their own question
+  const self = await token(U[1], 'reviewer');
+  for (const [step, payload] of [['claim', undefined], ['reply', { body: 'answering myself' }], ['close', undefined]] as const)
+    assert.deepEqual([step, (await call(community.app, 'POST', `/api/v2/management/mentor/requests/${reqId}/${step}`, self, payload)).body.error], [step, 'own_request']);
   assert.equal((await call(community.app, 'POST', `/api/v2/management/mentor/requests/${reqId}/claim`, mentor)).body.status, 'claimed');
   assert.equal((await call(community.app, 'POST', `/api/v2/management/mentor/requests/${reqId}/claim`, mentor2)).status, 409);
   assert.equal((await call(community.app, 'POST', `/api/v2/management/mentor/requests/${reqId}/reply`, mentor2, { body: 'mine now' })).body.error, 'not_yours');
@@ -115,6 +119,8 @@ test('mentors: contact details refused, limit of 3 open, claim, reply redacted, 
   assert.equal((await lite.query<any>(`SELECT learner_comment FROM community.mentor_requests WHERE id = $1`, [reqId])).rows[0].learner_comment, 'great, email [contact removed]');
   assert.equal((await call(community.app, 'POST', `/api/v2/mentor/requests/${reqId}/messages`, tok[1], { body: 'one more' })).status, 404, 'closed');
   assert.equal((await call(community.app, 'GET', '/api/v2/management/mentor/requests', mentor)).body.stats.avg_rating, 5);
+  assert.equal((await call(community.app, 'GET', '/api/v2/management/mentor/requests', mentor)).body.stats.my_replies, 1);
+  assert.equal((await call(community.app, 'GET', '/api/v2/management/mentor/requests', mentor2)).body.stats.my_replies, 0, 'replies are counted per mentor');
 });
 
 test('account deletion removes community data', async () => {

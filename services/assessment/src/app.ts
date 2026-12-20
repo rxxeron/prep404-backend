@@ -287,7 +287,11 @@ export function createAssessment(deps: { db: Db; kv: KV; bus: Bus; verify: Verif
       if (t < new Date(ex.opens_at) || t >= new Date(ex.closes_at)) throw new AppError(409, 'exam_not_open', 'exam is not open');
       // one start at a time per learner and exam, so the attempt count can't be passed by two parallel starts
       await q.query(`SELECT pg_advisory_xact_lock(hashtext($1))`, [`attempt:${me.userId}:${resolvedExamId}`]);
-      const { rows: prior } = await q.query<any>(`SELECT is_ranked FROM attempt_guards WHERE user_id = $1 AND exam_id = $2`, [me.userId, resolvedExamId]);
+      const { rows: prior } = await q.query<any>(`SELECT g.is_ranked, g.attempt_id, a.status, a.deadline_at FROM attempt_guards g
+        LEFT JOIN attempts a ON a.id = g.attempt_id AND a.started_at = g.started_at WHERE g.user_id = $1 AND g.exam_id = $2`, [me.userId, resolvedExamId]);
+      // left the exam and came back: hand the running attempt back with its own deadline, never a second one
+      const open = prior.find((p) => p.status === 'in_progress' && new Date(p.deadline_at) > t);
+      if (open) return { attemptId: open.attempt_id as string, replay: true };
       if (prior.length >= ex.max_attempts) throw conflict('attempt_limit', 'no attempts left for this exam');
       // guests take every exam, but unranked: no leaderboard entry until they make an account
       const ranked = ex.is_ranked && !me.isGuest && !prior.some((p) => p.is_ranked);

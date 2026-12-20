@@ -283,6 +283,11 @@ export function createCommunity(deps: { db: Db; bus: Bus; verify: Verifier; now?
     return { status: 'closed', rating: b.rating };
   });
 
+  /** A mentor who is also a learner can't handle their own question: it would let them answer and rate themselves. */
+  const notOwn = async (id: string, mentorId: string) => {
+    const { rows: [r] } = await db.query(`SELECT 1 FROM mentor_requests WHERE id = $1 AND learner_id = $2`, [id, mentorId]);
+    if (r) throw new AppError(403, 'own_request', 'another mentor has to answer your own question');
+  };
   app.get('/api/v2/management/mentor/requests', async (req) => {
     const me = await teach.mentor(req);
     const f = z.object({ status: z.enum(['open', 'claimed', 'answered', 'closed']).optional(), mine: z.enum(['true', 'false']).default('false').transform((v) => v === 'true') }).parse(req.query);
@@ -291,7 +296,8 @@ export function createCommunity(deps: { db: Db; bus: Bus; verify: Verifier; now?
       FROM mentor_requests r WHERE ($1::text IS NULL OR r.status = $1) AND (NOT $2 OR r.mentor_id = $3)
       ORDER BY CASE r.status WHEN 'open' THEN 0 WHEN 'claimed' THEN 1 ELSE 2 END, r.created_at LIMIT 100`, [f.status ?? null, f.mine, me.userId]);
     const { rows: [s] } = await db.query(`SELECT count(*) FILTER (WHERE status = 'open')::int open, count(*) FILTER (WHERE status = 'claimed')::int claimed,
-        count(*) FILTER (WHERE status = 'answered')::int answered, round(avg(learner_rating)::numeric, 1)::float avg_rating FROM mentor_requests`);
+        count(*) FILTER (WHERE status = 'answered')::int answered, round(avg(learner_rating)::numeric, 1)::float avg_rating,
+        (SELECT count(*)::int FROM mentor_messages m WHERE m.author_type = 'mentor' AND m.author_id = $1) my_replies FROM mentor_requests`, [me.userId]);
     return { stats: s, items: rows };
   });
   app.get('/api/v2/management/mentor/requests/:id/messages', async (req) => {
@@ -301,13 +307,16 @@ export function createCommunity(deps: { db: Db; bus: Bus; verify: Verifier; now?
   });
   app.post('/api/v2/management/mentor/requests/:id/claim', async (req) => {
     const me = await teach.mentor(req); const { id } = z.object({ id: z.string().uuid() }).parse(req.params);
-    const { rows: [r] } = await db.query(`UPDATE mentor_requests SET status = 'claimed', mentor_id = $2, updated_at = now() WHERE id = $1 AND status = 'open' RETURNING id`, [id, me.userId]);
+    await notOwn(id, me.userId);
+    const { rows: [r] } = await db.query(`UPDATE mentor_requests SET status = 'claimed', mentor_id = $2, updated_at = now()
+      WHERE id = $1 AND status = 'open' AND learner_id <> $2 RETURNING id`, [id, me.userId]);
     if (!r) throw conflict('not_open', 'already claimed or closed');
     return { status: 'claimed' };
   });
   app.post('/api/v2/management/mentor/requests/:id/reply', async (req, reply) => {
     const me = await teach.mentor(req); const { id } = z.object({ id: z.string().uuid() }).parse(req.params);
     const { body } = z.object({ body: z.string().trim().min(1).max(4000) }).parse(req.body);
+    await notOwn(id, me.userId);
     await db.tx(async (q) => {
       const { rows: [r] } = await q.query(`UPDATE mentor_requests SET status = 'answered', mentor_id = coalesce(mentor_id, $2), updated_at = now()
         WHERE id = $1 AND status IN ('open', 'claimed', 'answered') AND (mentor_id IS NULL OR mentor_id = $2) RETURNING id`, [id, me.userId]);
@@ -318,6 +327,7 @@ export function createCommunity(deps: { db: Db; bus: Bus; verify: Verifier; now?
   });
   app.post('/api/v2/management/mentor/requests/:id/close', async (req) => {
     const me = await teach.mentor(req); const { id } = z.object({ id: z.string().uuid() }).parse(req.params);
+    await notOwn(id, me.userId);
     return db.tx(async (q) => {
       const { rows: [r] } = await q.query(`UPDATE mentor_requests SET status = 'closed', updated_at = now() WHERE id = $1 AND status <> 'closed' RETURNING id`, [id]);
       if (!r) throw conflict('closed', 'already closed');
