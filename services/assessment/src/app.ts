@@ -57,7 +57,22 @@ export function createAssessment(deps: { db: Db; kv: KV; bus: Bus; verify: Verif
     return papers.versionsOf(rows.map((r) => ({ questionId: r.question_id, version: r.version })), q);
   }
   const learnerItems = (vs: ReturnType<typeof publicItem>[]) =>
-    vs.map((i) => ({ position: i.position, questionId: i.questionId, stem: i.stem, passageId: i.passageId, options: i.options }));
+    vs.map((i) => ({
+      position: i.position,
+      questionId: i.questionId,
+      id: i.questionId,
+      stem: i.stem,
+      text: i.stem,
+      question_text: i.stem,
+      passageId: i.passageId,
+      options: (i.options ?? []).map((o) => ({
+        id: String(o.pos),
+        pos: o.pos,
+        position: o.pos,
+        body: o.body,
+        text: o.body,
+      })),
+    }));
 
   /** An attempt's paper: its own drawn rows (dynamic), or the fixed exam's items for the version it started on. */
   const PAPER_OF = `SELECT position, question_id, version FROM attempt_papers WHERE attempt_id = $1
@@ -358,12 +373,43 @@ export function createAssessment(deps: { db: Db; kv: KV; bus: Bus; verify: Verif
     return reply.status(204).send();
   });
 
+  const RawSubmitBody = z.union([
+    AnswerSet,
+    z.object({
+      answers: z.record(z.union([z.number().int().min(0).max(6), z.string().regex(/^[0-6]$/), z.null()])),
+      answerMs: z.union([
+        z.array(z.number().int().min(0).max(18_000_000)).max(300),
+        z.record(z.number().int().min(0).max(18_000_000)),
+      ]).optional(),
+    }),
+  ]);
+
   app.post('/api/v2/attempts/:id/submit', async (req, reply) => {
     const me = user(req); const { id } = z.object({ id: z.string().uuid() }).parse(req.params);
     const idem = z.string().min(8).max(128).parse(req.headers['idempotency-key']);
-    const body = AnswerSet.parse(req.body);
-    const hash = createHash('sha256').update(JSON.stringify(body)).digest();
+    const rawBody = RawSubmitBody.parse(req.body);
     const a = await ownedOpenAttempt(id, me.userId);
+    let body: z.infer<typeof AnswerSet>;
+    if (Array.isArray(rawBody.answers)) {
+      body = rawBody as z.infer<typeof AnswerSet>;
+    } else {
+      const { rows: paperRows } = await db.query<{ position: number; question_id: string }>(
+        `SELECT position, question_id FROM (${PAPER_OF}) p ORDER BY position`, [id]);
+      const ansMap = rawBody.answers;
+      const msRaw = rawBody.answerMs;
+      const answers = paperRows.map((row, idx) => {
+        const val = ansMap[row.question_id] ?? ansMap[String(row.position)] ?? ansMap[String(idx)];
+        if (val === undefined || val === null) return 0;
+        return typeof val === 'number' ? val : Number(val);
+      });
+      const answerMs = paperRows.map((row, idx) => {
+        if (Array.isArray(msRaw)) return msRaw[idx] ?? 0;
+        if (msRaw && typeof msRaw === 'object') return msRaw[row.question_id] ?? msRaw[String(row.position)] ?? 0;
+        return 0;
+      });
+      body = AnswerSet.parse({ answers, answerMs });
+    }
+    const hash = createHash('sha256').update(JSON.stringify(body)).digest();
     if (a.status === 'graded') {
       const { rows: [g] } = await db.query<any>(`SELECT request_hash, idempotency_key FROM attempts WHERE id = $1`, [id]);
       if (g.idempotency_key && g.idempotency_key !== idem) throw conflict('already_submitted', 'attempt was already submitted');

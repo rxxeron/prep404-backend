@@ -139,7 +139,14 @@ export function catalog(app: FastifyInstance, deps: { db: Db }) {
           'venue', COALESCE(c.venue, ''), 'notes', COALESCE(c.notes, ''), 'status', COALESCE(c.status, 'upcoming'),
           'source', c.source_url, 'requirements', c.requirements, 'questionTypes', c.question_types)
           ORDER BY coalesce(c.slot_number, 1), coalesce(c.applications_close, c.exam_date))
-          FROM admission_cycles c WHERE c.institution_id = i.id AND coalesce(c.exam_date, c.applications_close, current_date) >= current_date - 30), '[]') admission_cycles
+          FROM admission_cycles c WHERE c.institution_id = i.id AND coalesce(c.exam_date, c.applications_close, current_date) >= current_date - 30), '[]') admission_cycles,
+        (SELECT count(*)::int FROM blueprints b JOIN admission_units u ON u.id = b.unit_id WHERE u.institution_id = i.id AND b.is_active) AS pattern_count,
+        (SELECT count(*)::int FROM exams e WHERE e.institution_code = i.code AND e.status != 'draft') AS exam_count,
+        coalesce((SELECT json_agg(json_build_object(
+          'code', b.code, 'name', b.name, 'unit_code', u.code,
+          'sections', coalesce((SELECT json_agg(json_build_object('subjectCode', s.code, 'subjectName', s.name, 'count', x.count) ORDER BY x.position)
+            FROM blueprint_sections x JOIN subjects s ON s.id = x.subject_id WHERE x.blueprint_code = b.code), '[]')
+        ) ORDER BY b.code) FROM blueprints b JOIN admission_units u ON u.id = b.unit_id WHERE u.institution_id = i.id AND b.is_active), '[]') AS exam_patterns
       FROM institutions i WHERE i.is_active ORDER BY i.name`);
     return { institutions: rows };
   });
