@@ -38,7 +38,7 @@ const contentHash = (q: z.infer<typeof QuestionIn>) =>
 /** Stable UUID for a text key (outbox.aggregate_id is a uuid): name-based, same key → same id. */
 const keyUuid = (key: string) => { const h = createHash('sha256').update(key).digest('hex');
   return `${h.slice(0, 8)}-${h.slice(8, 12)}-5${h.slice(13, 16)}-${((parseInt(h[16], 16) & 3) | 8).toString(16)}${h.slice(17, 20)}-${h.slice(20, 32)}`; };
-const CONTENT_ROLES = ['content_lead', 'question_setter', 'reviewer'] as const;
+const CONTENT_ROLES = ['content_lead', 'question_setter', 'reviewer', 'admin'] as const;
 
 /** Options and sources are replaced wholesale on create and edit. */
 async function writeChildren(t: { query: Db['query'] }, qid: string, q: z.infer<typeof QuestionIn>) {
@@ -287,7 +287,7 @@ export function createContent(deps: { db: Db; verify: Verifier; now?: () => Date
   });
 
   app.post('/api/v2/management/questions/:id/review', async (req) => {
-    const me = requirePermission(req, 'questions', 'content_lead', 'reviewer'); const { id } = req.params as { id: string };
+    const me = requirePermission(req, 'questions', 'content_lead', 'reviewer', 'admin'); const { id } = z.object({ id: z.string().uuid() }).parse(req.params);
     // the reviewer names the version they read; a save in between makes this a conflict, not an approval of unseen text
     const b = z.object({ decision: z.enum(['approve', 'reject', 'request_changes']), version: z.number().int().min(1),
       note: z.string().max(2_000).optional() }).parse(req.body);
@@ -388,7 +388,7 @@ export function createContent(deps: { db: Db; verify: Verifier; now?: () => Date
   }
 
   app.post('/api/v2/management/exams/:id/publish', async (req) => {
-    requirePermission(req, 'exams', 'content_lead', 'admin'); const { id } = req.params as { id: string };
+    requirePermission(req, 'exams', 'content_lead', 'admin'); const { id } = z.object({ id: z.string().uuid() }).parse(req.params);
     return db.tx((t) => publishExam(t, id, { statuses: ['draft', 'scheduled'] }));
   });
 
@@ -473,7 +473,7 @@ export function createContent(deps: { db: Db; verify: Verifier; now?: () => Date
   });
 
   app.post('/api/v2/management/exams/:id/cancel', async (req) => {
-    requirePermission(req, 'exams', 'content_lead', 'admin'); const { id } = req.params as { id: string };
+    requirePermission(req, 'exams', 'content_lead', 'admin'); const { id } = z.object({ id: z.string().uuid() }).parse(req.params);
     const { reason } = z.object({ reason: z.string().min(3).max(500) }).parse(req.body);
     return db.tx(async (t) => {
       const { rows } = await t.query<any>(`UPDATE exams SET status = 'cancelled' WHERE id = $1 AND status IN ('scheduled', 'live') RETURNING id, version`, [id]);

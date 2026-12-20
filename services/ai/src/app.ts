@@ -151,7 +151,7 @@ export function createAi(deps: { db: Db; bus: Bus; verify: Verifier; llm: Llm; m
   });
 
   app.post('/api/v2/ai/conversations/:id/messages', async (req) => {
-    const me = user(req); const { id } = req.params as { id: string };
+    const me = user(req); const { id } = z.object({ id: z.string().uuid() }).parse(req.params);
     const { body } = z.object({ body: z.string().trim().min(1).max(4_000) }).parse(req.body);
     const { rows: [c] } = await db.query<any>(`SELECT persona FROM conversations WHERE id = $1 AND user_id = $2 AND deleted_at IS NULL`, [id, me.userId]);
     if (!c) throw notFound('conversation');
@@ -247,7 +247,7 @@ export function createAi(deps: { db: Db; bus: Bus; verify: Verifier; llm: Llm; m
   });
 
   app.get('/api/v2/ai/conversations/:id', async (req) => {
-    const me = user(req); const { id } = req.params as { id: string };
+    const me = user(req); const { id } = z.object({ id: z.string().uuid() }).parse(req.params);
     const { rows: [c] } = await db.query<any>(`SELECT id, persona, question_id, created_at FROM conversations WHERE id = $1 AND user_id = $2 AND deleted_at IS NULL`, [id, me.userId]);
     if (!c) throw notFound('conversation');
     // the newest 200, oldest first; `before` (a message id) pages back through older ones
@@ -553,12 +553,24 @@ export function createAi(deps: { db: Db; bus: Bus; verify: Verifier; llm: Llm; m
   /** Learner: personalized exam/drill based on Mistake Vault + Graph RAG prerequisites + university marking distribution (7-day no-repeat). */
   app.post('/api/v2/ai/personalized-exam', async (req) => {
     const me = user(req);
+    if (me.isGuest) throw new AppError(403, 'forbidden', 'sign in to generate a personalized exam');
     const b = z.object({
       universityCode: z.string().trim().min(2).max(40).default('BUET'),
       totalQuestions: z.number().int().min(1).max(20).default(6),
       difficulty: z.enum(['easy', 'medium', 'hard']).default('medium'),
       language: z.enum(['bn', 'en', 'mixed']).default('mixed'),
     }).parse(req.body);
+
+    const d = day();
+    if (!me.staffRole) {
+      const limit = await limitFor(me.userId);
+      const { rows: q } = await db.query(
+        `INSERT INTO usage_daily (user_id, day, requests) VALUES ($1, $2, 1)
+         ON CONFLICT (user_id, day) DO UPDATE SET requests = usage_daily.requests + 1 WHERE usage_daily.requests < $3 RETURNING requests`,
+        [me.userId, d, limit],
+      );
+      if (!q.length) throw new AppError(429, 'quota_exceeded', `daily limit of ${limit} AI requests reached`);
+    }
 
     const bp = getUniversityBlueprint(b.universityCode);
     const cutoff = new Date(now().getTime() - NO_REPEAT_WINDOW_DAYS * 86_400_000);
@@ -770,16 +782,27 @@ export function createAi(deps: { db: Db; bus: Bus; verify: Verifier; llm: Llm; m
     return runMentorAssist(me.userId, req.body);
   });
 
-  /** Mentor Portal (mentor.prep404.app): AI co-pilot draft & cross-check for authenticated mentors. */
+  /** Mentor Portal (mentor.prep404.app): AI co-pilot draft & cross-check for authenticated mentors (guests blocked; non-staff metered). */
   app.post('/api/v2/ai/mentor-assist', async (req) => {
     const me = user(req);
+    if (me.isGuest) throw new AppError(403, 'forbidden', 'sign in as a mentor or staff member to use AI assist');
+    if (!me.staffRole) {
+      const d = day();
+      const limit = await limitFor(me.userId);
+      const { rows: q } = await db.query(
+        `INSERT INTO usage_daily (user_id, day, requests) VALUES ($1, $2, 1)
+         ON CONFLICT (user_id, day) DO UPDATE SET requests = usage_daily.requests + 1 WHERE usage_daily.requests < $3 RETURNING requests`,
+        [me.userId, d, limit],
+      );
+      if (!q.length) throw new AppError(429, 'quota_exceeded', `daily limit of ${limit} AI requests reached`);
+    }
     return runMentorAssist(me.userId, req.body);
   });
 
   /** Drafts of new questions modelled on a seed question, written by the fleet model. Nothing is saved here: a setter
    *  edits a draft and submits it through content, where it goes to review like any other question. */
   app.post('/api/v2/management/ai/generate-variants', async (req) => {
-    const me = staff(req, 'question_setter', 'content_lead', 'reviewer');
+    const me = staff(req, 'question_setter', 'content_lead', 'reviewer', 'admin');
     const b = z.object({ seedStem: z.string().trim().min(5).max(4000), seedOptions: z.array(z.string().max(500)).max(6).optional(),
       subjectName: z.string().trim().max(80).optional(), difficulty: z.enum(['easy', 'medium', 'hard']).default('medium'),
       count: z.number().int().min(1).max(5).default(3), language: z.enum(['bn', 'en', 'mixed']).default('mixed') }).parse(req.body);
