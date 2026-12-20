@@ -639,6 +639,26 @@ export function createIdentity(deps: { db: Db; verify: Verifier; bus?: Bus; anon
       }),
     };
   });
+  /** Resync access: when someone's sign-in carries an older staff version than the server's, every service refuses their role.
+   *  This writes the server's current role and version to both places a staff check reads: the revocation entry (Redis)
+   *  and the sign-in claim (Supabase app_metadata), and waits for both, so the answer says whether it worked.
+   *  The person must still sign in again (or refresh) to get a token with the new claim. */
+  app.post('/api/v2/management/staff/:userId/resync', async (req) => {
+    const actor = staff(req, 'super_admin'); const { userId } = z.object({ userId: z.string().uuid() }).parse(req.params);
+    const { rows: [s] } = await db.query<any>(`SELECT role, is_active, token_version, permissions FROM staff_members WHERE user_id = $1`, [userId]);
+    if (!s) throw notFound('staff member');
+    if (!deps.setStaffClaim || !deps.kv) throw new AppError(503, 'not_configured', 'access sync is not configured on this server');
+    const role = s.is_active ? s.role : null;
+    try {
+      await publishStaff(userId, s.token_version, s.is_active, normalizePermissions(s.permissions));
+      await deps.setStaffClaim(userId, role, s.token_version);
+    } catch (err) {
+      await db.tx((q) => writeAudit(q, actor.userId, 'staff.resync.failed', 'user', userId, { error: (err as Error).message.slice(0, 200) }, req.ip)).catch(() => {});
+      throw new AppError(502, 'resync_failed', 'access could not be updated; nothing was changed for this person, try again');
+    }
+    await db.tx((q) => writeAudit(q, actor.userId, 'staff.resync', 'user', userId, { role, version: s.token_version }, req.ip));
+    return { userId, role, active: s.is_active, tokenVersion: s.token_version, signInAgain: true };
+  });
   app.post('/api/v2/management/staff/:userId/reset-password', async (req) => {
     const actor = staff(req, 'super_admin'); const { userId } = z.object({ userId: z.string().uuid() }).parse(req.params);
     if (!deps.sendPasswordReset) throw new AppError(503, 'not_configured', 'password reset is not configured');
