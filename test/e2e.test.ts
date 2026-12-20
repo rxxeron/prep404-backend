@@ -101,7 +101,8 @@ test('assessment: start is idempotent and the paper never contains the key', asy
   const again = await call(assessment.app, 'POST', `/api/v2/exams/${examId}/attempts`, aliceTok, undefined, { 'idempotency-key': 'start-alice-1' });
   assert.equal(again.status, 200); assert.equal(again.body.attemptId, aliceAttempt);
   const third = await call(assessment.app, 'POST', `/api/v2/exams/${examId}/attempts`, aliceTok, undefined, { 'idempotency-key': 'start-alice-2' });
-  assert.equal(third.status, 409, 'attempt limit (1) enforced');
+  assert.deepEqual([third.status, third.body.attemptId, third.body.status], [200, aliceAttempt, 'in_progress'], 'coming back resumes the running attempt');
+  assert.equal(third.body.deadlineAt, a.body.deadlineAt, 'resuming gives no extra time');
 });
 
 test('assessment: autosave → accept-then-grade submit → worker grades exactly once', async () => {
@@ -117,6 +118,8 @@ test('assessment: autosave → accept-then-grade submit → worker grades exactl
   assert.equal(r.body.status, 'graded'); assert.equal(r.body.score, 1.75);  // 2 − 0.25
   assert.deepEqual([r.body.correct, r.body.wrong, r.body.skipped], [2, 1, 1]);
   assert.equal(r.body.rank, 1); assert.equal(r.body.review, undefined, 'review hidden while exam is open');
+  const fourth = await call(assessment.app, 'POST', `/api/v2/exams/${examId}/attempts`, aliceTok, undefined, { 'idempotency-key': 'start-alice-3' });
+  assert.deepEqual([fourth.status, fourth.body.error], [409, 'attempt_limit'], 'a finished attempt uses up the limit (1)');
   const other = await call(assessment.app, 'GET', `/api/v2/attempts/${aliceAttempt}`, bobTok);
   assert.equal(other.status, 404, 'attempts are private');
   const late = await call(assessment.app, 'POST', `/api/v2/attempts/${aliceAttempt}/submit`, aliceTok, set, { 'idempotency-key': 'submit-alice' });
