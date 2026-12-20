@@ -157,6 +157,33 @@ export function teaching(app: FastifyInstance, db: Db, cfg: Settings, now: () =>
     }
     return { roles: rows };
   });
+  /** An educator changes their own name, institution or bio after applying (approved or pending; not when suspended or rejected). */
+  const EducatorEdit = z.object({ displayName: z.string().trim().min(2).max(80).optional(), institution: z.string().trim().max(120).nullable().optional(),
+    bio: z.string().trim().max(1000).nullable().optional() }).strict().refine((b) => Object.keys(b).length > 0, 'nothing to change');
+  const editEducator = async (actorId: string, userId: string, role: 'teacher' | 'mentor', b: z.infer<typeof EducatorEdit>, statuses: string[]) =>
+    db.tx(async (q) => {
+      const { rows: [before] } = await q.query<any>(`SELECT status, display_name, institution, bio FROM educators WHERE user_id = $1 AND role = $2 FOR UPDATE`, [userId, role]);
+      if (!before) throw notFound(`${role} record`);
+      if (!statuses.includes(before.status)) throw conflict('not_editable', `a ${before.status} ${role} record cannot be changed`);
+      const { rows: [r] } = await q.query<any>(`UPDATE educators SET display_name = coalesce($3, display_name),
+          institution = CASE WHEN $4::boolean THEN $5 ELSE institution END, bio = CASE WHEN $6::boolean THEN $7 ELSE bio END
+        WHERE user_id = $1 AND role = $2 RETURNING role, status, display_name, institution, bio`,
+        [userId, role, b.displayName ?? null, b.institution !== undefined, b.institution ?? null, b.bio !== undefined, b.bio ?? null]);
+      await audit(q, 'community', actorId, 'educator.edit', `educator:${role}`, userId,
+        { before: { display_name: before.display_name, institution: before.institution, bio: before.bio }, after: { display_name: r.display_name, institution: r.institution, bio: r.bio } });
+      return r;
+    });
+  app.patch('/api/v2/educators/me/:role', async (req) => {
+    const me = user(req);
+    if (me.isGuest) throw forbidden('sign in with an email or phone first');
+    const { role } = z.object({ role: z.enum(['teacher', 'mentor']) }).parse(req.params);
+    return editEducator(me.userId, me.userId, role, EducatorEdit.parse(req.body), ['approved', 'pending']);
+  });
+  app.patch('/api/v2/management/educators/:userId/:role', async (req) => {
+    const me = requirePermission(req, 'support', ...DECIDERS);
+    const p = z.object({ userId: z.string().uuid(), role: z.enum(['teacher', 'mentor']) }).parse(req.params);
+    return editEducator(me.userId, p.userId, p.role, EducatorEdit.parse(req.body), ['approved', 'pending', 'suspended']);
+  });
   app.get('/api/v2/management/educators', async (req) => {
     requirePermission(req, 'support', ...DECIDERS);
     const f = z.object({ status: z.enum(['pending', 'approved', 'rejected', 'suspended']).default('pending'), role: z.enum(['teacher', 'mentor']).optional() }).parse(req.query);
