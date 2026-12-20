@@ -7,7 +7,7 @@ import { z } from 'zod';
 import type { FastifyInstance, FastifyRequest } from 'fastify';
 import type { Db, Queryable } from '../../../packages/platform/src/db.ts';
 import { audit } from '../../../packages/platform/src/events.ts';
-import { user, staff, notFound, conflict, forbidden, AppError, type Principal } from '../../../packages/platform/src/http.ts';
+import { user, requirePermission, notFound, conflict, forbidden, AppError, type Principal } from '../../../packages/platform/src/http.ts';
 import { ExamPublished, ExamCancelled, AttemptGraded, PracticeGraded } from '../../../packages/platform/src/contracts.ts';
 import type { settingsStore } from '../../../packages/platform/src/settings.ts';
 
@@ -158,14 +158,14 @@ export function teaching(app: FastifyInstance, db: Db, cfg: Settings, now: () =>
     return { roles: rows };
   });
   app.get('/api/v2/management/educators', async (req) => {
-    staff(req, ...DECIDERS);
+    requirePermission(req, 'support', ...DECIDERS);
     const f = z.object({ status: z.enum(['pending', 'approved', 'rejected', 'suspended']).default('pending'), role: z.enum(['teacher', 'mentor']).optional() }).parse(req.query);
     const { rows } = await db.query(`SELECT user_id, role, status, display_name, institution, subjects, languages, bio, applied_at, decided_by, decided_at, decision_reason
       FROM educators WHERE status = $1 AND ($2::text IS NULL OR role = $2) ORDER BY applied_at LIMIT 200`, [f.status, f.role ?? null]);
     return { items: rows };
   });
   app.post('/api/v2/management/educators/:userId/:role/decide', async (req) => {
-    const me = staff(req, ...DECIDERS);
+    const me = requirePermission(req, 'support', ...DECIDERS);
     const p = z.object({ userId: z.string().uuid(), role: z.enum(['teacher', 'mentor']) }).parse(req.params);
     const b = z.object({ status: z.enum(['approved', 'rejected', 'suspended']), reason: z.string().trim().max(500).optional() }).parse(req.body);
     if (b.status !== 'approved' && !b.reason) throw new AppError(400, 'reason_required', 'say why, so the applicant can be told');

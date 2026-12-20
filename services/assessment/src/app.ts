@@ -4,7 +4,7 @@ import { createHash, randomInt, randomUUID } from 'node:crypto';
 import type { Db, Queryable } from '../../../packages/platform/src/db.ts';
 import type { KV } from '../../../packages/platform/src/kv.ts';
 import { emit, audit, consumeOnce, type Bus, type EventEnvelope } from '../../../packages/platform/src/events.ts';
-import { buildApp, user, staff, notFound, conflict, AppError, type Verifier } from '../../../packages/platform/src/http.ts';
+import { buildApp, user, requirePermission, notFound, conflict, AppError, type Verifier } from '../../../packages/platform/src/http.ts';
 import { ExamPublished, ExamCancelled, AttemptGraded, UserRegistered, ProfileChanged, UserDeleted, Topics } from '../../../packages/platform/src/contracts.ts';
 import { grade, type PaperKey } from './grading.ts';
 import { omr } from './omr.ts';
@@ -520,7 +520,7 @@ export function createAssessment(deps: { db: Db; kv: KV; bus: Bus; verify: Verif
 
   // ---------- staff: learner question reports ----------
   app.get('/api/v2/management/question-reports', async (req) => {
-    staff(req, 'content_lead', 'reviewer', 'admin');
+    requirePermission(req, ['questions', 'support'], 'content_lead', 'reviewer', 'admin');
     const f = z.object({ status: z.enum(['open', 'accepted', 'rejected', 'all']).default('open'), reason: z.string().max(40).optional(),
       limit: z.coerce.number().int().min(1).max(200).default(50) }).parse(req.query);
     // grouped per question: ten learners flagging one wrong key is one job, ordered by how many flagged it
@@ -536,7 +536,7 @@ export function createAssessment(deps: { db: Db; kv: KV; bus: Bus; verify: Verif
 
   /** Resolve every open report on a question at once (accepted = the learners were right). */
   app.post('/api/v2/management/question-reports/:questionId/resolve', async (req) => {
-    const me = staff(req, 'content_lead', 'reviewer', 'admin');
+    const me = requirePermission(req, ['questions', 'support'], 'content_lead', 'reviewer', 'admin');
     const { questionId } = z.object({ questionId: z.string().uuid() }).parse(req.params);
     const b = z.object({ status: z.enum(['accepted', 'rejected']), resolution: z.string().trim().min(3).max(1000) }).parse(req.body);
     return db.tx(async (q) => {
@@ -552,7 +552,7 @@ export function createAssessment(deps: { db: Db; kv: KV; bus: Bus; verify: Verif
   /** Live numbers for one exam: how many started, are still writing, submitted and graded, and the score spread. */
   /** Attempt counts for the admin home. */
   app.get('/api/v2/management/assessment-stats', async (req) => {
-    staff(req, 'content_lead', 'admin', 'support', 'analyst');
+    requirePermission(req, 'stats', 'content_lead', 'admin', 'support', 'analyst');
     const { rows: [s] } = await db.query<any>(`SELECT count(*) FILTER (WHERE status IN ('submitted', 'graded'))::int submissions,
         count(*) FILTER (WHERE status IN ('submitted', 'graded') AND submitted_at > $1::timestamptz - interval '7 days')::int submissions_7d,
         count(*) FILTER (WHERE status = 'in_progress' AND deadline_at > $1)::int writing_now,
@@ -561,7 +561,7 @@ export function createAssessment(deps: { db: Db; kv: KV; bus: Bus; verify: Verif
   });
 
   app.get('/api/v2/management/exams/:examId/telemetry', async (req) => {
-    staff(req, 'content_lead', 'admin', 'analyst', 'support');
+    requirePermission(req, ['exams', 'stats'], 'content_lead', 'admin', 'analyst', 'support');
     const { examId } = z.object({ examId: z.string().uuid() }).parse(req.params);
     const { rows: [ex] } = await db.query<any>(`SELECT exam_id, version, title, status, opens_at, closes_at, is_ranked FROM exam_projection WHERE exam_id = $1`, [examId]);
     if (!ex) throw notFound('exam');
@@ -592,7 +592,7 @@ export function createAssessment(deps: { db: Db; kv: KV; bus: Bus; verify: Verif
 
   /** A learner's exam attempts for support (newest first). Audited, like every look at one learner. */
   app.get('/api/v2/management/learners/:userId/attempts', async (req) => {
-    const me = staff(req, 'support', 'admin');
+    const me = requirePermission(req, 'learners', 'support', 'admin');
     const { userId } = z.object({ userId: z.string().uuid() }).parse(req.params);
     const { rows } = await db.query(`SELECT a.id, a.exam_id, e.title exam_title, a.status, a.is_ranked, a.score, a.correct_count, a.wrong_count, a.skipped_count,
         a.started_at, a.submitted_at, a.graded_at FROM attempts a LEFT JOIN exam_projection e ON e.exam_id = a.exam_id
@@ -602,7 +602,7 @@ export function createAssessment(deps: { db: Db; kv: KV; bus: Bus; verify: Verif
   });
 
   app.get('/api/v2/management/exams/:examId/export.csv', async (req, reply) => {
-    const me = staff(req, 'content_lead', 'admin', 'analyst');
+    const me = requirePermission(req, ['exams', 'stats'], 'content_lead', 'admin', 'analyst');
     const { examId } = z.object({ examId: z.string().uuid() }).parse(req.params);
     const { rows: [ex] } = await db.query<any>(`SELECT slug FROM exam_projection WHERE exam_id = $1`, [examId]);
     if (!ex) throw notFound('exam');

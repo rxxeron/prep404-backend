@@ -540,13 +540,13 @@ export function createIdentity(deps: { db: Db; verify: Verifier; bus?: Bus; anon
   });
 
   app.get('/api/v2/management/app-config', async (req) => {
-    staff(req, 'admin');
+    requirePermission(req, 'audit', 'admin');
     const { rows } = await db.query(`SELECT key, value, is_public, updated_by, updated_at FROM app_config ORDER BY key`);
     return { items: rows };
   });
 
   app.put('/api/v2/management/app-config/:key', async (req) => {
-    const actor = staff(req, 'admin');
+    const actor = requirePermission(req, 'audit', 'admin');
     const { key } = z.object({ key: z.string().regex(/^[a-z][a-z0-9_.]{1,63}$/) }).parse(req.params);
     const b = z.object({ value: z.unknown().refine((v) => v !== undefined, 'value is required'), isPublic: z.boolean().optional() }).parse(req.body);
     // business settings have a fixed shape and range: a typo can't reach the services that use them
@@ -610,7 +610,7 @@ export function createIdentity(deps: { db: Db; verify: Verifier; bus?: Bus; anon
       [actorId, action, targetType, targetId, JSON.stringify(after), ip ?? null]);
 
   app.get('/api/v2/management/audit-log', async (req) => {
-    staff(req, 'super_admin', 'admin');
+    requirePermission(req, 'audit', 'super_admin', 'admin');
     const f = z.object({ actorId: z.string().uuid().optional(), action: z.string().max(80).optional(), targetType: z.string().max(40).optional(),
       targetId: z.string().max(200).optional(), before: z.coerce.number().int().positive().optional(),
       limit: z.coerce.number().int().min(1).max(200).default(50) }).parse(req.query);
@@ -704,7 +704,7 @@ export function createIdentity(deps: { db: Db; verify: Verifier; bus?: Bus; anon
   });
 
   app.get('/api/v2/management/support/cases', async (req) => {
-    staff(req, 'support', 'admin', 'finance');
+    requirePermission(req, 'support', 'support', 'admin', 'finance');
     const f = z.object({ status: z.enum(['open', 'in_progress', 'resolved', 'closed', 'active', 'all']).default('active'),
       category: z.string().max(20).optional(), q: z.string().uuid().optional(), limit: z.coerce.number().int().min(1).max(200).default(50) }).parse(req.query);
     const { rows } = await db.query(`SELECT r.id, r.user_id, p.display_name, r.category, r.subject, r.body, r.ref_id, r.status, r.assigned_to,
@@ -717,7 +717,7 @@ export function createIdentity(deps: { db: Db; verify: Verifier; bus?: Bus; anon
   });
   /** Support opens a case for a learner (a phone call, a Facebook message, ...). It joins the learner's own list. */
   app.post('/api/v2/management/support/cases', async (req, reply) => {
-    const me = staff(req, 'support', 'admin', 'finance');
+    const me = requirePermission(req, 'support', 'support', 'admin', 'finance');
     const b = z.object({ userId: z.string().uuid(), category: z.enum(['payment', 'exam', 'account', 'content', 'bug', 'other']),
       subject: z.string().trim().min(3).max(140), body: z.string().trim().min(10).max(4000), refId: z.string().max(80).optional(),
       channel: z.enum(['phone', 'facebook', 'email', 'whatsapp', 'other']).default('other') }).parse(req.body);
@@ -735,7 +735,7 @@ export function createIdentity(deps: { db: Db; verify: Verifier; bus?: Bus; anon
   });
 
   app.get('/api/v2/management/support/cases/:id', async (req) => {
-    staff(req, 'support', 'admin', 'finance'); const { id } = z.object({ id: z.string().uuid() }).parse(req.params);
+    requirePermission(req, 'support', 'support', 'admin', 'finance'); const { id } = z.object({ id: z.string().uuid() }).parse(req.params);
     const { rows: [r] } = await db.query<any>(`SELECT * FROM support_requests WHERE id = $1`, [id]);
     if (!r) throw notFound('case');
     const { rows: notes } = await db.query(`SELECT author_id, from_staff, body, status_after, at FROM support_notes WHERE request_id = $1 ORDER BY at`, [id]);
@@ -743,7 +743,7 @@ export function createIdentity(deps: { db: Db; verify: Verifier; bus?: Bus; anon
   });
   /** One route for v1's case status and request status: a request is the case. A note is required and is shown to the learner. */
   app.post('/api/v2/management/support/cases/:id/status', async (req) => {
-    const me = staff(req, 'support', 'admin', 'finance'); const { id } = z.object({ id: z.string().uuid() }).parse(req.params);
+    const me = requirePermission(req, 'support', 'support', 'admin', 'finance'); const { id } = z.object({ id: z.string().uuid() }).parse(req.params);
     const b = z.object({ status: z.enum(['in_progress', 'resolved', 'closed']),
       note: z.string().trim().min(3).max(1000).refine((v) => !CONTACT.test(v), 'do not include phone numbers or email addresses in notes'),
       assignToMe: z.boolean().default(true) }).parse(req.body);
@@ -787,7 +787,7 @@ export function createIdentity(deps: { db: Db; verify: Verifier; bus?: Bus; anon
 
   /** Learner ids targeting an institution, for a targeted broadcast. Ids only: no contact details leave identity. */
   app.get('/api/v2/management/targets/learners', async (req) => {
-    const me = staff(req, 'admin', 'super_admin');
+    const me = requirePermission(req, 'learners', 'admin', 'super_admin');
     const f = z.object({ institutionCode: z.string().regex(/^[A-Z0-9]{2,12}$/), firstChoiceOnly: z.enum(['true', 'false']).default('false').transform((v) => v === 'true') }).parse(req.query);
     const { rows } = await db.query<any>(`SELECT DISTINCT t.user_id FROM academic_targets t JOIN catalog_units c ON c.unit_id = t.unit_id
       JOIN users u ON u.id = t.user_id AND u.status = 'active' WHERE c.institution_code = $1 AND (NOT $2 OR t.priority = 1) LIMIT 20000`, [f.institutionCode, f.firstChoiceOnly]);
@@ -885,7 +885,7 @@ export function createIdentity(deps: { db: Db; verify: Verifier; bus?: Bus; anon
   });
 
   app.get('/api/v2/management/learners', async (req) => {
-    const me = staff(req, 'support', 'admin', 'super_admin');
+    const me = requirePermission(req, 'learners', 'support', 'admin', 'super_admin');
     const f = z.object({ status: z.enum(['active', 'suspended']).optional(), guests: z.enum(['true', 'false']).default('false').transform((v) => v === 'true'),
       limit: z.coerce.number().int().min(1).max(100).default(50), offset: z.coerce.number().int().min(0).max(100_000).default(0) }).parse(req.query);
     const where = `u.status <> 'deleted' AND u.is_guest = $1 AND ($2::text IS NULL OR u.status = $2)`;
@@ -898,7 +898,7 @@ export function createIdentity(deps: { db: Db; verify: Verifier; bus?: Bus; anon
   });
 
   app.get('/api/v2/management/support/learners/lookup', async (req) => {
-    const me = staff(req, 'support', 'admin', 'finance');
+    const me = requirePermission(req, 'support', 'support', 'admin', 'finance');
     const { q: raw } = z.object({ q: z.string().trim().min(4).max(60) }).parse(req.query);
     const isId = z.string().uuid().safeParse(raw).success;
     const digits = raw.replace(/\D/g, ''); const phone = digits.length === 11 ? `+88${digits}` : digits.length === 13 ? `+${digits}` : null;
@@ -917,7 +917,7 @@ export function createIdentity(deps: { db: Db; verify: Verifier; bus?: Bus; anon
   /** Health dashboard: every service's /health (the shared route every service has), in parallel, with a short timeout.
    *  With no targets configured it says so instead of reporting healthy. */
   app.get('/api/v2/management/health', async (req) => {
-    staff(req, 'super_admin', 'admin', 'analyst');
+    requirePermission(req, 'audit', 'super_admin', 'admin', 'analyst');
     const f = deps.fetchImpl ?? fetch;
     const targets = Object.entries(deps.serviceUrls ?? {});
     if (!targets.length) return { ok: false, configured: false, checkedAt: new Date().toISOString(), services: [] };
