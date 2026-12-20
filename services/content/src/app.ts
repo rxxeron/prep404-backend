@@ -25,7 +25,8 @@ const ExamIn = z.object({
   institutionCode: z.string().nullish(), unitCode: z.string().nullish(),
   opensAt: z.string().datetime({ offset: true }), closesAt: z.string().datetime({ offset: true }),
   durationSec: z.number().int().min(60).max(18_000), marksPerCorrect: z.number().positive().default(1),
-  negativeMark: z.number().min(0).default(0.25), shuffleOptions: z.boolean().default(false), isPublic: z.boolean().default(false),
+  // negativeMark missing = not stated: the catalog value applies at publish
+  negativeMark: z.number().min(0).nullish(), shuffleOptions: z.boolean().default(false), isPublic: z.boolean().default(false),
   questionIds: z.array(z.string().uuid()).min(1).max(300).optional(),
   blueprintCode: z.string().regex(/^[a-z0-9][a-z0-9_-]{1,62}$/).optional(),     // dynamic paper: drawn per learner
   topicIds: z.array(z.number().int().positive()).min(1).max(100).optional(),    // curated topics paper
@@ -328,7 +329,7 @@ export function createContent(deps: { db: Db; verify: Verifier; now?: () => Date
            marks_per_correct, negative_mark, shuffle_options, created_by, is_public, blueprint_code, curated_topic_ids)
          VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15) RETURNING id`,
         [e.slug, e.title, e.categorySlug, e.institutionCode ?? null, e.unitCode ?? null, e.opensAt, e.closesAt, e.durationSec,
-         e.marksPerCorrect, e.negativeMark, e.shuffleOptions, me.userId, e.isPublic, e.blueprintCode ?? null, e.topicIds ?? []]);
+         e.marksPerCorrect, e.negativeMark ?? null, e.shuffleOptions, me.userId, e.isPublic, e.blueprintCode ?? null, e.topicIds ?? []]);
       await t.query(`INSERT INTO exam_sections VALUES ($1, 1, 'All')`, [rows[0].id]);
       for (const [i, qid] of pickedIds.entries()) await t.query(`INSERT INTO exam_items (exam_id, position, section_pos, question_id) VALUES ($1, $2, 1, $3)`, [rows[0].id, i + 1, qid]);
       return rows[0].id;
@@ -375,11 +376,14 @@ export function createContent(deps: { db: Db; verify: Verifier; now?: () => Date
         dynamic = { blueprintCode: ex.blueprint_code, sections };
         await t.query(`UPDATE exams SET published_sections = $2 WHERE id = $1`, [id, JSON.stringify(sections)]);
       } else if (!items.length) throw conflict('no_items', 'the exam has no questions');
+      // not stated on the exam -> the catalog's value for its university (BRAC: 0) -> 0, never an assumed 0.25
+      const { rows: [nm] } = await t.query<any>(`SELECT coalesce($1::numeric, content.catalog_negative_mark($2, $3, $4), 0) v`,
+        [ex.negative_mark, ex.institution_code, ex.unit_code, ex.blueprint_code]);
       const payload = ExamPublished.parse({
         examId: ex.id, version: ex.version, slug: ex.slug, title: ex.title, categorySlug: ex.category_slug,
         institutionCode: ex.institution_code, isRanked: ex.is_ranked, maxAttempts: ex.max_attempts, isPublic: ex.is_public,
         opensAt: new Date(ex.opens_at).toISOString(), closesAt: new Date(ex.closes_at).toISOString(), durationSec: ex.duration_sec,
-        marksPerCorrect: Number(ex.marks_per_correct), negativeMark: Number(ex.negative_mark), shuffleOptions: ex.shuffle_options,
+        marksPerCorrect: Number(ex.marks_per_correct), negativeMark: Number(nm.v), shuffleOptions: ex.shuffle_options,
         items: items.map((i) => ({ position: i.position, ...toVersion(i) })),
         dynamic,
       });
