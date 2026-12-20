@@ -2,7 +2,7 @@
 import { z } from 'zod';
 import type { Db, Queryable } from '../../../packages/platform/src/db.ts';
 import { consumeOnce, audit, type Bus, type EventEnvelope } from '../../../packages/platform/src/events.ts';
-import { buildApp, user, staff, notFound, AppError, type Verifier } from '../../../packages/platform/src/http.ts';
+import { buildApp, user, requirePermission, notFound, AppError, type Verifier } from '../../../packages/platform/src/http.ts';
 import { settingsStore, CONFIG_TOPIC } from '../../../packages/platform/src/settings.ts';
 import { newCard, review as fsrsReview, preview as fsrsPreview, Ratings, type Card } from './fsrs.ts';
 import { AttemptGraded, PracticeGraded, UserRegistered, UserDeleted, ConsentChanged, Topics, BattleFinished, BattleTopics } from '../../../packages/platform/src/contracts.ts';
@@ -496,7 +496,7 @@ export function createProgress(deps: { db: Db; bus: Bus; verify: Verifier; now?:
   /** Admin learning analytics. Aggregates only: no learner is identifiable. Questions need at least 20 answers. */
   /** Dashboard activity: learners active today and this week, questions answered, exams graded. Aggregates only. */
   app.get('/api/v2/management/activity-stats', async (req) => {
-    staff(req, 'admin', 'super_admin', 'analyst', 'support', 'content_lead', 'finance');
+    requirePermission(req, 'stats', 'admin', 'super_admin', 'analyst', 'support', 'content_lead', 'finance');
     const today = new Intl.DateTimeFormat('en-CA', { timeZone: 'Asia/Dhaka' }).format(now());
     const { rows: [r] } = await db.query<any>(`SELECT
         count(DISTINCT user_id) FILTER (WHERE day = $1::date)::int active_today,
@@ -510,7 +510,7 @@ export function createProgress(deps: { db: Db; bus: Bus; verify: Verifier; now?:
 
   /** One learner's progress for support: totals and the last 30 days. Audited. */
   app.get('/api/v2/management/learners/:userId/progress', async (req) => {
-    const me = staff(req, 'support', 'admin');
+    const me = requirePermission(req, 'learners', 'support', 'admin');
     const { userId } = z.object({ userId: z.string().uuid() }).parse(req.params);
     const { rows: [stats] } = await db.query(`SELECT xp_total, current_streak, longest_streak, last_active_day, attempts_graded, questions_answered, questions_correct
       FROM learner_stats WHERE user_id = $1`, [userId]);
@@ -565,7 +565,7 @@ export function createProgress(deps: { db: Db; bus: Bus; verify: Verifier; now?:
 
   /** Staff per-learner behavior & answering-time summary + chronological interaction timeline. */
   app.get('/api/v2/management/learners/:userId/behavior', async (req) => {
-    staff(req, 'support', 'admin', 'super_admin', 'analyst');
+    requirePermission(req, 'learners', 'support', 'admin', 'super_admin', 'analyst');
     const { userId } = z.object({ userId: z.string().uuid() }).parse(req.params);
     const { limit } = z.object({ limit: z.coerce.number().int().min(10).max(200).default(80) }).parse(req.query);
     const [summaryRes, screensRes, eventsRes] = await Promise.all([
@@ -629,7 +629,7 @@ export function createProgress(deps: { db: Db; bus: Bus; verify: Verifier; now?:
 
   /** In-app notification to every current learner. Recorded in broadcasts and the audit log. */
   app.post('/api/v2/management/notifications/broadcast', { bodyLimit: 2 * 1024 * 1024 }, async (req, reply) => {
-    const me = staff(req, 'admin', 'super_admin');
+    const me = requirePermission(req, 'exams', 'admin', 'super_admin');
     const b = z.object({ title: z.string().trim().min(1).max(120), body: z.string().trim().min(1).max(1000),
       targetRoute: z.string().regex(/^\/[A-Za-z0-9/_-]*$/).optional(), externalUrl: z.string().url().startsWith('https://').optional(),
       imageUrl: z.string().url().startsWith('https://').max(500).optional(),
@@ -658,7 +658,7 @@ export function createProgress(deps: { db: Db; bus: Bus; verify: Verifier; now?:
   });
 
   app.get('/api/v2/management/notifications/history', async (req) => {
-    staff(req, 'admin', 'super_admin', 'support');
+    requirePermission(req, 'exams', 'admin', 'super_admin', 'support');
     const { rows } = await db.query(`SELECT b.id, b.title, b.body, b.target_route, b.external_url, b.image_url, b.audience, b.audience_label, b.sent_by, b.recipients, b.created_at,
         (SELECT count(*)::int FROM notifications n WHERE n.dedupe_key = 'broadcast:' || b.id::text AND n.read_at IS NOT NULL) read_count
       FROM broadcasts b ORDER BY b.created_at DESC LIMIT 50`);
@@ -666,7 +666,7 @@ export function createProgress(deps: { db: Db; bus: Bus; verify: Verifier; now?:
   });
 
   app.get('/api/v2/management/analytics/learning', async (req, reply) => {
-    staff(req, 'super_admin', 'admin', 'analyst', 'content_lead');
+    requirePermission(req, 'stats', 'super_admin', 'admin', 'analyst', 'content_lead');
     const { days } = z.object({ days: z.coerce.number().int().min(1).max(90).default(14) }).parse(req.query);
     const since = new Date(Date.now() - days * 86_400_000).toISOString().slice(0, 10);
     const [daily, topics, hardest, distractors, totals] = await Promise.all([

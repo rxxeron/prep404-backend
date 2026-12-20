@@ -3,7 +3,7 @@
 import { z } from 'zod';
 import type { Db } from '../../../packages/platform/src/db.ts';
 import { consumeOnce, audit, type Bus, type EventEnvelope } from '../../../packages/platform/src/events.ts';
-import { buildApp, user, staff, notFound, conflict, AppError, type Verifier } from '../../../packages/platform/src/http.ts';
+import { buildApp, user, requirePermission, notFound, conflict, AppError, type Verifier } from '../../../packages/platform/src/http.ts';
 import { Topics, UserDeleted, BattleTopics, EntitlementChanged } from '../../../packages/platform/src/contracts.ts';
 import { AiMetricsTracker, evaluateHandover, toPrometheusText, type HandoverDecision } from './telemetry.ts';
 import { diagnoseMistakePrerequisites, expandGraphQuery } from './graph.ts';
@@ -320,7 +320,7 @@ export function createAi(deps: { db: Db; bus: Bus; verify: Verifier; llm: Llm; m
 
   /** Fleet nodes with health + rolling AI telemetry metrics, for the admin panel. Base URLs are shown to staff only. */
   app.get('/api/v2/management/ai/fleet', async (req) => {
-    staff(req, 'admin', 'super_admin');
+    requirePermission(req, 'audit', 'admin', 'super_admin');
     const { rows } = await db.query(`SELECT id, base_url, priority, is_active, last_ok_at,
         (is_active AND last_ok_at > $1::timestamptz - interval '5 minutes') healthy FROM fleet_nodes ORDER BY priority DESC, id`, [now()]);
     const snap = metrics.snapshot();
@@ -334,7 +334,7 @@ export function createAi(deps: { db: Db; bus: Bus; verify: Verifier; llm: Llm; m
 
   /** Rolling AI harness telemetry: error rate, failure rate, handover rate, p50/p95 latency, degraded state. */
   app.get('/api/v2/management/ai/metrics', async (req) => {
-    staff(req, 'admin', 'super_admin', 'support', 'content_lead');
+    requirePermission(req, 'audit', 'admin', 'super_admin', 'support', 'content_lead');
     return {
       modalConfigured: Boolean(deps.modal),
       ...metrics.snapshot(),
@@ -348,7 +348,7 @@ export function createAi(deps: { db: Db; bus: Bus; verify: Verifier; llm: Llm; m
 
   /** Staff-authenticated Prometheus exposition endpoint via gateway. */
   app.get('/api/v2/management/ai/prometheus', async (req, reply) => {
-    staff(req, 'admin', 'super_admin', 'support', 'analyst');
+    requirePermission(req, 'audit', 'admin', 'super_admin', 'support', 'analyst');
     return reply.type('text/plain; version=0.0.4; charset=utf-8').send(toPrometheusText(metrics.snapshot()));
   });
 
@@ -464,7 +464,7 @@ export function createAi(deps: { db: Db; bus: Bus; verify: Verifier; llm: Llm; m
 
   /** Staff: generate MCQs distributed by university & subject marking weights, enforcing strict 7-day no-repeat. */
   app.post('/api/v2/management/ai/generate-blueprint-questions', async (req) => {
-    const me = staff(req, 'question_setter', 'content_lead', 'reviewer', 'admin', 'super_admin');
+    const me = requirePermission(req, 'questions', 'question_setter', 'content_lead', 'reviewer', 'admin', 'super_admin');
     const b = z.object({
       universityCode: z.string().trim().min(2).max(40).default('BUET'),
       totalQuestions: z.number().int().min(1).max(30).default(10),
@@ -676,7 +676,7 @@ export function createAi(deps: { db: Db; bus: Bus; verify: Verifier; llm: Llm; m
 
   /** Staff: blind-solve AI cross-check verifier for draft or reported questions. */
   app.post('/api/v2/management/ai/crosscheck-question', async (req) => {
-    const me = staff(req, 'reviewer', 'content_lead', 'question_setter', 'admin', 'super_admin');
+    const me = requirePermission(req, 'questions', 'reviewer', 'content_lead', 'question_setter', 'admin', 'super_admin');
     const b = z.object({
       stem: z.string().trim().min(5).max(4000),
       options: z.array(z.string().trim().min(1).max(500)).length(4),
@@ -778,7 +778,7 @@ export function createAi(deps: { db: Db; bus: Bus; verify: Verifier; llm: Llm; m
 
   /** Staff/Mentor: AI co-pilot to draft a Socratic mentor reply OR cross-check a mentor's written reply before sending. */
   app.post('/api/v2/management/ai/mentor-assist', async (req) => {
-    const me = staff(req, 'admin', 'super_admin', 'support', 'content_lead', 'reviewer');
+    const me = requirePermission(req, 'support', 'admin', 'super_admin', 'support', 'content_lead', 'reviewer');
     return runMentorAssist(me.userId, req.body);
   });
 
@@ -802,7 +802,7 @@ export function createAi(deps: { db: Db; bus: Bus; verify: Verifier; llm: Llm; m
   /** Drafts of new questions modelled on a seed question, written by the fleet model. Nothing is saved here: a setter
    *  edits a draft and submits it through content, where it goes to review like any other question. */
   app.post('/api/v2/management/ai/generate-variants', async (req) => {
-    const me = staff(req, 'question_setter', 'content_lead', 'reviewer', 'admin');
+    const me = requirePermission(req, 'questions', 'question_setter', 'content_lead', 'reviewer', 'admin');
     const b = z.object({ seedStem: z.string().trim().min(5).max(4000), seedOptions: z.array(z.string().max(500)).max(6).optional(),
       subjectName: z.string().trim().max(80).optional(), difficulty: z.enum(['easy', 'medium', 'hard']).default('medium'),
       count: z.number().int().min(1).max(5).default(3), language: z.enum(['bn', 'en', 'mixed']).default('mixed') }).parse(req.body);
@@ -847,7 +847,7 @@ export function createAi(deps: { db: Db; bus: Bus; verify: Verifier; llm: Llm; m
   deps.bus.subscribe('ai', [BattleTopics.entitlementChanged, Topics.userDeleted], onEvent);
   // ---------- moderation of reported AI replies ----------
   app.get('/api/v2/management/ai-response-reports', async (req) => {
-    staff(req, 'admin', 'content_lead', 'support');
+    requirePermission(req, 'support', 'admin', 'content_lead', 'support');
     const f = z.object({ status: z.enum(['open', 'actioned', 'dismissed', 'all']).default('open'),
       limit: z.coerce.number().int().min(1).max(200).default(50) }).parse(req.query);
     // the learner question that led to the reply is included; the conversation owner is not
@@ -860,7 +860,7 @@ export function createAi(deps: { db: Db; bus: Bus; verify: Verifier; llm: Llm; m
     return { items: rows };
   });
   app.post('/api/v2/management/ai-response-reports/:id/review', async (req) => {
-    const me = staff(req, 'admin', 'content_lead', 'support'); const { id } = z.object({ id: z.string().uuid() }).parse(req.params);
+    const me = requirePermission(req, 'support', 'admin', 'content_lead', 'support'); const { id } = z.object({ id: z.string().uuid() }).parse(req.params);
     const b = z.object({ status: z.enum(['actioned', 'dismissed']), note: z.string().trim().min(3).max(1000) }).parse(req.body);
     return db.tx(async (q) => {
       const { rows: [r] } = await q.query<any>(`UPDATE response_reports SET status = $2, review_note = $3, reviewed_by = $4, reviewed_at = now()

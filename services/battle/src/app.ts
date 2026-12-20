@@ -7,7 +7,7 @@ import type { FastifyRequest } from 'fastify';
 const WS_PROTOCOL = 'prep404.bearer';
 import type { Db } from '../../../packages/platform/src/db.ts';
 import { emit, consumeOnce, type Bus, type EventEnvelope } from '../../../packages/platform/src/events.ts';
-import { buildApp, user, staff, notFound, AppError, type Verifier } from '../../../packages/platform/src/http.ts';
+import { buildApp, user, requirePermission, notFound, AppError, type Verifier } from '../../../packages/platform/src/http.ts';
 import { ExamPublished, ExamCancelled, QuestionApproved, QuestionWithdrawn, BlueprintPublished, UserDeleted, Topics, BattleFinished, BattleTopics } from '../../../packages/platform/src/contracts.ts';
 import { BattleEngine, elo, type FinishedMatch, type Schedule } from './engine.ts';
 
@@ -201,7 +201,7 @@ export function createBattle(deps: { db: Db; bus: Bus; verify: Verifier; schedul
   // ---------- moderation ----------
   const CONTACT = /(\+?88)?01[3-9]\d{8}|[\w.+-]+@[\w-]+\.[\w.]+/;
   app.get('/api/v2/management/battle-reports', async (req) => {
-    staff(req, 'admin', 'support');
+    requirePermission(req, 'support', 'admin', 'support');
     const f = z.object({ status: z.enum(['open', 'in_review', 'resolved', 'dismissed', 'all']).default('open'),
       limit: z.coerce.number().int().min(1).max(200).default(50) }).parse(req.query);
     const { rows } = await db.query(`SELECT r.id, r.match_id, r.reporter_id, r.reported_id, r.reason, r.note, r.status, r.review_note, r.reviewed_by,
@@ -212,7 +212,7 @@ export function createBattle(deps: { db: Db; bus: Bus; verify: Verifier; schedul
   });
 
   app.post('/api/v2/management/battle-reports/:id/review', async (req) => {
-    const me = staff(req, 'admin', 'support'); const { id } = z.object({ id: z.string().uuid() }).parse(req.params);
+    const me = requirePermission(req, 'support', 'admin', 'support'); const { id } = z.object({ id: z.string().uuid() }).parse(req.params);
     const b = z.object({ status: z.enum(['in_review', 'resolved', 'dismissed']),
       note: z.string().trim().min(3).max(1000).refine((v) => !CONTACT.test(v), 'do not include phone numbers or email addresses') }).parse(req.body);
     const { rows: [r] } = await db.query<any>(`UPDATE match_reports SET status = $2, review_note = $3, reviewed_by = $4, reviewed_at = now()

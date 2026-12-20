@@ -4,7 +4,7 @@
 import { z } from 'zod';
 import type { Db, Queryable } from '../../../packages/platform/src/db.ts';
 import { consumeOnce, audit, type Bus, type EventEnvelope } from '../../../packages/platform/src/events.ts';
-import { buildApp, user, staff, notFound, conflict, AppError, type Verifier } from '../../../packages/platform/src/http.ts';
+import { buildApp, user, requirePermission, notFound, conflict, AppError, type Verifier } from '../../../packages/platform/src/http.ts';
 import { AttemptGraded, PracticeGraded, UserRegistered, ProfileChanged, UserDeleted, BattleFinished, Topics, BattleTopics } from '../../../packages/platform/src/contracts.ts';
 import { settingsStore, CONFIG_TOPIC } from '../../../packages/platform/src/settings.ts';
 import { teaching } from './teaching.ts';
@@ -189,12 +189,12 @@ export function createCommunity(deps: { db: Db; bus: Bus; verify: Verifier; now?
 
   // ---------------- staff: circles ----------------
   app.get('/api/v2/management/community/circles', async (req) => {
-    staff(req, ...MOD_ROLES);
+    requirePermission(req, 'audit', ...MOD_ROLES);
     const { rows } = await db.query(`SELECT c.*, (SELECT count(*)::int FROM circle_members m WHERE m.circle_id = c.id) members FROM circles c ORDER BY c.track, c.level_band, c.name`);
     return { items: rows };
   });
   app.post('/api/v2/management/community/circles', async (req, reply) => {
-    const me = staff(req, ...MOD_ROLES);
+    const me = requirePermission(req, 'audit', ...MOD_ROLES);
     const b = z.object({ slug: z.string().trim().regex(/^[a-z0-9-]{3,60}$/), name: z.string().trim().min(3).max(80), nameBn: z.string().trim().max(80).optional(),
       track: z.enum(TRACKS), levelBand: z.enum(['foundation', 'core', 'advanced']), description: z.string().trim().max(500).optional(),
       isActive: z.boolean().default(true) }).parse(req.body);
