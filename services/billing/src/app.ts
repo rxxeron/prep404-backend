@@ -1127,7 +1127,7 @@ export function createBilling(deps: { db: Db; bus: Bus; verify: Verifier; webhoo
 
   /** Every payment, newest first, with filters, plus the headline totals for the billing screen. */
   app.get('/api/v2/management/billing/payments', async (req) => {
-    staff(req, 'finance', 'admin', 'super_admin', 'support');
+    staff(req, 'finance', 'admin', 'super_admin');
     const f = z.object({ status: z.enum(['pending', 'succeeded', 'failed', 'refunded', 'under_review']).optional(),
       provider: z.enum(['bkash', 'nagad', 'sslcommerz', 'manual']).optional(), userId: z.string().uuid().optional(),
       limit: z.coerce.number().int().min(1).max(200).default(50), offset: z.coerce.number().int().min(0).max(100_000).default(0) }).parse(req.query);
