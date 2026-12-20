@@ -121,6 +121,21 @@ test('mentors: contact details refused, limit of 3 open, claim, reply redacted, 
   assert.equal((await call(community.app, 'GET', '/api/v2/management/mentor/requests', mentor)).body.stats.avg_rating, 5);
   assert.equal((await call(community.app, 'GET', '/api/v2/management/mentor/requests', mentor)).body.stats.my_replies, 1);
   assert.equal((await call(community.app, 'GET', '/api/v2/management/mentor/requests', mentor2)).body.stats.my_replies, 0, 'replies are counted per mentor');
+  const stats = async (who: string) => (await call(community.app, 'GET', '/api/v2/management/mentor/requests', who)).body.stats;
+  assert.deepEqual([(await stats(mentor)).my_rating, (await stats(mentor2)).my_rating], [5, null], 'a rating belongs to the mentor who earned it');
+  const open = (await call(community.app, 'GET', '/api/v2/management/mentor/requests?status=open', mentor2)).body.items[0];
+  await call(community.app, 'POST', `/api/v2/management/mentor/requests/${open.id}/claim`, mentor2);
+  assert.deepEqual([(await stats(mentor)).my_claimed, (await stats(mentor2)).my_claimed], [0, 1]);
+});
+
+test('mentors: a question typed in Bangla is tagged Bangla whatever language the app is set to', async () => {
+  const tag = async (body: object) => {
+    const { id } = (await call(community.app, 'POST', '/api/v2/mentor/requests', tok[2], { subject: 'Torque direction', ...body })).body;
+    return (await call(community.app, 'GET', `/api/v2/mentor/requests/${id}`, tok[2])).body.language;
+  };
+  assert.equal(await tag({ message: 'Torque এর দিক কীভাবে বের করব?', language: 'en' }), 'bn');
+  assert.equal(await tag({ message: 'How do I find the direction?', myAttempt: 'আমি ডান হাতের নিয়ম চেষ্টা করেছি', language: 'en' }), 'bn');
+  assert.equal(await tag({ message: 'How do I find the direction?', language: 'en' }), 'en');
 });
 
 test('account deletion removes community data', async () => {

@@ -215,6 +215,8 @@ export function createCommunity(deps: { db: Db; bus: Bus; verify: Verifier; now?
     const b = z.object({ subject: noContact(z.string().trim().min(3).max(80)), message: noContact(z.string().trim().min(10).max(2000)),
       questionId: z.string().uuid().optional(), myAttempt: noContact(z.string().trim().max(1000)).optional(),
       hintsSeen: z.number().int().min(0).max(5).optional(), language: z.enum(['bn', 'en']).default('bn') }).parse(req.body);
+    // the app sends its own display language, which says nothing about a question typed in Bangla
+    const language = /[\u0980-\u09FF]/.test(`${b.message} ${b.myAttempt ?? ''}`) ? 'bn' : b.language;
     const out = await db.tx(async (q) => {
       // the learner row may not have arrived yet (registration event in flight): create it here, unless deleted,
       // and hold it so the open-request cap is checked one request at a time
@@ -224,7 +226,7 @@ export function createCommunity(deps: { db: Db; bus: Bus; verify: Verifier; now?
       const { rows: [n] } = await q.query<any>(`SELECT count(*)::int n FROM mentor_requests WHERE learner_id = $1 AND status IN ('open', 'claimed', 'answered')`, [me.userId]);
       if (n.n >= MENTOR_OPEN_LIMIT) throw new AppError(429, 'too_many_open', `you already have ${MENTOR_OPEN_LIMIT} open questions with mentors; close one first`);
       const { rows: [r] } = await q.query<any>(`INSERT INTO mentor_requests (learner_id, subject, question_id, language, context) VALUES ($1,$2,$3,$4,$5) RETURNING id`,
-        [me.userId, b.subject, b.questionId ?? null, b.language, JSON.stringify({ myAttempt: b.myAttempt ?? null, hintsSeen: b.hintsSeen ?? 0 })]);
+        [me.userId, b.subject, b.questionId ?? null, language, JSON.stringify({ myAttempt: b.myAttempt ?? null, hintsSeen: b.hintsSeen ?? 0 })]);
       await q.query(`INSERT INTO mentor_messages (request_id, author_type, author_id, body) VALUES ($1, 'learner', $2, $3)`, [r.id, me.userId, b.message]);
       return { id: r.id, status: 'open' };
     });
@@ -297,6 +299,8 @@ export function createCommunity(deps: { db: Db; bus: Bus; verify: Verifier; now?
       ORDER BY CASE r.status WHEN 'open' THEN 0 WHEN 'claimed' THEN 1 ELSE 2 END, r.created_at LIMIT 100`, [f.status ?? null, f.mine, me.userId]);
     const { rows: [s] } = await db.query(`SELECT count(*) FILTER (WHERE status = 'open')::int open, count(*) FILTER (WHERE status = 'claimed')::int claimed,
         count(*) FILTER (WHERE status = 'answered')::int answered, round(avg(learner_rating)::numeric, 1)::float avg_rating,
+        count(*) FILTER (WHERE status = 'claimed' AND mentor_id = $1)::int my_claimed,
+        round((avg(learner_rating) FILTER (WHERE mentor_id = $1))::numeric, 1)::float my_rating,
         (SELECT count(*)::int FROM mentor_messages m WHERE m.author_type = 'mentor' AND m.author_id = $1) my_replies FROM mentor_requests`, [me.userId]);
     return { stats: s, items: rows };
   });
