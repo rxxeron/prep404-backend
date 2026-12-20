@@ -246,6 +246,46 @@ export function createProgress(deps: { db: Db; bus: Bus; verify: Verifier; now?:
       last7Days: week, weakestTopics: topics };
   });
 
+  /** Learner insights alias used by the History "Where you stand" screen. */
+  app.get('/api/v2/me/insights', async (req) => {
+    const me = user(req);
+    const { rows: [s] } = await db.query<any>(`SELECT * FROM learner_stats WHERE user_id = $1`, [me.userId]);
+    const today = dhakaDay(new Date());
+    const { rows: week } = await db.query<any>(
+      `SELECT day, questions, correct, xp FROM daily_activity WHERE user_id = $1 AND day > $2::date - 7 ORDER BY day`,
+      [me.userId, today],
+    );
+    const { rows: topics } = await db.query<any>(
+      `SELECT topic_id, seen, correct, ewma FROM topic_mastery WHERE user_id = $1 ORDER BY ewma ASC LIMIT 10`,
+      [me.userId],
+    );
+    const { rows: strongest } = await db.query<any>(
+      `SELECT topic_id, seen, correct, ewma FROM topic_mastery WHERE user_id = $1 ORDER BY ewma DESC LIMIT 5`,
+      [me.userId],
+    );
+    const answered = Number(s?.questions_answered ?? 0);
+    const correct = Number(s?.questions_correct ?? 0);
+    const accuracyPct = answered > 0 ? Math.round((correct / answered) * 100) : 0;
+    const activeDays = week.length;
+    const readinessScore = Math.min(100, Math.round(accuracyPct * 0.7 + (activeDays / 7) * 30));
+    return {
+      xp: Number(s?.xp_total ?? 0),
+      readinessScore,
+      accuracyPct,
+      streak: {
+        current: s?.current_streak ?? 0,
+        longest: s?.longest_streak ?? 0,
+        freezes: s?.streak_freezes ?? 0,
+        lastActiveDay: s?.last_active_day ?? null,
+        consistency: activeDays / 7 >= 0.8 ? 'high' : activeDays / 7 >= 0.5 ? 'moderate' : 'developing',
+      },
+      totals: { attempts: s?.attempts_graded ?? 0, answered, correct },
+      last7Days: week,
+      weakestTopics: topics,
+      strongestTopics: strongest,
+    };
+  });
+
   // ---------- daily goal, reminder and the Today screen ----------
   const Goal = z.object({ dailyMinutes: z.number().int().min(5).max(180),
     reminderAt: z.string().regex(/^([01]\d|2[0-3]):[0-5]\d$/).nullable() });           // HH:MM, Asia/Dhaka
@@ -467,10 +507,28 @@ export function createProgress(deps: { db: Db; bus: Bus; verify: Verifier; now?:
     const k = req.ip, t = Date.now(), cur = logBudget.get(k);
     const used = cur && t - cur.at < 60_000 ? cur : { at: t, n: 0 };
     // the budget is checked on the raw count first, so an over-budget batch is refused before it is validated
-    const raw = (req.body as any)?.entries; const count = Array.isArray(raw) ? raw.length : 0;
+    const bodyObj = (req.body && typeof req.body === 'object') ? (req.body as Record<string, unknown>) : {};
+    const raw = Array.isArray(bodyObj.entries) ? bodyObj.entries : Array.isArray(bodyObj.logs) ? bodyObj.logs : [];
+    const count = raw.length;
     if (used.n + count > 200) return reply.status(429).send({ error: 'rate_limited' });
+    const normalizedEntries = raw.map((item: any) => {
+      if (!item || typeof item !== 'object') return item;
+      const lvl = String(item.level ?? item.severity ?? 'info').toLowerCase();
+      const level = (['debug', 'info', 'warn', 'error', 'fatal'] as const).includes(lvl as any)
+        ? lvl
+        : lvl === 'warning' ? 'warn' : 'info';
+      const message = String(item.message ?? item.msg ?? item.error ?? '').slice(0, 4000);
+      const at = item.at ?? item.timestamp;
+      return {
+        level,
+        message,
+        context: item.context && typeof item.context === 'object' ? item.context : undefined,
+        appVersion: typeof item.appVersion === 'string' ? item.appVersion : undefined,
+        at: typeof at === 'string' ? at.slice(0, 40) : undefined,
+      };
+    });
     const b = z.object({ entries: z.array(z.object({ level: z.enum(['debug', 'info', 'warn', 'error', 'fatal']), message: z.string().min(1).max(4000),
-      context: z.record(z.unknown()).optional(), appVersion: z.string().max(40).optional(), at: z.string().max(40).optional() })).min(1).max(50) }).parse(req.body);
+      context: z.record(z.unknown()).optional(), appVersion: z.string().max(40).optional(), at: z.string().max(40).optional() })).min(1).max(50) }).parse({ entries: normalizedEntries });
     if (used.n + b.entries.length > 200) return reply.status(429).send({ error: 'rate_limited' });
     used.n += b.entries.length; logBudget.set(k, used);
     if (logBudget.size > 10_000) logBudget.clear();
@@ -684,6 +742,159 @@ export function createProgress(deps: { db: Db; bus: Bus; verify: Verifier; now?:
     ]);
     reply.header('cache-control', 'private, max-age=60');
     return { days, totals: totals.rows[0], daily: daily.rows, weakestTopics: topics.rows, hardestQuestions: hardest.rows, suspectKeys: distractors.rows };
+  });
+
+  // ---------- Observability Hub APIs (Prometheus, Sentry, PostHog) ----------
+  app.get('/api/v2/management/observability/prometheus', async (req, reply) => {
+    requirePermission(req, 'audit', 'admin', 'super_admin', 'support', 'analyst');
+    const promBase = (process.env.PROMETHEUS_URL || 'http://prometheus:9090').replace(/\/$/, '');
+    const queryProm = async (expr: string) => {
+      try {
+        const r = await fetch(`${promBase}/api/v1/query?query=${encodeURIComponent(expr)}`, { signal: AbortSignal.timeout(4000) });
+        if (!r.ok) return null;
+        const j: any = await r.json();
+        return j?.data?.result ?? [];
+      } catch {
+        return null;
+      }
+    };
+    let targets: any[] = [];
+    let reachable = false;
+    try {
+      const tr = await fetch(`${promBase}/api/v1/targets`, { signal: AbortSignal.timeout(4000) });
+      if (tr.ok) {
+        reachable = true;
+        const tj: any = await tr.json();
+        targets = (tj?.data?.activeTargets ?? []).map((t: any) => ({
+          job: t.labels?.job ?? 'unknown',
+          instance: t.labels?.instance ?? '',
+          health: t.health ?? 'unknown',
+          lastScrape: t.lastScrape ?? null,
+          lastScrapeDuration: Number(t.lastScrapeDuration ?? 0),
+          lastError: t.lastError || null,
+        }));
+      }
+    } catch {
+      reachable = false;
+    }
+    const [upSeries, aiReqs, aiErrs, aiHandovers, aiLatencyP95] = await Promise.all([
+      queryProm('up'),
+      queryProm('sum(prep404_ai_requests_total)'),
+      queryProm('sum(prep404_ai_errors_total)'),
+      queryProm('sum(prep404_ai_handovers_total)'),
+      queryProm('histogram_quantile(0.95, sum(rate(prep404_ai_latency_ms_bucket[15m])) by (le))'),
+    ]);
+    const scalar = (res: any[] | null) => (res && res[0]?.value?.[1] != null ? Number(res[0].value[1]) : null);
+    reply.header('cache-control', 'no-store');
+    return {
+      reachable,
+      targets,
+      summary: {
+        targetsUp: targets.filter((t) => t.health === 'up').length,
+        targetsTotal: targets.length,
+        upSeriesCount: upSeries?.length ?? 0,
+        aiRequestsTotal: scalar(aiReqs),
+        aiErrorsTotal: scalar(aiErrs),
+        aiHandoversTotal: scalar(aiHandovers),
+        aiLatencyP95Ms: scalar(aiLatencyP95),
+      },
+      checkedAt: new Date().toISOString(),
+    };
+  });
+
+  app.get('/api/v2/management/observability/sentry', async (req, reply) => {
+    requirePermission(req, 'audit', 'admin', 'super_admin', 'support', 'analyst');
+    const token = process.env.SENTRY_AUTH_TOKEN?.trim();
+    const org = (process.env.SENTRY_ORG || 'prep404').trim();
+    const dsnConfigured = Boolean(process.env.SENTRY_DSN?.trim());
+    let issues: any[] = [];
+    let apiConnected = false;
+    let apiError: string | null = null;
+    if (token) {
+      try {
+        const r = await fetch(`https://sentry.io/api/0/organizations/${encodeURIComponent(org)}/issues/?query=is%3Aunresolved&limit=25`, {
+          headers: { Authorization: `Bearer ${token}` },
+          signal: AbortSignal.timeout(5000),
+        });
+        if (r.ok) {
+          apiConnected = true;
+          const raw: any[] = await r.json();
+          issues = raw.map((x) => ({
+            id: x.id,
+            shortId: x.shortId,
+            title: x.title,
+            culprit: x.culprit,
+            level: x.level,
+            count: Number(x.count ?? 0),
+            userCount: Number(x.userCount ?? 0),
+            project: x.project?.slug ?? 'unknown',
+            lastSeen: x.lastSeen,
+            permalink: x.permalink,
+          }));
+        } else {
+          apiError = `Sentry API returned HTTP ${r.status}`;
+        }
+      } catch (err: any) {
+        apiError = err?.message || 'Sentry API unreachable';
+      }
+    }
+    reply.header('cache-control', 'no-store');
+    return {
+      org,
+      dsnConfigured,
+      apiConnected,
+      apiError,
+      unresolvedCount: issues.length,
+      issues,
+      dashboardUrl: `https://${org}.sentry.io/issues/`,
+      checkedAt: new Date().toISOString(),
+    };
+  });
+
+  app.get('/api/v2/management/observability/posthog', async (req, reply) => {
+    requirePermission(req, 'audit', 'admin', 'super_admin', 'support', 'analyst');
+    const host = (process.env.POSTHOG_HOST || 'https://us.i.posthog.com').replace(/\/$/, '');
+    const configured = Boolean(process.env.POSTHOG_API_KEY?.trim());
+    const [totalsRes, topEventsRes, topScreensRes, answerTimingRes] = await Promise.all([
+      db.query<any>(`SELECT
+          count(*)::int AS events_7d,
+          count(*) FILTER (WHERE occurred_at >= now() - interval '24 hours')::int AS events_24h,
+          count(DISTINCT user_id)::int AS active_learners_7d,
+          count(DISTINCT user_id) FILTER (WHERE occurred_at >= now() - interval '24 hours')::int AS active_learners_24h,
+          count(*) FILTER (WHERE event_name = 'app_opened')::int AS app_opens_7d,
+          count(DISTINCT session_id) FILTER (WHERE session_id <> '')::int AS sessions_7d
+        FROM learner_behavior_events
+        WHERE occurred_at >= now() - interval '7 days'`),
+      db.query<any>(`SELECT event_name, count(*)::int AS count, count(DISTINCT user_id)::int AS unique_users
+        FROM learner_behavior_events
+        WHERE occurred_at >= now() - interval '7 days'
+        GROUP BY event_name ORDER BY count DESC LIMIT 12`),
+      db.query<any>(`SELECT screen_name, count(*)::int AS views, round(avg(duration_ms))::int AS avg_duration_ms
+        FROM learner_behavior_events
+        WHERE occurred_at >= now() - interval '7 days' AND screen_name IS NOT NULL AND screen_name <> ''
+        GROUP BY screen_name ORDER BY views DESC LIMIT 10`),
+      db.query<any>(`SELECT
+          count(*)::int AS answered_count,
+          round(avg(duration_ms))::int AS avg_answer_ms,
+          round(percentile_cont(0.5) WITHIN GROUP (ORDER BY duration_ms))::int AS median_answer_ms
+        FROM learner_behavior_events
+        WHERE occurred_at >= now() - interval '7 days'
+          AND event_name = 'question_answered'
+          AND duration_ms IS NOT NULL`),
+    ]);
+    reply.header('cache-control', 'no-store');
+    return {
+      configured,
+      host,
+      dashboardUrl: host.includes('eu.') ? 'https://eu.posthog.com' : 'https://us.posthog.com',
+      summary: {
+        ...(totalsRes.rows[0] ?? {}),
+        ...(answerTimingRes.rows[0] ?? {}),
+      },
+      topEvents: topEventsRes.rows,
+      topScreens: topScreensRes.rows,
+      checkedAt: new Date().toISOString(),
+    };
   });
 
   return { app, onEvent, closeWeek, closeOverdue, sendReminders };

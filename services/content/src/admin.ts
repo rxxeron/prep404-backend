@@ -135,7 +135,8 @@ export function contentAdmin(app: FastifyInstance, deps: { db: Db }) {
         coalesce((SELECT json_agg(json_build_object('id', c.id, 'label', c.label, 'semester', c.semester, 'applicationsOpen', c.applications_open, 'applicationsClose', c.applications_close,
           'examDate', c.exam_date, 'applicationFeePaisa', c.application_fee_paisa, 'sourceUrl', c.source_url, 'requirements', c.requirements, 'questionTypes', c.question_types) ORDER BY c.label)
           FROM admission_cycles c WHERE c.institution_id = i.id), '[]') cycles,
-        (SELECT count(*)::int FROM blueprints b JOIN admission_units u ON u.id = b.unit_id WHERE u.institution_id = i.id AND b.is_active) AS pattern_count
+        (SELECT count(*)::int FROM blueprints b JOIN admission_units u ON u.id = b.unit_id WHERE u.institution_id = i.id AND b.is_active) AS pattern_count,
+        (SELECT count(*)::int FROM exams e WHERE e.institution_code = i.code AND e.status != 'draft') AS exam_count
       FROM institutions i ORDER BY i.name`);
     return { institutions: rows };
   });
