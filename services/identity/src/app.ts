@@ -1,7 +1,7 @@
 // identity service: learner profile, consent ledger, academic targets, staff, audit log, support, account deletion.
 // The catalog lives in content; identity keeps each institution's units (catalog.changed) to check targets.
 import { z } from 'zod';
-import { createHash, createHmac, timingSafeEqual } from 'node:crypto';
+import { createHash, createHmac, randomBytes, timingSafeEqual } from 'node:crypto';
 import type { Db, Queryable } from '../../../packages/platform/src/db.ts';
 import { emit, consumeOnce, type Bus, type EventEnvelope } from '../../../packages/platform/src/events.ts';
 import { buildApp, user, staff, requirePermission, STAFF_PERMISSIONS, normalizePermissions, resolveStaffPermissions, notFound, conflict, AppError, type Verifier, type StaffPermission, type Principal } from '../../../packages/platform/src/http.ts';
@@ -1104,6 +1104,59 @@ export function createIdentity(deps: { db: Db; verify: Verifier; bus?: Bus; anon
       return reply.redirect('/_db_auth/login');
     });
   }
+
+  // ---------- Observability Auth Proxy (Grafana X-WEBAUTH-USER without anonymous access) ----------
+  const obsCookieName = 'p404_obs_sess';
+  const parseCookieHeader = (header: string | undefined): Record<string, string> => {
+    const out: Record<string, string> = {};
+    if (!header) return out;
+    for (const part of header.split(';')) {
+      const i = part.indexOf('=');
+      if (i > 0) out[part.slice(0, i).trim()] = decodeURIComponent(part.slice(i + 1).trim());
+    }
+    return out;
+  };
+
+  app.post('/api/v2/management/observability/session', async (req, reply) => {
+    const me = requirePermission(req, 'audit', 'admin', 'super_admin', 'support', 'analyst');
+    reply.header('cache-control', 'no-store');
+    const token = randomBytes(32).toString('hex');
+    const grafanaRole = me.staffRole === 'super_admin' || me.staffRole === 'admin' ? 'Admin' : 'Viewer';
+    const userLabel = `${me.staffRole ?? 'staff'}-${me.userId.slice(0, 8)}`;
+    const exp = Date.now() + 7200_000;
+    if (deps.kv?.set) {
+      await deps.kv.set(`obs_sess:${token}`, JSON.stringify({ userId: me.userId, user: userLabel, role: grafanaRole, exp }));
+    }
+    const secureFlag = process.env.NODE_ENV === 'production' || process.env.APP_ENV === 'production' ? '; Secure' : '';
+    reply.header(
+      'set-cookie',
+      `${obsCookieName}=${token}; Path=/grafana; HttpOnly; SameSite=None; Max-Age=7200${secureFlag}`,
+    );
+    return { ok: true, user: userLabel, role: grafanaRole, ttlSeconds: 7200 };
+  });
+
+  app.get('/_obs_auth/check', async (req, reply) => {
+    reply.header('cache-control', 'no-store');
+    const token = parseCookieHeader(req.headers.cookie)[obsCookieName];
+    if (token && /^[a-f0-9]{64}$/.test(token) && deps.kv?.get) {
+      const raw = await deps.kv.get(`obs_sess:${token}`);
+      if (raw) {
+        try {
+          const parsed = JSON.parse(raw) as { user?: string; role?: string; exp?: number };
+          if (parsed.user && parsed.role && (!parsed.exp || parsed.exp > Date.now())) {
+            return reply
+              .header('X-WEBAUTH-USER', parsed.user)
+              .header('X-WEBAUTH-ROLE', parsed.role)
+              .status(200)
+              .send({ ok: true });
+          }
+        } catch {
+          // Malformed Redis entry
+        }
+      }
+    }
+    return reply.status(401).send({ error: 'unauthenticated', message: 'Sign in at admin.prep404.app to view Grafana' });
+  });
 
   return { app, onEvent, syncStaffState };
 }

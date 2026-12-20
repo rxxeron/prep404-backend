@@ -9,10 +9,17 @@
 		Permissions-Policy "camera=(), microphone=(), geolocation=()"
 		-Server
 	}
+	handle /_obs_auth/check {
+		respond 404
+	}
 	handle /grafana* {
 		header {
 			X-Robots-Tag "noindex, nofollow"
 			Content-Security-Policy "frame-ancestors 'self' https://admin.prep404.app"
+		}
+		forward_auth identity:4141 {
+			uri /_obs_auth/check
+			copy_headers X-WEBAUTH-USER X-WEBAUTH-ROLE
 		}
 		reverse_proxy grafana:3000
 	}
