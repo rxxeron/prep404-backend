@@ -95,11 +95,13 @@ test('a mentor can change the name shown on the mentor site after approval, and 
 test('a staff member whose own sign-in is stale can resync their own access, even a super admin', async () => {
   const stale = await tok(STALE_ADMIN, 'super_admin', 6);   // no staff version claim at all behaves the same
   assert.equal((await inject(identity, 'GET', '/api/v2/management/staff', stale)).status, 403, 'refused before');
+  assert.equal((await inject(identity, 'GET', '/api/v2/staff/me', stale)).body.sessionInSync, false, 'the sites can tell the sign-in is stale');
   const r = await inject(identity, 'POST', '/api/v2/staff/me/resync', stale);
   assert.equal(r.status, 200);
   assert.deepEqual(claims.get(STALE_ADMIN), ['super_admin', 7]);
   assert.equal(JSON.parse((await kv.get(`staff:${STALE_ADMIN}`))!).v, 7);
   assert.equal((await inject(identity, 'GET', '/api/v2/management/staff', await tok(STALE_ADMIN, 'super_admin', 7))).status, 200, 'accepted after refreshing the sign-in');
+  assert.equal((await inject(identity, 'GET', '/api/v2/staff/me', await tok(STALE_ADMIN, 'super_admin', 7))).body.sessionInSync, true);
   const { rows } = await lite.query<any>(`SELECT action, actor_id FROM identity.audit_log WHERE target_id = $1`, [STALE_ADMIN]);
   assert.deepEqual(rows.map((x) => [x.action, x.actor_id]), [['staff.resync_self', STALE_ADMIN]]);
 });

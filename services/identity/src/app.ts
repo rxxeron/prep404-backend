@@ -497,6 +497,9 @@ export function createIdentity(deps: { db: Db; verify: Verifier; bus?: Bus; anon
       permissions: resolveStaffPermissions(s.role, custom),
       customPermissions: custom,
       hasCustomPermissions: custom !== null,
+      // false when this sign-in's role is refused by the staff check (older or missing staff version, or no
+      // Redis entry): every staff page will say "staff role required" until POST /api/v2/staff/me/resync + a token refresh
+      sessionInSync: me.staffRole === s.role,
     };
   });
 
