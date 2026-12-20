@@ -598,7 +598,7 @@ export function createBilling(deps: { db: Db; bus: Bus; verify: Verifier; webhoo
         try { const r = await sslVerifyAndSettle(b.val_id, b.tran_id, req.log); status = r === 'rejected' || r === 'unknown_payment' ? 'failed' : r; }
         catch (err) { req.log.error({ err }, 'sslcommerz return verify failed'); }  // the IPN will settle it
       }
-      const to = new URL(deps.payResultUrl ?? 'https://pay.prep404.com/result');
+      const to = new URL(deps.payResultUrl ?? 'https://pay.prep404.app/result');
       if (b.tran_id && /^[0-9a-f-]{36}$/i.test(b.tran_id)) to.searchParams.set('paymentId', b.tran_id);
       to.searchParams.set('status', status);
       return reply.redirect(to.toString(), 303);
@@ -1127,7 +1127,7 @@ export function createBilling(deps: { db: Db; bus: Bus; verify: Verifier; webhoo
 
   /** Every payment, newest first, with filters, plus the headline totals for the billing screen. */
   app.get('/api/v2/management/billing/payments', async (req) => {
-    staff(req, 'finance', 'admin', 'super_admin');
+    staff(req, 'finance', 'admin', 'super_admin', 'support');
     const f = z.object({ status: z.enum(['pending', 'succeeded', 'failed', 'refunded', 'under_review']).optional(),
       provider: z.enum(['bkash', 'nagad', 'sslcommerz', 'manual']).optional(), userId: z.string().uuid().optional(),
       limit: z.coerce.number().int().min(1).max(200).default(50), offset: z.coerce.number().int().min(0).max(100_000).default(0) }).parse(req.query);
@@ -1146,7 +1146,7 @@ export function createBilling(deps: { db: Db; bus: Bus; verify: Verifier; webhoo
   });
 
   app.get('/api/v2/management/billing/review', async (req) => {
-    staff(req, 'finance');
+    staff(req, 'finance', 'admin');
     const { rows } = await db.query(`SELECT p.id, p.user_id, p.plan_code, p.provider, p.wallet, p.provider_txn_id, p.amount_paisa, p.payer_phone, p.review_reason, p.created_at,
         p.expires_at, s.amount_paisa sms_amount_paisa, s.balance_chain_ok sms_chain_ok, s.sender_number sms_sender, s.received_at sms_received_at,
         (s.id IS NOT NULL AND s.sender_number IS NOT DISTINCT FROM p.payer_phone AND p.payer_phone IS NOT NULL) sms_sender_matches,
@@ -1169,7 +1169,7 @@ export function createBilling(deps: { db: Db; bus: Bus; verify: Verifier; webhoo
     });
   });
   app.post('/api/v2/management/billing/payments/:id/verify', async (req) => {
-    const actor = staff(req, 'finance'); const { id } = req.params as { id: string };
+    const actor = staff(req, 'finance'); const { id } = z.object({ id: z.string().uuid() }).parse(req.params);
     const { approve, note } = z.object({ approve: z.boolean(), note: z.string().max(300).optional() }).parse(req.body);
     return db.tx(async (q) => {
       // the history trigger records who made the change (payment_events.actor_id)

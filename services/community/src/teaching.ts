@@ -14,7 +14,7 @@ import type { settingsStore } from '../../../packages/platform/src/settings.ts';
 const CODE_ALPHABET = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789';
 export const newJoinCode = () => Array.from({ length: 8 }, () => CODE_ALPHABET[randomInt(CODE_ALPHABET.length)]).join('');
 const TRACKS = ['engineering', 'medical', 'du_science', 'du_business', 'du_arts', 'private_university', 'hsc'] as const;
-const MENTOR_STAFF = ['question_setter', 'reviewer', 'content_lead', 'admin'] as const;
+const MENTOR_STAFF = ['question_setter', 'reviewer', 'content_lead', 'admin', 'support'] as const;
 const DECIDERS = ['admin', 'support'] as const;
 const Id = z.object({ id: z.string().uuid() });
 
@@ -101,7 +101,7 @@ export function teaching(app: FastifyInstance, db: Db, cfg: Settings, now: () =>
 
   async function teacher(req: FastifyRequest): Promise<Principal> {
     const me = user(req);
-    if (me.staffRole === 'super_admin' || me.staffRole === 'admin') return me;
+    if (me.staffRole === 'super_admin' || me.staffRole === 'admin' || me.staffPermissions?.includes('classrooms')) return me;
     if (me.isGuest || !(await approved(db, me.userId, 'teacher'))) throw forbidden('an approved teacher account is required');
     return me;
   }

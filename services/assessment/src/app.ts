@@ -341,7 +341,7 @@ export function createAssessment(deps: { db: Db; kv: KV; bus: Bus; verify: Verif
   }
 
   app.put('/api/v2/attempts/:id/answers', async (req, reply) => {
-    const me = user(req); const { id } = req.params as { id: string }; const body = AnswerSet.parse(req.body);
+    const me = user(req); const { id } = z.object({ id: z.string().uuid() }).parse(req.params); const body = AnswerSet.parse(req.body);
     const a = await ownedOpenAttempt(id, me.userId);
     if (a.status !== 'in_progress') throw conflict('attempt_closed', 'attempt is no longer open');
     if (now().getTime() > new Date(a.deadline_at).getTime() + GRACE_MS) throw conflict('deadline_passed', 'deadline has passed');
@@ -359,7 +359,7 @@ export function createAssessment(deps: { db: Db; kv: KV; bus: Bus; verify: Verif
   });
 
   app.post('/api/v2/attempts/:id/submit', async (req, reply) => {
-    const me = user(req); const { id } = req.params as { id: string };
+    const me = user(req); const { id } = z.object({ id: z.string().uuid() }).parse(req.params);
     const idem = z.string().min(8).max(128).parse(req.headers['idempotency-key']);
     const body = AnswerSet.parse(req.body);
     const hash = createHash('sha256').update(JSON.stringify(body)).digest();
@@ -409,7 +409,7 @@ export function createAssessment(deps: { db: Db; kv: KV; bus: Bus; verify: Verif
     } else out.reviewAvailableAt = a.closes_at;
     return out;
   }
-  app.get('/api/v2/attempts/:id', async (req) => result((req.params as any).id, user(req).userId));
+  app.get('/api/v2/attempts/:id', async (req) => result(z.object({ id: z.string().uuid() }).parse(req.params).id, user(req).userId));
 
   const names = async (ids: string[]) => {
     if (!ids.length) return new Map<string, string>();
@@ -625,7 +625,7 @@ export function createAssessment(deps: { db: Db; kv: KV; bus: Bus; verify: Verif
   });
 
   app.post('/api/v2/attempts/:id/integrity', async (req, reply) => {
-    const me = user(req); const { id } = req.params as { id: string };
+    const me = user(req); const { id } = z.object({ id: z.string().uuid() }).parse(req.params);
     const b = z.object({ kind: z.enum(['app_background', 'screen_capture', 'clock_skew', 'rapid_answers', 'multi_device']), detail: z.record(z.unknown()).default({}) }).parse(req.body);
     await ownedOpenAttempt(id, me.userId);
     await db.query(`INSERT INTO attempt_integrity_signals (attempt_id, user_id, kind, detail) VALUES ($1,$2,$3,$4)`, [id, me.userId, b.kind, JSON.stringify(b.detail)]);

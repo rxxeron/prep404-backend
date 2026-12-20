@@ -406,7 +406,8 @@ export function createProgress(deps: { db: Db; bus: Bus; verify: Verifier; now?:
   });
   app.post('/api/v2/me/notifications/:id/read', async (req, reply) => {
     const me = user(req);
-    const { rows } = await db.query(`UPDATE notifications SET read_at = coalesce(read_at, now()) WHERE id = $1 AND user_id = $2 RETURNING id`, [(req.params as any).id, me.userId]);
+    const { id } = z.object({ id: z.coerce.bigint().positive() }).parse(req.params);
+    const { rows } = await db.query(`UPDATE notifications SET read_at = coalesce(read_at, now()) WHERE id = $1 AND user_id = $2 RETURNING id`, [id.toString(), me.userId]);
     if (!rows.length) throw notFound('notification');
     return reply.status(204).send();
   });
