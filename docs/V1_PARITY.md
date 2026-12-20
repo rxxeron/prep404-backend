@@ -89,7 +89,7 @@ The 100 rows are the distinct v1 routes in this map. The registration count of 1
 | v1 route | v2 | Status | Pri | Notes |
 |---|---|---|---|---|
 | POST `/api/v1/ai/doubt-solver` | POST `/api/v2/questions/:id/hint` | ✅ | | v1's "doubt solver" streams hints written by staff, not AI output. v2 serves up to 5 levels, one at a time, never for a question in an open exam (v1 did, which helped cheating). It returns JSON; the app animates the text itself. |
-| GET `/api/v1/ai/chat/sessions` | GET `/api/v2/ai/conversations` | ✅ | | Newest activity first, with a last-message preview and paging. |
+| GET `/api/v1/ai/chat/sessions` | GET `/api/v2/ai/conversations` | ✅ | | Newest activity first, with a last-message preview and paging. Also wakes the sleeping model server (at most once a minute). |
 | GET `/api/v1/ai/chat/sessions/:id/messages` | GET `/api/v2/ai/conversations/:id` | ✅ | | |
 | DELETE `/api/v1/ai/chat/sessions/:id` | DELETE `/api/v2/ai/conversations/:id` | ✅ | | Soft delete: hidden from the learner, but reported replies are kept for moderation. |
 | POST `/api/v1/ai/chat/messages/:id/feedback` | POST `/api/v2/ai/messages/:id/feedback` | ✅ | | Thumbs up or down; `null` clears it. Reporting someone else's reply now returns 404 (it used to return a silent success). |
