@@ -643,21 +643,32 @@ export function createIdentity(deps: { db: Db; verify: Verifier; bus?: Bus; anon
    *  This writes the server's current role and version to both places a staff check reads: the revocation entry (Redis)
    *  and the sign-in claim (Supabase app_metadata), and waits for both, so the answer says whether it worked.
    *  The person must still sign in again (or refresh) to get a token with the new claim. */
-  app.post('/api/v2/management/staff/:userId/resync', async (req) => {
-    const actor = staff(req, 'super_admin'); const { userId } = z.object({ userId: z.string().uuid() }).parse(req.params);
+  async function resyncStaff(actorId: string, userId: string, ip: string, self: boolean) {
     const { rows: [s] } = await db.query<any>(`SELECT role, is_active, token_version, permissions FROM staff_members WHERE user_id = $1`, [userId]);
     if (!s) throw notFound('staff member');
     if (!deps.setStaffClaim || !deps.kv) throw new AppError(503, 'not_configured', 'access sync is not configured on this server');
     const role = s.is_active ? s.role : null;
+    const action = self ? 'staff.resync_self' : 'staff.resync';
     try {
       await publishStaff(userId, s.token_version, s.is_active, normalizePermissions(s.permissions));
       await deps.setStaffClaim(userId, role, s.token_version);
     } catch (err) {
-      await db.tx((q) => writeAudit(q, actor.userId, 'staff.resync.failed', 'user', userId, { error: (err as Error).message.slice(0, 200) }, req.ip)).catch(() => {});
+      await db.tx((q) => writeAudit(q, actorId, `${action}.failed`, 'user', userId, { error: (err as Error).message.slice(0, 200) }, ip)).catch(() => {});
       throw new AppError(502, 'resync_failed', 'access could not be updated; nothing was changed for this person, try again');
     }
-    await db.tx((q) => writeAudit(q, actor.userId, 'staff.resync', 'user', userId, { role, version: s.token_version }, req.ip));
+    await db.tx((q) => writeAudit(q, actorId, action, 'user', userId, { role, version: s.token_version }, ip));
     return { userId, role, active: s.is_active, tokenVersion: s.token_version, signInAgain: true };
+  }
+  app.post('/api/v2/management/staff/:userId/resync', async (req) => {
+    const actor = staff(req, 'super_admin'); const { userId } = z.object({ userId: z.string().uuid() }).parse(req.params);
+    return resyncStaff(actor.userId, userId, req.ip, false);
+  });
+  /** Resync my own access. Needs only a sign-in, not a working staff role: a stale sign-in is exactly what this repairs,
+   *  so asking for the role would lock out the person it is for, a super admin included. Safe to offer to anyone because
+   *  it writes only what staff_members already says about the caller; it cannot grant a role the database does not hold. */
+  app.post('/api/v2/staff/me/resync', async (req) => {
+    const me = user(req);
+    return resyncStaff(me.userId, me.userId, req.ip, true);
   });
   app.post('/api/v2/management/staff/:userId/reset-password', async (req) => {
     const actor = staff(req, 'super_admin'); const { userId } = z.object({ userId: z.string().uuid() }).parse(req.params);
