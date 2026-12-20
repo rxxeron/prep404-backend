@@ -4,7 +4,7 @@ import { createAi, modalLlm, ollamaLlm } from './app.ts';
 const rt = boot('ai', { port: 4146, poolMax: 4 });
 const modalUrl = process.env.MODAL_API_URL?.trim();
 const modal = modalUrl
-  ? { baseUrl: modalUrl, llm: modalLlm({ baseUrl: modalUrl, token: process.env.MODAL_API_TOKEN?.trim(), model: process.env.AI_MODEL ?? 'prep404-auto' }) }
+  ? { baseUrl: modalUrl, warm: () => fetch(new URL('/health', modalUrl), { signal: AbortSignal.timeout(120_000) }), llm: modalLlm({ baseUrl: modalUrl, token: process.env.MODAL_API_TOKEN?.trim(), model: process.env.AI_MODEL ?? 'prep404-auto' }) }
   : undefined;
 const svc = createAi({ ...(rt as any), llm: ollamaLlm(process.env.AI_MODEL ?? 'qwen2.5:7b-instruct'), modal });
 await svc.app.listen({ host: '0.0.0.0', port: rt.env.PORT });

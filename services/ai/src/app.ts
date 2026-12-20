@@ -96,10 +96,19 @@ const PROMPTS = {
   bhaiya_mentor: 'You are "Bhaiya", a supportive senior student mentoring an admission candidate on study planning, stress and exam strategy. ' +
     'Be warm, concrete and brief. Never mock low marks. Do not invent admission dates; say "TBA" if unknown.',
 } as const;
+/** Small models drift into English, so the language of the learner's latest message is named outright on every turn. */
+export function replyLanguage(text: string): string {
+  const bangla = (text.match(/[\u0980-\u09FF]/g) ?? []).length;
+  const latin = (text.match(/[A-Za-z]/g) ?? []).length;
+  // formulas and English terms inside a Bangla question still make it a Bangla question
+  if (bangla > 0 && bangla * 2 >= latin) return 'The learner wrote in Bangla. Write your whole reply in Bangla script; keep only formulas and technical terms in English.';
+  return 'Reply in the language of the learner\'s latest message: English for English; for Banglish (Bangla in English letters), reply in Banglish.';
+}
+const WARM_EVERY_MS = 60_000;
 const LIMITS = { free: 10, ai_tutor: 200 };                 // requests per Asia/Dhaka day
 const HISTORY = 12;                                         // turns sent to the model
 
-export function createAi(deps: { db: Db; bus: Bus; verify: Verifier; llm: Llm; modal?: { baseUrl: string; llm: Llm }; timeoutMs?: number; now?: () => Date }) {
+export function createAi(deps: { db: Db; bus: Bus; verify: Verifier; llm: Llm; modal?: { baseUrl: string; llm: Llm; warm?: () => Promise<unknown> }; timeoutMs?: number; now?: () => Date }) {
   const { db } = deps; const now = deps.now ?? (() => new Date()); const app = buildApp('ai', deps.verify);
   const metrics = new AiMetricsTracker(500);
   const day = () => new Date(now().getTime() + 6 * 3_600_000).toISOString().slice(0, 10);
@@ -110,6 +119,14 @@ export function createAi(deps: { db: Db; bus: Bus; verify: Verifier; llm: Llm; m
     const cov = typeof e?.coverage === 'string' ? JSON.parse(e.coverage) : e?.coverage ?? {};
     const until = cov.ai_tutor ?? (e?.features.includes('ai_tutor') ? e.valid_until : null);
     return until && new Date(until) > now() ? LIMITS.ai_tutor : LIMITS.free;
+  }
+
+  /** The model server sleeps when idle and takes about a minute to wake. Opening the chat wakes it while the learner types. */
+  let warmedAt = 0;
+  function warmModel() {
+    if (!deps.modal?.warm || now().getTime() - warmedAt < WARM_EVERY_MS) return;
+    warmedAt = now().getTime();
+    deps.modal.warm().catch((err) => app.log.warn({ event: 'ai.warm_failed', err: err?.message ?? String(err) }, 'model warm-up failed'));
   }
 
   /** Try Modal primary (when configured) then fleet nodes in priority order; first healthy answer wins. */
@@ -172,7 +189,7 @@ export function createAi(deps: { db: Db; bus: Bus; verify: Verifier; llm: Llm; m
     const reqStarted = Date.now();
     try {
       const out = await complete(
-        [{ role: 'system', content: PROMPTS[c.persona as keyof typeof PROMPTS] }, ...pre.hist.map((h: any) => ({ role: h.role, content: h.body }))],
+        [{ role: 'system', content: `${PROMPTS[c.persona as keyof typeof PROMPTS]} ${replyLanguage(body)}` }, ...pre.hist.map((h: any) => ({ role: h.role, content: h.body }))],
         { persona: c.persona, socraticHintOnly: c.persona === 'tutor', turnCount },
       );
       const handover = evaluateHandover({
@@ -261,6 +278,7 @@ export function createAi(deps: { db: Db; bus: Bus; verify: Verifier; llm: Llm; m
   /** Newest first, with the last message as a preview. Keyset paging on (last activity, id). */
   app.get('/api/v2/ai/conversations', async (req) => {
     const me = user(req);
+    warmModel();                                            // the app asks for this list when the chat opens
     // the cursor holds both ordering keys (time as stored, microseconds, and the id), so equal times never drop a row
     const f = z.object({ limit: z.coerce.number().int().min(1).max(50).default(20), before: z.string().max(200).optional() }).parse(req.query);
     let bAt: string | null = null, bId: string | null = null;

@@ -27,14 +27,19 @@ let ai: ReturnType<typeof createAi>;
 const learnerId = randomUUID();
 const adminId = randomUUID();
 let learnerTok: string;
+let learnerTok2: string;
 let adminTok: string;
 
 let modalMode: 'ok' | 'fail' | 'verify_fail' = 'ok';
 let fleetShouldFail = false;
+let lastSystem = '';
+let warmed = 0;
+let warmFails = false;
 
 const modalMock: Llm = async (_node, turns, _signal, ctx) => {
   if (modalMode === 'fail') throw new Error('modal 503');
   const lastUser = turns.at(-1)?.content ?? '';
+  lastSystem = turns[0]!.content;
   return {
     text: `modal[${ctx?.persona}]: ${lastUser}`,
     model: 'prep404-gemma4-e4b',
@@ -70,9 +75,9 @@ before(async () => {
     bus: memoryBus(),
     verify,
     llm: fleetMock,
-    modal: { baseUrl: 'https://modal.example', llm: modalMock },
+    modal: { baseUrl: 'https://modal.example', llm: modalMock, warm: async () => { warmed += 1; if (warmFails) throw new Error('asleep'); } },
   });
-  [learnerTok, adminTok] = await Promise.all([token(learnerId), token(adminId, 'admin')]);
+  [learnerTok, learnerTok2, adminTok] = await Promise.all([token(learnerId), token(randomUUID()), token(adminId, 'admin')]);
   await lite.exec(`INSERT INTO ai.fleet_nodes (id, base_url, priority) VALUES ('lab1', 'https://lab1.example', 100);`);
 });
 
@@ -194,4 +199,35 @@ test('ai graph rag: expands syllabus prerequisites and diagnoses Mistake Vault p
   assert.equal(mv.status, 200);
   assert.ok(mv.body.prerequisites.length >= 2);
   assert.equal(mv.body.prerequisites[0].unlocksMissedTopics.length, 2);
+});
+
+test('ai language: each turn names the language the learner just wrote in, for both personas', async () => {
+  for (const persona of ['bhaiya_mentor', 'tutor']) {
+    const { body: { conversationId: id } } = await call('POST', '/api/v2/ai/conversations', learnerTok2, { persona });
+    const say = async (body: string) => {
+      assert.equal((await call('POST', `/api/v2/ai/conversations/${id}/messages`, learnerTok2, { body })).status, 200);
+      return lastSystem;
+    };
+    assert.match(await say('How do I plan my week?'), /English for English/);
+    assert.match(await say('শুধু শেষ সংখ্যাটা বলো'), /whole reply in Bangla script/);
+    assert.match(await say('$F = ma$ ব্যবহার করে বল কত হবে?'), /whole reply in Bangla script/);
+    assert.match(await say('bhaiya ami ki korbo'), /Banglish/);
+  }
+});
+
+test('ai warm-up: opening the chat wakes the model once a minute, and a failed wake-up never breaks the page', async () => {
+  let at = Date.now();
+  warmed = 0;
+  const svc = createAi({ db, bus: memoryBus(), verify, llm: fleetMock, now: () => new Date(at),
+    modal: { baseUrl: 'https://modal.example', llm: modalMock, warm: async () => { warmed += 1; if (warmFails) throw new Error('asleep'); } } });
+  const open = (auth?: string) => svc.app.inject({ method: 'GET', url: '/api/v2/ai/conversations', headers: auth ? { authorization: `Bearer ${auth}` } : {} });
+  assert.equal((await open()).statusCode, 401);
+  assert.equal(warmed, 0);                                  // strangers cannot keep the GPU awake
+  assert.equal((await open(learnerTok)).statusCode, 200);
+  assert.equal((await open(learnerTok)).statusCode, 200);
+  assert.equal(warmed, 1);
+  at += 61_000; warmFails = true;
+  assert.equal((await open(learnerTok)).statusCode, 200);
+  assert.equal(warmed, 2);
+  warmFails = false;
 });
