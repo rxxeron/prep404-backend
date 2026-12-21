@@ -1,0 +1,75 @@
+name: Clean question bank
+
+# Manual only. Plans the clean-up on this runner (db/clean), then tries, applies or undoes it on the server.
+# Nothing is deleted; every change is recorded in content.question_cleanup and can be undone with the same batch name.
+on:
+  workflow_dispatch:
+    inputs:
+      mode:
+        description: trial rolls everything back; apply needs the total the trial printed
+        type: choice
+        options: [trial, apply, undo]
+        default: trial
+      batch:
+        description: batch name (a-z, 0-9 and -)
+        required: true
+      expected:
+        description: "apply only: the trial's plan total, e.g. 2020/22467/1021"
+        default: ""
+
+permissions:
+  contents: read
+
+# same group as the main deploy, so a deploy cannot restart Postgres in the middle
+concurrency:
+  group: "backend-refs/heads/main"
+  cancel-in-progress: false
+
+jobs:
+  clean:
+    name: ${{ inputs.mode }} ${{ inputs.batch }}
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    env:
+      MODE: ${{ inputs.mode }}
+      BATCH: ${{ inputs.batch }}
+      EXPECTED: ${{ inputs.expected }}
+      REMOTE: ${{ secrets.LIGHTSAIL_USER || 'ubuntu' }}@${{ secrets.LIGHTSAIL_HOST || '3.107.118.29' }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: "24"
+          cache: npm
+          cache-dependency-path: package-lock.json
+      - run: npm ci --ignore-scripts
+      - name: Set up SSH
+        env:
+          SSH_KEY: ${{ secrets.LIGHTSAIL_SSH_KEY }}
+          SSH_KNOWN_HOSTS: ${{ secrets.LIGHTSAIL_KNOWN_HOSTS }}
+        run: |
+          [[ "$BATCH" =~ ^[a-z0-9-]{3,40}$ ]] || { echo "bad batch name"; exit 1; }
+          install -m 700 -d ~/.ssh
+          (umask 077; printf '%s\n' "$SSH_KEY" > ~/.ssh/id_deploy; printf '%s\n' "$SSH_KNOWN_HOSTS" > ~/.ssh/known_hosts)
+          cat > "$RUNNER_TEMP/remote" <<'EOF'
+          #!/bin/bash
+          exec ssh -i ~/.ssh/id_deploy -o BatchMode=yes -o StrictHostKeyChecking=yes "$REMOTE" "sudo bash ~/prep404-backend/deploy/lightsail/question-cleanup.sh $*"
+          EOF
+          chmod +x "$RUNNER_TEMP/remote"
+      - name: Plan
+        if: inputs.mode != 'undo'
+        run: |
+          set -o pipefail
+          cd "$GITHUB_WORKSPACE"
+          "$RUNNER_TEMP/remote" export > "$RUNNER_TEMP/bank.gz" < /dev/null
+          gunzip -c "$RUNNER_TEMP/bank.gz" | NODE_OPTIONS=--max-old-space-size=6144 npx tsx db/clean/plan.ts 2> "$RUNNER_TEMP/counts" | gzip > "$RUNNER_TEMP/plan.gz" \
+            || { cat "$RUNNER_TEMP/counts"; exit 1; }
+          cat "$RUNNER_TEMP/counts"
+          if [ "$MODE" = apply ]; then
+            total=$(sed -n 's/^plan total: //p' "$RUNNER_TEMP/counts")
+            [ "$total" = "$EXPECTED" ] || { echo "the plan is now $total but the trial approved was '$EXPECTED': run a new trial"; exit 1; }
+          fi
+      - name: Run on the server
+        run: |
+          if [ "$MODE" = undo ]; then "$RUNNER_TEMP/remote" undo "$BATCH" < /dev/null
+          else "$RUNNER_TEMP/remote" "$MODE" "$BATCH" < "$RUNNER_TEMP/plan.gz"; fi
