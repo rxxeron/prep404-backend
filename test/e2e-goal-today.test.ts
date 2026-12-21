@@ -102,3 +102,15 @@ test('a deleted account loses its goal and cannot save a new one', async () => {
   assert.equal((await sql(`SELECT count(*)::int n FROM progress.learner_goals WHERE user_id = $1`, [id])).rows[0].n, 0);
   assert.equal((await call(svc.app, 'PUT', '/api/v2/me/goal', tok, { dailyMinutes: 40, reminderAt: null })).status, 410);
 });
+
+test('study days: a year of the learner\'s own days, newest first, for the streak calendar', async () => {
+  dhaka('18:00'); const { id, tok } = await newLearner(); const other = await newLearner();
+  assert.deepEqual((await call(svc.app, 'GET', '/api/v2/me/progress/days', tok)).body, { days: [] });
+  for (const [day, q] of [['2026-12-12', 5], ['2026-12-11', 3], ['2026-10-02', 7], ['2025-12-01', 9]] as const)
+    await sql(`INSERT INTO progress.daily_activity (user_id, day, questions, correct, xp) VALUES ($1, $2, $3, 1, 2)`, [id, day, q]);
+  await sql(`INSERT INTO progress.daily_activity (user_id, day, questions) VALUES ($1, '2026-12-10', 4)`, [other.id]);
+  assert.deepEqual((await call(svc.app, 'GET', '/api/v2/me/progress/days', tok)).body.days, [
+    { day: '2026-12-12', questions: 5, correct: 1, xp: 2 }, { day: '2026-12-11', questions: 3, correct: 1, xp: 2 },
+    { day: '2026-10-02', questions: 7, correct: 1, xp: 2 }]);
+  assert.equal((await call(svc.app, 'GET', '/api/v2/me/progress/days')).status, 401);
+});
