@@ -246,6 +246,14 @@ export function createProgress(deps: { db: Db; bus: Bus; verify: Verifier; now?:
       last7Days: week, weakestTopics: topics };
   });
 
+  /** The learner's study days of the past year, newest first (the streak calendar). */
+  app.get('/api/v2/me/progress/days', async (req) => {
+    const me = user(req);
+    const { rows } = await db.query(`SELECT to_char(day, 'YYYY-MM-DD') AS day, questions, correct, xp FROM daily_activity
+      WHERE user_id = $1 AND day > $2::date - 366 ORDER BY daily_activity.day DESC`, [me.userId, dhakaDay(now())]);
+    return { days: rows };
+  });
+
   /** Learner insights alias used by the History "Where you stand" screen. */
   app.get('/api/v2/me/insights', async (req) => {
     const me = user(req);
