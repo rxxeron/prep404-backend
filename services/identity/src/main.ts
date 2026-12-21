@@ -15,7 +15,7 @@ const dbPortal = url && dbDomain && dbViewerPass && dbCookieSecret
   ? { supabaseUrl: url, domain: dbDomain, viewerUser: process.env.DBVIEW_USER?.trim() || 'admin', viewerPass: dbViewerPass,
       cookieSecret: dbCookieSecret }
   : undefined;
-const svc = createIdentity({ ...(rt as any), anonSignup: url && key ? supabaseAnonSignup(url, key) : undefined,
+const svc = createIdentity({ ...(rt as any), publicBase: process.env.PUBLIC_API_BASE?.startsWith('https://') ? process.env.PUBLIC_API_BASE : undefined, anonSignup: url && key ? supabaseAnonSignup(url, key) : undefined,
   guestMaxPerHour: Number(guestRaw), dbPortal,
   // the service-role key never leaves this service; without it staff roles are not synced (and a warning is logged)
   setStaffClaim: url && process.env.SUPABASE_SERVICE_ROLE_KEY ? supabaseStaffClaim(url, process.env.SUPABASE_SERVICE_ROLE_KEY) : undefined,

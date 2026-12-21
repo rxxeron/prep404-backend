@@ -5,7 +5,7 @@ import { z } from 'zod';
 import type { Db, Queryable } from '../../../packages/platform/src/db.ts';
 import { consumeOnce, audit, type Bus, type EventEnvelope } from '../../../packages/platform/src/events.ts';
 import { buildApp, user, requirePermission, notFound, conflict, AppError, type Verifier } from '../../../packages/platform/src/http.ts';
-import { AttemptGraded, PracticeGraded, UserRegistered, ProfileChanged, UserDeleted, BattleFinished, Topics, BattleTopics } from '../../../packages/platform/src/contracts.ts';
+import { AttemptGraded, PracticeGraded, UserRegistered, ProfileChanged, CardChanged, UserDeleted, BattleFinished, Topics, BattleTopics } from '../../../packages/platform/src/contracts.ts';
 import { settingsStore, CONFIG_TOPIC } from '../../../packages/platform/src/settings.ts';
 import { teaching } from './teaching.ts';
 
@@ -60,6 +60,13 @@ export function createCommunity(deps: { db: Db; bus: Bus; verify: Verifier; now?
         if (!(await live(q, p.userId))) return;
         await q.query(`INSERT INTO learners (user_id, display_name) VALUES ($1, $2) ON CONFLICT (user_id) DO UPDATE SET display_name = EXCLUDED.display_name`,
           [p.userId, p.displayName]);
+      } else if (env.topic === Topics.cardChanged) {
+        const p = CardChanged.parse(env.payload);
+        if (!(await live(q, p.userId))) return;
+        // learners see this card when the person mentors them, so no contact details in it
+        await q.query(`INSERT INTO people (user_id, display_name, avatar_url, university, revision) VALUES ($1, $2, $3, $4, $5)
+          ON CONFLICT (user_id) DO UPDATE SET display_name = EXCLUDED.display_name, avatar_url = EXCLUDED.avatar_url, university = EXCLUDED.university, revision = EXCLUDED.revision
+          WHERE people.revision < EXCLUDED.revision`, [p.userId, redactContact(p.displayName), p.avatarUrl, p.university && redactContact(p.university), p.revision]);
       } else if (env.topic === Topics.attemptGraded) {
         const p = AttemptGraded.parse(env.payload); await touch(q, p.userId, p.gradedAt, p.correct);
         if (await live(q, p.userId)) await teach.onGraded(q, 'exam', p);
@@ -77,14 +84,14 @@ export function createCommunity(deps: { db: Db; bus: Bus; verify: Verifier; now?
         const { userId } = UserDeleted.parse(env.payload);
         await live(q, userId);
         await q.query(`INSERT INTO deleted_learners (user_id) VALUES ($1) ON CONFLICT DO NOTHING`, [userId]);
-        for (const t of ['circle_members', 'weekly_points', 'learners']) await q.query(`DELETE FROM ${t} WHERE user_id = $1`, [userId]);
+        for (const t of ['circle_members', 'weekly_points', 'learners', 'people']) await q.query(`DELETE FROM ${t} WHERE user_id = $1`, [userId]);
         await q.query(`DELETE FROM challenges WHERE from_user_id = $1 OR to_user_id = $1`, [userId]);
         await q.query(`DELETE FROM mentor_requests WHERE learner_id = $1`, [userId]);
         await teach.onUserDeleted(q, userId);
       }
     });
   }
-  deps.bus.subscribe('community', [Topics.userRegistered, Topics.profileChanged, Topics.attemptGraded, Topics.practiceGraded,
+  deps.bus.subscribe('community', [Topics.userRegistered, Topics.profileChanged, Topics.cardChanged, Topics.attemptGraded, Topics.practiceGraded,
     BattleTopics.battleFinished, Topics.userDeleted, Topics.examPublished, Topics.examCancelled, CONFIG_TOPIC], onEvent);
 
   const isMember = async (circleId: string, userId: string) =>
@@ -232,18 +239,29 @@ export function createCommunity(deps: { db: Db; bus: Bus; verify: Verifier; now?
     });
     return reply.status(201).send(out);
   });
-  const thread = async (id: string) => (await db.query<any>(`SELECT id, author_type, body, at FROM mentor_messages WHERE request_id = $1 ORDER BY id`, [id])).rows
+  /** Who a mentor is to a learner: name, picture and university, never an id or contact details. */
+  const MENTOR_CARD = `coalesce(e.display_name, p.display_name) mentor_name, p.avatar_url mentor_photo, coalesce(p.university, e.institution) mentor_university`;
+  const cardJoin = (idColumn: string) => `LEFT JOIN people p ON p.user_id = ${idColumn} LEFT JOIN educators e ON e.user_id = ${idColumn} AND e.role = 'mentor'`;
+  const mentorCard = (r: any) => ({ name: r.mentor_name ? redactContact(r.mentor_name) : 'Mentor', photoUrl: r.mentor_photo ?? null,
+    university: r.mentor_university ? redactContact(r.mentor_university) : null });
+  const thread = async (id: string) => (await db.query<any>(`SELECT m.id, m.author_type, m.body, m.at, ${MENTOR_CARD}
+      FROM mentor_messages m ${cardJoin(`(CASE WHEN m.author_type = 'mentor' THEN m.author_id END)`)} WHERE m.request_id = $1 ORDER BY m.id`, [id])).rows
     .map((m) => ({
       id: String(m.id),
       from: m.author_type,
       authorType: m.author_type,
-      authorName: m.author_type === 'mentor' ? 'Mentor' : 'You',
+      authorName: m.author_type === 'mentor' ? mentorCard(m).name : 'You',
+      mentor: m.author_type === 'mentor' ? mentorCard(m) : null,
       body: m.body,
       at: m.at,
       createdAt: m.at,
-    }));     // mentors are shown as "Mentor", never by name or id
-  const mapLearnerRequest = (r: any) => ({
+    }));
+  const LEARNER_REQUEST = `SELECT r.id, r.subject, r.status, r.question_id, r.language, r.learner_rating, r.created_at, r.updated_at, r.mentor_id IS NOT NULL has_mentor, ${MENTOR_CARD}
+    FROM mentor_requests r ${cardJoin('r.mentor_id')}`;
+  const mapLearnerRequest = ({ has_mentor, mentor_name, mentor_photo, mentor_university, ...r }: any) => ({
     ...r,
+    mentor: has_mentor ? mentorCard({ mentor_name, mentor_photo, mentor_university }) : null,
+    mentorName: has_mentor ? mentorCard({ mentor_name }).name : null,
     questionId: r.question_id ?? null,
     rating: r.learner_rating ?? null,
     createdAt: r.created_at,
@@ -251,14 +269,13 @@ export function createCommunity(deps: { db: Db; bus: Bus; verify: Verifier; now?
   });
   app.get('/api/v2/mentor/requests', async (req) => {
     const me = user(req);
-    const { rows } = await db.query(`SELECT id, subject, status, question_id, language, learner_rating, created_at, updated_at FROM mentor_requests
-      WHERE learner_id = $1 ORDER BY updated_at DESC LIMIT 50`, [me.userId]);
+    const { rows } = await db.query(`${LEARNER_REQUEST} WHERE r.learner_id = $1 ORDER BY r.updated_at DESC LIMIT 50`, [me.userId]);
     const items = rows.map(mapLearnerRequest);
     return { items, requests: items };
   });
   app.get('/api/v2/mentor/requests/:id', async (req) => {
     const me = user(req); const { id } = z.object({ id: z.string().uuid() }).parse(req.params);
-    const { rows: [r] } = await db.query<any>(`SELECT id, subject, status, question_id, language, learner_rating, created_at, updated_at FROM mentor_requests WHERE id = $1 AND learner_id = $2`, [id, me.userId]);
+    const { rows: [r] } = await db.query<any>(`${LEARNER_REQUEST} WHERE r.id = $1 AND r.learner_id = $2`, [id, me.userId]);
     if (!r) throw notFound('request');
     const mapped = mapLearnerRequest(r);
     return { ...mapped, request: mapped, messages: await thread(id) };
@@ -273,6 +290,26 @@ export function createCommunity(deps: { db: Db; bus: Bus; verify: Verifier; now?
       await q.query(`INSERT INTO mentor_messages (request_id, author_type, author_id, body) VALUES ($1, 'learner', $2, $3)`, [id, me.userId, body]);
     });
     return reply.status(201).send({ sent: true });
+  });
+  /** Reopens an ended session at any time, with the same mentor. If that mentor has left, it waits for a new one. */
+  app.post('/api/v2/mentor/requests/:id/reconnect', async (req, reply) => {
+    const me = user(req); const { id } = z.object({ id: z.string().uuid() }).parse(req.params);
+    const { body } = z.object({ body: noContact(z.string().trim().min(1).max(2000)) }).parse(req.body);
+    const out = await db.tx(async (q) => {
+      await q.query(`SELECT 1 FROM learners WHERE user_id = $1 FOR UPDATE`, [me.userId]);
+      const { rows: [r] } = await q.query<any>(`SELECT status, mentor_id FROM mentor_requests WHERE id = $1 AND learner_id = $2 FOR UPDATE`, [id, me.userId]);
+      if (!r) throw notFound('request');
+      if (r.status !== 'closed') throw conflict('still_open', 'this session is still open');
+      const { rows: [n] } = await q.query<any>(`SELECT count(*)::int n FROM mentor_requests WHERE learner_id = $1 AND status <> 'closed'`, [me.userId]);
+      if (n.n >= MENTOR_OPEN_LIMIT) throw new AppError(429, 'too_many_open', `you already have ${MENTOR_OPEN_LIMIT} open questions with mentors; close one first`);
+      const { rows: [gone] } = await q.query(`SELECT 1 FROM educators WHERE user_id = $1 AND role = 'mentor' AND status <> 'approved'
+        UNION ALL SELECT 1 FROM deleted_learners WHERE user_id = $1`, [r.mentor_id]);
+      const mentorId = gone ? null : r.mentor_id; const status = mentorId ? 'claimed' : 'open';
+      await q.query(`UPDATE mentor_requests SET status = $2, mentor_id = $3, updated_at = now() WHERE id = $1`, [id, status, mentorId]);
+      await q.query(`INSERT INTO mentor_messages (request_id, author_type, author_id, body) VALUES ($1, 'learner', $2, $3)`, [id, me.userId, body]);
+      return { status, sameMentor: !!mentorId };
+    });
+    return reply.status(201).send(out);
   });
   app.post('/api/v2/mentor/requests/:id/rate', async (req) => {
     const me = user(req); const { id } = z.object({ id: z.string().uuid() }).parse(req.params);

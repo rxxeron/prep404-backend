@@ -52,6 +52,8 @@ export const ConsentChanged = z.object({ userId: z.string().uuid(), purpose: z.e
   /** Ledger position (assigned in commit order): consumers keep the highest. `at` is for display and audit only. */
   revision: z.number().int().default(0) });
 export const ProfileChanged = z.object({ userId: z.string().uuid(), displayName: z.string(), isGuest: z.boolean().default(false), locale: z.string().optional() });
+/** identity → community: what may be shown about a person. `revision` grows with every change; an older one is ignored. */
+export const CardChanged = z.object({ userId: z.string().uuid(), displayName: z.string(), avatarUrl: z.string().nullable(), university: z.string().nullable(), revision: z.number().int() });
 export const QuestionWithdrawn = z.object({ questionId: z.string().uuid(), version: z.number().int() });
 /** assessment → progress: an unranked practice session. Same item shape as attempt.graded. */
 export const PracticeGraded = z.object({
@@ -67,7 +69,7 @@ export const Topics = {
   examPublished: 'exam.published', examCancelled: 'exam.cancelled', attemptGraded: 'attempt.graded',
   userRegistered: 'user.registered', userDeleted: 'user.deleted',
   questionApproved: 'question.approved', questionWithdrawn: 'question.withdrawn', practiceGraded: 'practice.graded',
-  blueprintPublished: 'blueprint.published', profileChanged: 'user.profile_changed', staffAudited: 'staff.audited',
+  blueprintPublished: 'blueprint.published', profileChanged: 'user.profile_changed', cardChanged: 'user.card_changed', staffAudited: 'staff.audited',
   consentChanged: 'user.consent_changed', catalogChanged: 'catalog.changed',
 } as const;
 /** Any service → identity.audit_log: one place to see every staff action. */
