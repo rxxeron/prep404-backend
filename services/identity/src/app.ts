@@ -736,14 +736,22 @@ export function createIdentity(deps: { db: Db; verify: Verifier; bus?: Bus; anon
   // ---------- staff ----------
   app.get('/api/v2/management/staff', async (req) => {
     requirePermission(req, 'staff_admin', 'super_admin', 'admin');
-    const { rows } = await db.query<any>(`SELECT s.user_id, s.role, s.is_active, s.permissions, s.access, s.invited_at, s.accepted_at, s.created_at, u.email_enc, p.display_name,
+    const { rows } = await db.query<any>(`SELECT s.user_id, s.role, s.is_active, s.permissions, s.access, s.invited_at, s.accepted_at, s.created_at,
+        u.email_enc, p.display_name, p.avatar_url, d.university, d.subjects,
         (SELECT max(at) FROM audit_log a WHERE a.actor_id = s.user_id) last_action_at
-      FROM staff_members s JOIN users u ON u.id = s.user_id LEFT JOIN profiles p ON p.user_id = s.user_id ORDER BY s.is_active DESC, s.role, p.display_name, s.user_id`);
+      FROM staff_members s
+      JOIN users u ON u.id = s.user_id
+      LEFT JOIN profiles p ON p.user_id = s.user_id
+      LEFT JOIN profile_details d ON d.user_id = s.user_id
+      ORDER BY s.is_active DESC, s.role, p.display_name, s.user_id`);
     return {
-      items: rows.map(({ email_enc, permissions, ...r }) => {
+      items: rows.map(({ email_enc, permissions, subjects, ...r }) => {
         const custom = normalizePermissions(permissions);
         return {
           ...r,
+          avatar_url: r.avatar_url ?? null,
+          university: r.university ?? null,
+          subjects: Array.isArray(subjects) ? subjects : [],
           access: normalizeAccess(r.access),
           permissions: custom,
           effective_permissions: resolveStaffPermissions(r.is_active ? r.role : null, custom),

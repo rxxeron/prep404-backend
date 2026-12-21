@@ -203,3 +203,24 @@ test('Supabase invitation: replaces a password set by a stranger; an existing ac
   await assert.rejects(supabaseInvite('https://x.supabase.co', 'k', fake({ '/invite': [429, {}] }))('a@b.co', 'x'), { code: 'too_many_invites' });
   await assert.rejects(supabaseInvite('https://x.supabase.co', 'k', fake({ '/invite': [200, { id: 'u1' }], '/admin/users/u1': [500, {}] }))('a@b.co', 'x'), { code: 'auth_provider_error' });
 });
+
+test('management/staff returns public profile fields (avatar_url, university, subjects) without leaking private details', async () => {
+  const id = await learner('prof@example.com', 'Dr. Tasnim');
+  await lite.query(`UPDATE identity.profiles SET avatar_url = $1 WHERE user_id = $2`, ['https://api.prep404.app/api/v2/avatars/u.jpg', id]);
+  await lite.query(
+    `INSERT INTO identity.profile_details (user_id, university, subjects, private_enc) VALUES ($1, $2, $3, $4)`,
+    [id, 'BUET', ['Physics', 'Higher Math'], pii.seal(JSON.stringify({ address: 'Secret Lane', whatsapp: '+8801711111111' }), 'profile')],
+  );
+  await add('prof@example.com', { staff: ['classes', 'setter'] });
+  const { status, body } = await call(identity, 'GET', '/api/v2/management/staff', root);
+  assert.equal(status, 200);
+  const item = body.items.find((i: any) => i.user_id === id);
+  assert.ok(item);
+  assert.equal(item.display_name, 'Dr. Tasnim');
+  assert.equal(item.avatar_url, 'https://api.prep404.app/api/v2/avatars/u.jpg');
+  assert.equal(item.university, 'BUET');
+  assert.deepEqual(item.subjects, ['Physics', 'Higher Math']);
+  assert.equal('private_enc' in item, false);
+  assert.equal('address' in item, false);
+  assert.equal('whatsapp' in item, false);
+});
