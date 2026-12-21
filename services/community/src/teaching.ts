@@ -9,6 +9,7 @@ import type { Db, Queryable } from '../../../packages/platform/src/db.ts';
 import { audit } from '../../../packages/platform/src/events.ts';
 import { user, requirePermission, notFound, conflict, forbidden, AppError, type Principal } from '../../../packages/platform/src/http.ts';
 import { ExamPublished, ExamCancelled, AttemptGraded, PracticeGraded } from '../../../packages/platform/src/contracts.ts';
+import { canMentor, canTeach } from '../../../packages/platform/src/access.ts';
 import type { settingsStore } from '../../../packages/platform/src/settings.ts';
 
 const CODE_ALPHABET = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789';
@@ -84,6 +85,14 @@ async function onGraded(q: Queryable, kind: 'exam' | 'practice', payload: unknow
   }
 }
 
+/** Questions a mentor had taken go back to the open queue. */
+const releaseClaims = (q: Queryable, mentorId: string) =>
+  q.query(`UPDATE mentor_requests SET mentor_id = NULL, status = 'open', updated_at = now() WHERE mentor_id = $1 AND status = 'claimed'`, [mentorId]);
+
+/** The part of staff.role_changed that is present when portals were chosen. */
+export const PortalsChanged = z.object({ version: z.number().int(), teacher: z.boolean(), mentor: z.boolean(),
+  displayName: z.string().nullable(), by: z.string().uuid() });
+
 async function onUserDeleted(q: Queryable, userId: string) {
   await q.query(`DELETE FROM assignment_results WHERE learner_id = $1`, [userId]);
   await q.query(`DELETE FROM class_members WHERE learner_id = $1`, [userId]);
@@ -101,6 +110,7 @@ export function teaching(app: FastifyInstance, db: Db, cfg: Settings, now: () =>
 
   async function teacher(req: FastifyRequest): Promise<Principal> {
     const me = user(req);
+    if (me.access) { if (canTeach(me.access)) return me; throw forbidden('your access does not include Classes; ask your admin'); }
     if (me.staffRole === 'super_admin' || me.staffRole === 'admin' || me.staffPermissions?.includes('classrooms')) return me;
     if (me.isGuest || !(await approved(db, me.userId, 'teacher'))) throw forbidden('an approved teacher account is required');
     return me;
@@ -203,9 +213,7 @@ export function teaching(app: FastifyInstance, db: Db, cfg: Settings, now: () =>
         WHERE user_id = $1 AND role = $2 AND (status = 'pending' OR (status = 'approved' AND $3 = 'suspended') OR (status = 'suspended' AND $3 = 'approved'))
         RETURNING status`, [p.userId, p.role, b.status, me.userId, b.reason ?? null]);
       if (!r) throw conflict('bad_transition', 'not pending, or that change is not allowed');
-      if (p.role === 'mentor' && b.status === 'suspended') {
-        await q.query(`UPDATE mentor_requests SET mentor_id = NULL, status = 'open', updated_at = now() WHERE mentor_id = $1 AND status = 'claimed'`, [p.userId]);
-      }
+      if (p.role === 'mentor' && b.status === 'suspended') await releaseClaims(q, p.userId);
       await audit(q, 'community', me.userId, `educator.${b.status}`, `educator:${p.role}`, p.userId, { after: { status: b.status, reason: b.reason ?? null } });
       return { status: r.status };
     });
@@ -217,7 +225,7 @@ export function teaching(app: FastifyInstance, db: Db, cfg: Settings, now: () =>
     const b = z.object({ name: z.string().trim().min(2).max(80), subject: z.string().trim().max(60).optional(), track: z.enum(TRACKS).optional() }).parse(req.body);
     const max = await cfg.get('teaching.max_classes_per_teacher');
     const out = await db.tx(async (q) => {
-      if (me.staffRole === 'super_admin' || me.staffRole === 'admin') {
+      if (me.staffRole === 'super_admin' || me.staffRole === 'admin' || me.staffPermissions?.includes('classrooms')) {
         await q.query(
           `INSERT INTO educators (user_id, role, status, display_name, institution, subjects, languages, decided_at, decision_reason)
            VALUES ($1, 'teacher', 'approved', 'Prep404 Admin', 'Prep404', '{}', ARRAY['bn','en'], now(), 'staff auto-provisioned')
@@ -388,14 +396,31 @@ export function teaching(app: FastifyInstance, db: Db, cfg: Settings, now: () =>
   });
 
   // ---------------- events ----------------
+  /** A super admin chose this person's portals: their teacher and mentor records follow, so students can join a new
+   *  teacher's class, and someone whose access ended does not keep it through an older approval. */
+  async function onPortals(q: Queryable, userId: string, p: z.infer<typeof PortalsChanged>) {
+    const { rows } = await q.query(`INSERT INTO portal_access (user_id, version) VALUES ($1, $2)
+      ON CONFLICT (user_id) DO UPDATE SET version = EXCLUDED.version WHERE portal_access.version < EXCLUDED.version RETURNING 1`, [userId, p.version]);
+    if (!rows.length) return;                                       // a newer choice is already applied
+    for (const role of ['teacher', 'mentor'] as const) {
+      if (p[role]) await q.query(`INSERT INTO educators (user_id, role, status, display_name, languages, decided_by, decided_at, decision_reason)
+          VALUES ($1, $2, 'approved', $3, ARRAY['bn','en'], $4, now(), 'access chosen in the admin panel')
+        ON CONFLICT (user_id, role) DO UPDATE SET status = 'approved', decided_by = EXCLUDED.decided_by, decided_at = now(), decision_reason = EXCLUDED.decision_reason
+          WHERE educators.status <> 'approved'`, [userId, role, p.displayName && p.displayName.length >= 2 ? p.displayName : `Prep404 ${role}`, p.by]);
+      else await q.query(`UPDATE educators SET status = 'suspended', decided_by = $3, decided_at = now(), decision_reason = 'access removed in the admin panel'
+        WHERE user_id = $1 AND role = $2 AND status IN ('approved', 'pending')`, [userId, role, p.by]);
+    }
+    if (!p.mentor) await releaseClaims(q, userId);
+  }
 
   /** Mentor routes: mentoring staff, or an approved mentor. */
   async function mentor(req: FastifyRequest): Promise<Principal> {
     const me = user(req);
+    if (me.access) { if (canMentor(me.access)) return me; throw forbidden('your access does not include mentoring; ask your admin'); }
     if (me.staffRole === 'super_admin' || (me.staffRole && (MENTOR_STAFF as readonly string[]).includes(me.staffRole))) return me;
     if (!me.isGuest && (await approved(db, me.userId, 'mentor'))) return me;
     throw forbidden('a mentor account is required');
   }
 
-  return { onExam, onGraded, onUserDeleted, mentor };
+  return { onExam, onGraded, onUserDeleted, onPortals, mentor };
 }

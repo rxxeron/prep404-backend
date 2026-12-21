@@ -4,6 +4,7 @@ import { createRemoteJWKSet, jwtVerify, type JWTPayload } from 'jose';
 import { ZodError, type ZodTypeAny, type z } from 'zod';
 import { randomUUID } from 'node:crypto';
 import { initSentry, captureUnhandled } from './sentry.ts';
+import { normalizeAccess, type PortalAccess } from './access.ts';
 
 export class AppError extends Error {
   constructor(public status: number, public code: string, message: string, public headers: Record<string, string> = {}) { super(message); }
@@ -65,6 +66,8 @@ export interface Principal {
   staffRole: StaffRole | null;
   staffPermissions?: StaffPermission[];
   hasExplicitPermissions?: boolean;
+  /** Set when a super admin chose this person's portals and tabs: it then decides alone. */
+  access?: PortalAccess;
   isGuest?: boolean;
   staffVersion?: number;
   isGoogleOAuth?: boolean;
@@ -110,13 +113,15 @@ export function staffChecked(verify: Verifier, get: (key: string) => Promise<str
   return async (token) => {
     const p = await verify(token);
     if (!p.staffRole) return p;
-    let cur: { v: number; active: boolean; permissions?: unknown } | null = null;
+    let cur: { v: number; active: boolean; permissions?: unknown; access?: unknown } | null = null;
     try { const raw = await get(`staff:${p.userId}`); cur = raw ? JSON.parse(raw) : null; } catch { cur = null; }
     const ok = !!cur && cur.active && p.staffVersion !== undefined && p.staffVersion >= cur.v;
     if (!cur || !ok) return { ...p, staffRole: null, staffPermissions: [], hasExplicitPermissions: false };
     const custom = normalizePermissions(cur.permissions);
+    const access = normalizeAccess(cur.access);
     return {
       ...p,
+      ...(access ? { access } : {}),
       hasExplicitPermissions: custom !== null,
       staffPermissions: resolveStaffPermissions(p.staffRole, custom),
     };

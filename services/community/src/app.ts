@@ -4,10 +4,10 @@
 import { z } from 'zod';
 import type { Db, Queryable } from '../../../packages/platform/src/db.ts';
 import { consumeOnce, audit, type Bus, type EventEnvelope } from '../../../packages/platform/src/events.ts';
-import { buildApp, user, requirePermission, notFound, conflict, AppError, type Verifier } from '../../../packages/platform/src/http.ts';
+import { buildApp, user, requirePermission, notFound, conflict, forbidden, AppError, type Verifier } from '../../../packages/platform/src/http.ts';
 import { AttemptGraded, PracticeGraded, UserRegistered, ProfileChanged, CardChanged, UserDeleted, BattleFinished, Topics, BattleTopics } from '../../../packages/platform/src/contracts.ts';
 import { settingsStore, CONFIG_TOPIC } from '../../../packages/platform/src/settings.ts';
-import { teaching } from './teaching.ts';
+import { teaching, PortalsChanged } from './teaching.ts';
 
 export const MAX_CIRCLES = 3, PEER_WINDOW = 150, CHALLENGE_WINDOW_SEC = 85, MENTOR_OPEN_LIMIT = 3;
 export type LevelBand = 'foundation' | 'core' | 'advanced';
@@ -67,6 +67,9 @@ export function createCommunity(deps: { db: Db; bus: Bus; verify: Verifier; now?
         await q.query(`INSERT INTO people (user_id, display_name, avatar_url, university, revision) VALUES ($1, $2, $3, $4, $5)
           ON CONFLICT (user_id) DO UPDATE SET display_name = EXCLUDED.display_name, avatar_url = EXCLUDED.avatar_url, university = EXCLUDED.university, revision = EXCLUDED.revision
           WHERE people.revision < EXCLUDED.revision`, [p.userId, redactContact(p.displayName), p.avatarUrl, p.university && redactContact(p.university), p.revision]);
+      } else if (env.topic === 'staff.role_changed') {
+        const { userId, portals } = z.object({ userId: z.string().uuid(), portals: PortalsChanged.optional() }).parse(env.payload);
+        if (portals && (await live(q, userId))) await teach.onPortals(q, userId, portals);
       } else if (env.topic === Topics.attemptGraded) {
         const p = AttemptGraded.parse(env.payload); await touch(q, p.userId, p.gradedAt, p.correct);
         if (await live(q, p.userId)) await teach.onGraded(q, 'exam', p);
@@ -92,7 +95,7 @@ export function createCommunity(deps: { db: Db; bus: Bus; verify: Verifier; now?
     });
   }
   deps.bus.subscribe('community', [Topics.userRegistered, Topics.profileChanged, Topics.cardChanged, Topics.attemptGraded, Topics.practiceGraded,
-    BattleTopics.battleFinished, Topics.userDeleted, Topics.examPublished, Topics.examCancelled, CONFIG_TOPIC], onEvent);
+    BattleTopics.battleFinished, Topics.userDeleted, Topics.examPublished, Topics.examCancelled, CONFIG_TOPIC, 'staff.role_changed'], onEvent);
 
   const isMember = async (circleId: string, userId: string) =>
     (await db.query(`SELECT 1 FROM circle_members WHERE circle_id = $1 AND user_id = $2`, [circleId, userId])).rows.length > 0;
@@ -330,6 +333,10 @@ export function createCommunity(deps: { db: Db; bus: Bus; verify: Verifier; now?
   app.get('/api/v2/management/mentor/requests', async (req) => {
     const me = await teach.mentor(req);
     const f = z.object({ status: z.enum(['open', 'claimed', 'answered', 'closed']).optional(), mine: z.enum(['true', 'false']).default('false').transform((v) => v === 'true') }).parse(req.query);
+    if (me.access && !me.access.admin?.includes('mentoring') && !me.access.mentor?.includes('all')) {
+      const tab = f.mine ? 'mine' : f.status ?? 'all';
+      if (!me.access.mentor?.includes(tab)) throw forbidden('your access does not include this mentor tab; ask your admin');
+    }
     const { rows } = await db.query(`SELECT r.id, r.subject, r.status, r.question_id, r.language, r.context, r.mentor_id, r.created_at, r.updated_at,
         (SELECT count(*)::int FROM mentor_messages m WHERE m.request_id = r.id) messages
       FROM mentor_requests r WHERE ($1::text IS NULL OR r.status = $1) AND (NOT $2 OR r.mentor_id = $3)

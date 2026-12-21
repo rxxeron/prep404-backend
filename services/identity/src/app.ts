@@ -6,6 +6,7 @@ import type { Db, Queryable } from '../../../packages/platform/src/db.ts';
 import { emit, consumeOnce, type Bus, type EventEnvelope } from '../../../packages/platform/src/events.ts';
 import { buildApp, user, staff, requirePermission, STAFF_PERMISSIONS, normalizePermissions, resolveStaffPermissions, notFound, conflict, AppError, type Verifier, type StaffPermission, type Principal } from '../../../packages/platform/src/http.ts';
 import { Topics, StaffAudited, CatalogChanged } from '../../../packages/platform/src/contracts.ts';
+import { PortalAccessIn, accessPermissions, accessRole, canMentor, canTeach, firstPortal, normalizeAccess, type Portal, type PortalAccess } from '../../../packages/platform/src/access.ts';
 import { SettingDefs, isSettingKey, ConfigChanged, CONFIG_TOPIC } from '../../../packages/platform/src/settings.ts';
 import { profileDetails, emitCard } from './details.ts';
 import type { KV } from '../../../packages/platform/src/kv.ts';
@@ -184,14 +185,46 @@ export const supabaseVerifyEmail = (url: string, serviceKey: string, fetchImpl: 
   const u = await r.json() as { email?: string; email_confirmed_at?: string | null };
   return !!u.email_confirmed_at && u.email?.toLowerCase() === email.toLowerCase();
 };
-export const supabaseRecover = (url: string, publicKey: string, redirectTo?: string) => async (email: string) => {
+/** Where a person invited to, or resetting a password for, a portal sets it. Each must be an allowed redirect URL in Supabase Auth. */
+export const setPasswordUrl = (portal: Portal) => `https://${portal}.prep404.app/set-password`;
+export type InviteResult = { userId: string; invited: boolean };
+/** Supabase invitation email. Someone with a confirmed account already is not mailed: their id is returned instead. */
+export const supabaseInvite = (url: string, serviceKey: string, fetchImpl: typeof fetch = fetch) => async (email: string, redirectTo: string): Promise<InviteResult> => {
+  const base = `${url.replace(/\/+$/, '')}/auth/v1`;
+  const call = (method: string, path: string, body: unknown) => fetchImpl(base + path, { method, body: JSON.stringify(body), signal: AbortSignal.timeout(15_000), redirect: 'error',
+    headers: { apikey: serviceKey, authorization: `Bearer ${serviceKey}`, 'content-type': 'application/json' } });
+  const failed = (what: string, status: number) => status === 429
+    ? new AppError(429, 'too_many_invites', 'the sign-in service is not sending more emails right now; try again later')
+    : new AppError(502, 'auth_provider_error', `${what} (${status})`);
+  const r = await call('POST', `/invite?redirect_to=${encodeURIComponent(redirectTo)}`, { email });
+  if (r.ok) {
+    const { id } = await r.json() as { id?: string };
+    if (!id) throw failed('the invitation returned no account', r.status);
+    // someone else may have signed up with this address and their own password without confirming it: that password must not
+    // start working when the real owner accepts
+    const p = await call('PUT', `/admin/users/${encodeURIComponent(id)}`, { password: randomBytes(32).toString('base64url') });
+    if (!p.ok) throw failed('the invited account could not be secured', p.status);
+    return { userId: id, invited: true };
+  }
+  const why = await r.json().catch(() => ({})) as { error_code?: string; msg?: string };
+  if (why.error_code !== 'email_exists' && !/already.*registered/i.test(why.msg ?? '')) throw failed('the invitation was not sent', r.status);
+  // generate_link sends nothing; it is the documented way to look an account up by email. The link itself is dropped.
+  const l = await call('POST', '/admin/generate_link', { type: 'recovery', email });
+  const u = (l.ok ? await l.json() : {}) as { id?: string; user?: { id?: string } };
+  const userId = u.id ?? u.user?.id;
+  if (!userId) throw failed('the existing account could not be found', l.status);
+  return { userId, invited: false };
+};
+export const supabaseRecover = (url: string, publicKey: string) => async (email: string, redirectTo?: string) => {
   const r = await fetch(`${url.replace(/\/+$/, '')}/auth/v1/recover${redirectTo ? `?redirect_to=${encodeURIComponent(redirectTo)}` : ''}`, {
     method: 'POST', headers: { apikey: publicKey, 'content-type': 'application/json' }, body: JSON.stringify({ email }), signal: AbortSignal.timeout(8000), redirect: 'error' });
   if (!r.ok) throw new AppError(502, 'auth_provider_error', `password reset failed (${r.status})`);
 };
 
 export function createIdentity(deps: { db: Db; verify: Verifier; bus?: Bus; anonSignup?: (ip: string) => Promise<GuestSession>; guestMaxPerHour?: number;
-  sendPasswordReset?: (email: string) => Promise<void>; serviceUrls?: Record<string, string>; fetchImpl?: typeof fetch; pii?: Pii;
+  sendPasswordReset?: (email: string, redirectTo: string) => Promise<void>;
+  /** Emails an invitation (or finds the account when the address already has one). */
+  invite?: (email: string, redirectTo: string) => Promise<InviteResult>; serviceUrls?: Record<string, string>; fetchImpl?: typeof fetch; pii?: Pii;
   /** Writes the staff role into the user's Supabase app_metadata, so it is in their next token. */
   setStaffClaim?: (userId: string, role: string | null, version: number) => Promise<void>;
   /** Public address of the API, for picture links. */
@@ -204,7 +237,7 @@ export function createIdentity(deps: { db: Db; verify: Verifier; bus?: Bus; anon
   dbPortal?: { supabaseUrl: string; domain: string; viewerUser: string; viewerPass: string; cookieSecret: string } }) {
   const { db } = deps;
   /** Publish the current staff state for revocation checks. Ignore older versions if a newer token_version is already in Redis. */
-  const publishStaff = async (userId: string, v: number, active: boolean, permissions?: StaffPermission[] | null) => {
+  const publishStaff = async (userId: string, v: number, active: boolean, permissions?: StaffPermission[] | null, access?: PortalAccess | null) => {
     const key = `staff:${userId}`;
     if (deps.kv?.get) {
       const existing = await deps.kv.get(key);
@@ -217,7 +250,7 @@ export function createIdentity(deps: { db: Db; verify: Verifier; bus?: Bus; anon
         }
       }
     }
-    await deps.kv?.set(key, JSON.stringify({ v, active, ...(permissions ? { permissions } : {}) }));
+    await deps.kv?.set(key, JSON.stringify({ v, active, ...(permissions ? { permissions } : {}), ...(access ? { access } : {}) }));
   }; const pii = deps.pii ?? piiFromEnv(); const app = buildApp('identity', deps.verify);
   const guestMax = deps.guestMaxPerHour ?? 5;
   profileDetails(app, { db, pii, publicBase: deps.publicBase ?? 'https://api.prep404.app', normalizePhone: normalizePhoneInput, verifyEmail: deps.verifyEmail });
@@ -424,6 +457,12 @@ export function createIdentity(deps: { db: Db; verify: Verifier; bus?: Bus; anon
   const StaffPermissionSchema = z.enum(STAFF_PERMISSIONS);
   app.put('/api/v2/management/staff/:userId', async (req) => {
     const actor = staff(req, 'super_admin'); const { userId } = z.object({ userId: z.string().uuid() }).parse(req.params);
+    if (byPortal(req.body)) {
+      const b = z.object({ access: PortalChoice, active: z.boolean().default(true) }).strict().parse(req.body);
+      const { rows: [s] } = await db.query(`SELECT 1 FROM staff_members WHERE user_id = $1`, [userId]);
+      if (!s) throw notFound('staff member');
+      return setStaff(actor.userId, userId, chosen(b.access, b.active));
+    }
     const b = z.object({
       role: StaffRole,
       active: z.boolean().default(true),
@@ -432,10 +471,62 @@ export function createIdentity(deps: { db: Db; verify: Verifier; bus?: Bus; anon
     return setStaff(actor.userId, userId, b);
   });
 
-  /** Add staff by email. The person must have signed in to Prep404 once (so their account exists here); the
-   *  answer says so plainly rather than creating an account for them. */
+  /** `access` in the body is the portals-and-tabs choice; without it the older role form applies. */
+  const byPortal = (body: unknown) => !!body && typeof body === 'object' && 'access' in body;
+  const PortalChoice = z.union([z.literal('full'), PortalAccessIn]);
+  const chosen = (access: z.infer<typeof PortalChoice>, active: boolean): StaffChange => access === 'full'
+    ? { role: 'super_admin', active, permissions: null, access: null }
+    : { role: accessRole(access), active, permissions: accessPermissions(access), access };
+
+  /** Add someone by email with chosen portals and tabs. Without an account yet they are invited; the access is stored
+   *  now and works once they accept, because only the owner of that mailbox can sign in as them. */
+  async function addByEmail(actorId: string, email: string, access: z.infer<typeof PortalChoice>) {
+    const change = chosen(access, true);
+    const lookup = pii.lookup(email, 'email');
+    const { rows: [known] } = await db.query<any>(`SELECT id FROM users WHERE email_lookup = $1 AND status <> 'deleted'`, [lookup]);
+    if (known && (await db.query(`SELECT 1 FROM staff_members WHERE user_id = $1 AND is_active`, [known.id])).rows.length)
+      throw conflict('already_staff', 'this person already has access; change it in the list below');
+    let userId = known?.id as string | undefined; let invited = false;
+    if (!userId || (deps.verifyEmail && !(await deps.verifyEmail(userId, email)))) {
+      if (!deps.invite) throw new AppError(503, 'not_configured', 'invitations are not configured on this server');
+      ({ userId, invited } = await deps.invite(email, setPasswordUrl(firstPortal(change.access ?? null))));
+    }
+    const id = userId!;
+    await db.tx(async (q) => {
+      // an address someone typed into another account's profile without proving it is theirs goes to its owner
+      await q.query(`UPDATE users SET email_enc = NULL, email_lookup = NULL WHERE email_lookup = $1 AND id <> $2`, [lookup, id]);
+      const { rows: [u] } = await q.query<any>(`INSERT INTO users (id, email_enc, email_lookup) VALUES ($1, $2, $3)
+        ON CONFLICT (id) DO UPDATE SET email_enc = coalesce(users.email_enc, EXCLUDED.email_enc), email_lookup = coalesce(users.email_lookup, EXCLUDED.email_lookup)
+          WHERE users.status <> 'deleted' RETURNING id`, [id, pii.seal(email, 'email'), lookup]);
+      if (!u) throw conflict('account_deleted', 'this person deleted their Prep404 account; use another email');
+    });
+    const out = await setStaff(actorId, id, { ...change, invited });
+    return { ...out, invited };
+  }
+
+  app.post('/api/v2/management/staff/:userId/invite', async (req) => {
+    const actor = staff(req, 'super_admin'); const { userId } = z.object({ userId: z.string().uuid() }).parse(req.params);
+    if (!deps.invite) throw new AppError(503, 'not_configured', 'invitations are not configured on this server');
+    // reserving the send first keeps two quick clicks from mailing twice
+    const { rows: [s] } = await db.query<any>(`UPDATE staff_members s SET invited_at = now() FROM users u
+      WHERE u.id = s.user_id AND s.user_id = $1 AND s.is_active AND s.accepted_at IS NULL AND s.invited_at < now() - interval '1 minute'
+      RETURNING s.access, u.email_enc`, [userId]);
+    if (!s) throw conflict('not_waiting', 'no invitation is waiting for this person, or one was sent less than a minute ago');
+    const email = pii.open(s.email_enc, 'email');
+    if (!email) throw notFound('email');
+    const r = await deps.invite(email, setPasswordUrl(firstPortal(normalizeAccess(s.access))));
+    // they accepted meanwhile (or signed in another way with the same address): nothing to send
+    if (!r.invited) await db.query(`UPDATE staff_members SET accepted_at = now() WHERE user_id = $1 AND accepted_at IS NULL`, [userId]);
+    await db.tx((q) => writeAudit(q, actor.userId, 'staff.invite.resent', 'user', userId, { sent: r.invited }, req.ip));
+    return { sent: r.invited };
+  });
+
   app.post('/api/v2/management/staff', async (req, reply) => {
     const actor = staff(req, 'super_admin');
+    if (byPortal(req.body)) {
+      const b = z.object({ email: z.string().trim().toLowerCase().email().max(254), access: PortalChoice }).strict().parse(req.body);
+      return reply.status(201).send(await addByEmail(actor.userId, b.email, b.access));
+    }
     const b = z.object({
       email: z.string().trim().toLowerCase().email().max(254),
       role: StaffRole,
@@ -449,33 +540,43 @@ export function createIdentity(deps: { db: Db; verify: Verifier; bus?: Bus; anon
     return reply.status(201).send(await setStaff(actor.userId, u.id, { role: b.role, active: true, permissions: b.permissions }));
   });
 
-  async function setStaff(actorId: string, userId: string, b: { role: z.infer<typeof StaffRole>; active: boolean; permissions?: StaffPermission[] | null }) {
+  /** access: undefined or null = the role decides. invited: an email was just sent. */
+  type StaffChange = { role: z.infer<typeof StaffRole>; active: boolean; permissions?: StaffPermission[] | null; access?: PortalAccess | null; invited?: boolean };
+  async function setStaff(actorId: string, userId: string, b: StaffChange) {
     const actor = { userId: actorId };
     return db.tx(async (q) => {
-      const { rows: [before] } = await q.query<any>(`SELECT role, is_active, permissions FROM staff_members WHERE user_id = $1 FOR UPDATE`, [userId]);
+      const { rows: [before] } = await q.query<any>(`SELECT role, is_active, permissions, access FROM staff_members WHERE user_id = $1 FOR UPDATE`, [userId]);
       const nextPerms = b.permissions === undefined
         ? (before && before.role === b.role ? normalizePermissions(before.permissions) : null)
         : (b.permissions === null ? null : normalizePermissions(b.permissions));
-      await q.query(`INSERT INTO staff_members (user_id, role, is_active, permissions) VALUES ($1, $2, $3, $4)
-        ON CONFLICT (user_id) DO UPDATE SET role = EXCLUDED.role, is_active = EXCLUDED.is_active, permissions = EXCLUDED.permissions, token_version = staff_members.token_version + 1`,
-        [userId, b.role, b.active, nextPerms]);
+      const access = b.access ?? null;
+      await q.query(`INSERT INTO staff_members (user_id, role, is_active, permissions, access, invited_at) VALUES ($1, $2, $3, $4, $5, CASE WHEN $6::boolean THEN now() END)
+        ON CONFLICT (user_id) DO UPDATE SET role = EXCLUDED.role, is_active = EXCLUDED.is_active, permissions = EXCLUDED.permissions, access = EXCLUDED.access,
+          invited_at = coalesce(EXCLUDED.invited_at, staff_members.invited_at), accepted_at = CASE WHEN $6::boolean THEN NULL ELSE staff_members.accepted_at END,
+          token_version = staff_members.token_version + 1`,
+        [userId, b.role, b.active, nextPerms, access && JSON.stringify(access), !!b.invited]);
       const { rows: [{ token_version }] } = await q.query<any>(`SELECT token_version FROM staff_members WHERE user_id = $1`, [userId]);
       await q.query(`INSERT INTO audit_log (actor_id, action, target_type, target_id, before, after) VALUES ($1, 'staff.upsert', 'user', $2, $3, $4)`,
-        [actor.userId, userId, before ? JSON.stringify(before) : null, JSON.stringify({ role: b.role, active: b.active, permissions: nextPerms })]);
+        [actor.userId, userId, before ? JSON.stringify(before) : null, JSON.stringify({ role: b.role, active: b.active, permissions: nextPerms, access, ...(b.invited ? { invited: true } : {}) })]);
       // the role claim is pushed to Supabase app_metadata by the staff-claims consumer of this event
-      await emit(q, 'staff.role_changed', userId, { userId, role: b.active ? b.role : null });
+      // community keeps teacher and mentor records in step when portals are chosen (or a choice ends)
+      const managed = access ?? (before?.access && !(b.active && b.role === 'super_admin') ? {} : null);
+      const { rows: [p] } = managed ? await q.query<any>(`SELECT display_name FROM profiles WHERE user_id = $1`, [userId]) : { rows: [] };
+      await emit(q, 'staff.role_changed', userId, { userId, role: b.active ? b.role : null, ...(managed ? { portals: {
+        version: token_version, teacher: b.active && canTeach(managed), mentor: b.active && canMentor(managed), displayName: p?.display_name ?? null, by: actor.userId } } : {}) });
       return {
         userId,
         role: b.role,
         active: b.active,
         permissions: nextPerms,
+        access,
         effectivePermissions: resolveStaffPermissions(b.active ? b.role : null, nextPerms),
         tokenVersion: token_version as number,
       };
     }).then(async (out) => {
       // after commit: older tokens stop carrying the role at once (every service checks staff:<id>); if Redis is
       // down, staff checks fail closed until the consumer or the start-up sync writes it
-      await publishStaff(userId, out.tokenVersion, b.active, out.permissions).catch((e) => app.log.warn({ err: e }, 'staff state not published'));
+      await publishStaff(userId, out.tokenVersion, b.active, out.permissions, out.access).catch((e) => app.log.warn({ err: e }, 'staff state not published'));
       return out;
     });
   }
@@ -483,7 +584,7 @@ export function createIdentity(deps: { db: Db; verify: Verifier; bus?: Bus; anon
   app.get('/api/v2/staff/me', async (req) => {
     const me = user(req);
     const { rows: [s] } = await db.query<any>(
-      `SELECT s.role, s.is_active, s.permissions, s.token_version, u.email_enc, p.display_name
+      `SELECT s.role, s.is_active, s.permissions, s.access, s.invited_at, s.accepted_at, s.token_version, u.email_enc, p.display_name
          FROM staff_members s JOIN users u ON u.id = s.user_id LEFT JOIN profiles p ON p.user_id = s.user_id
         WHERE s.user_id = $1`,
       [me.userId],
@@ -491,9 +592,12 @@ export function createIdentity(deps: { db: Db; verify: Verifier; bus?: Bus; anon
     if (!s || !s.is_active) {
       return { userId: me.userId, isStaff: false, role: null, isActive: false, permissions: [], hasCustomPermissions: false };
     }
+    if (s.invited_at && !s.accepted_at) await db.query(`UPDATE staff_members SET accepted_at = now() WHERE user_id = $1 AND accepted_at IS NULL`, [me.userId]);
     const custom = normalizePermissions(s.permissions);
     return {
       userId: me.userId,
+      // {admin, staff, mentor}: the chosen tabs of each portal; null = no choice made, the role decides
+      access: normalizeAccess(s.access),
       isStaff: true,
       role: s.role,
       isActive: s.is_active,
@@ -582,8 +686,8 @@ export function createIdentity(deps: { db: Db; verify: Verifier; bus?: Bus; anon
         // the current row, not the event's copy: two quick changes may arrive out of order, the last state wins.
         // A failed call throws, the event is not marked done, and the bus retries it.
         const userId = (env.payload as any).userId as string;
-        const { rows: [s] } = await q.query<any>(`SELECT role, is_active, token_version, permissions FROM staff_members WHERE user_id = $1`, [userId]);
-        if (s) await publishStaff(userId, s.token_version, s.is_active, normalizePermissions(s.permissions));
+        const { rows: [s] } = await q.query<any>(`SELECT role, is_active, token_version, permissions, access FROM staff_members WHERE user_id = $1`, [userId]);
+        if (s) await publishStaff(userId, s.token_version, s.is_active, normalizePermissions(s.permissions), normalizeAccess(s.access));
         if (!deps.setStaffClaim) return;
         await deps.setStaffClaim(userId, s?.is_active ? s.role : null, s?.token_version ?? 0);
         return;
@@ -632,7 +736,7 @@ export function createIdentity(deps: { db: Db; verify: Verifier; bus?: Bus; anon
   // ---------- staff ----------
   app.get('/api/v2/management/staff', async (req) => {
     requirePermission(req, 'staff_admin', 'super_admin', 'admin');
-    const { rows } = await db.query<any>(`SELECT s.user_id, s.role, s.is_active, s.permissions, s.created_at, u.email_enc, p.display_name,
+    const { rows } = await db.query<any>(`SELECT s.user_id, s.role, s.is_active, s.permissions, s.access, s.invited_at, s.accepted_at, s.created_at, u.email_enc, p.display_name,
         (SELECT max(at) FROM audit_log a WHERE a.actor_id = s.user_id) last_action_at
       FROM staff_members s JOIN users u ON u.id = s.user_id LEFT JOIN profiles p ON p.user_id = s.user_id ORDER BY s.is_active DESC, s.role, p.display_name, s.user_id`);
     return {
@@ -640,6 +744,7 @@ export function createIdentity(deps: { db: Db; verify: Verifier; bus?: Bus; anon
         const custom = normalizePermissions(permissions);
         return {
           ...r,
+          access: normalizeAccess(r.access),
           permissions: custom,
           effective_permissions: resolveStaffPermissions(r.is_active ? r.role : null, custom),
           email: pii.open(email_enc, 'email'),
@@ -652,13 +757,13 @@ export function createIdentity(deps: { db: Db; verify: Verifier; bus?: Bus; anon
    *  and the sign-in claim (Supabase app_metadata), and waits for both, so the answer says whether it worked.
    *  The person must still sign in again (or refresh) to get a token with the new claim. */
   async function resyncStaff(actorId: string, userId: string, ip: string, self: boolean) {
-    const { rows: [s] } = await db.query<any>(`SELECT role, is_active, token_version, permissions FROM staff_members WHERE user_id = $1`, [userId]);
+    const { rows: [s] } = await db.query<any>(`SELECT role, is_active, token_version, permissions, access FROM staff_members WHERE user_id = $1`, [userId]);
     if (!s) throw notFound('staff member');
     if (!deps.setStaffClaim || !deps.kv) throw new AppError(503, 'not_configured', 'access sync is not configured on this server');
     const role = s.is_active ? s.role : null;
     const action = self ? 'staff.resync_self' : 'staff.resync';
     try {
-      await publishStaff(userId, s.token_version, s.is_active, normalizePermissions(s.permissions));
+      await publishStaff(userId, s.token_version, s.is_active, normalizePermissions(s.permissions), normalizeAccess(s.access));
       await deps.setStaffClaim(userId, role, s.token_version);
     } catch (err) {
       await db.tx((q) => writeAudit(q, actorId, `${action}.failed`, 'user', userId, { error: (err as Error).message.slice(0, 200) }, ip)).catch(() => {});
@@ -681,12 +786,12 @@ export function createIdentity(deps: { db: Db; verify: Verifier; bus?: Bus; anon
   app.post('/api/v2/management/staff/:userId/reset-password', async (req) => {
     const actor = staff(req, 'super_admin'); const { userId } = z.object({ userId: z.string().uuid() }).parse(req.params);
     if (!deps.sendPasswordReset) throw new AppError(503, 'not_configured', 'password reset is not configured');
-    const { rows: [s] } = await db.query<any>(`SELECT u.email_enc FROM staff_members s JOIN users u ON u.id = s.user_id WHERE s.user_id = $1 AND s.is_active`, [userId]);
+    const { rows: [s] } = await db.query<any>(`SELECT u.email_enc, s.access FROM staff_members s JOIN users u ON u.id = s.user_id WHERE s.user_id = $1 AND s.is_active`, [userId]);
     const email = pii.open(s?.email_enc, 'email');
     if (!email) throw notFound('active staff member with an email');
     // the request is audited before the provider call, so a sent email always has a record; the outcome is a second entry
     await db.tx((q) => writeAudit(q, actor.userId, 'staff.reset_password.requested', 'user', userId, {}, req.ip));
-    try { await deps.sendPasswordReset(email); }       // Supabase mails the link; we never see or set the password
+    try { await deps.sendPasswordReset(email, setPasswordUrl(firstPortal(normalizeAccess(s.access)))); }       // Supabase mails the link; we never see or set the password
     catch (err) {
       await db.tx((q) => writeAudit(q, actor.userId, 'staff.reset_password.failed', 'user', userId, { error: (err as Error).message.slice(0, 200) }, req.ip)).catch(() => {});
       throw err;
@@ -973,8 +1078,8 @@ export function createIdentity(deps: { db: Db; verify: Verifier; bus?: Bus; anon
 
   /** Rebuild every staff:<id> entry from the database (identity start, or after Redis lost data). */
   async function syncStaffState() {
-    const { rows } = await db.query<any>(`SELECT user_id, token_version, is_active, permissions FROM staff_members`);
-    for (const r of rows) await publishStaff(r.user_id, r.token_version, r.is_active, normalizePermissions(r.permissions));
+    const { rows } = await db.query<any>(`SELECT user_id, token_version, is_active, permissions, access FROM staff_members`);
+    for (const r of rows) await publishStaff(r.user_id, r.token_version, r.is_active, normalizePermissions(r.permissions), normalizeAccess(r.access));
     return rows.length;
   }
 
