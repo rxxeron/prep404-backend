@@ -7,6 +7,7 @@ import { emit, consumeOnce, type Bus, type EventEnvelope } from '../../../packag
 import { buildApp, user, staff, requirePermission, STAFF_PERMISSIONS, normalizePermissions, resolveStaffPermissions, notFound, conflict, AppError, type Verifier, type StaffPermission, type Principal } from '../../../packages/platform/src/http.ts';
 import { Topics, StaffAudited, CatalogChanged } from '../../../packages/platform/src/contracts.ts';
 import { SettingDefs, isSettingKey, ConfigChanged, CONFIG_TOPIC } from '../../../packages/platform/src/settings.ts';
+import { profileDetails, emitCard } from './details.ts';
 import type { KV } from '../../../packages/platform/src/kv.ts';
 import { piiFromEnv, type Pii } from '../../../packages/platform/src/pii.ts';
 
@@ -193,6 +194,8 @@ export function createIdentity(deps: { db: Db; verify: Verifier; bus?: Bus; anon
   sendPasswordReset?: (email: string) => Promise<void>; serviceUrls?: Record<string, string>; fetchImpl?: typeof fetch; pii?: Pii;
   /** Writes the staff role into the user's Supabase app_metadata, so it is in their next token. */
   setStaffClaim?: (userId: string, role: string | null, version: number) => Promise<void>;
+  /** Public address of the API, for picture links. */
+  publicBase?: string;
   /** Confirms the user's auth-provider email is verified before granting a staff role by email. */
   verifyEmail?: (userId: string, email: string) => Promise<boolean>;
   /** Redis: `staff:<userId>` is what every service checks a staff token against (see staffChecked). */
@@ -217,6 +220,7 @@ export function createIdentity(deps: { db: Db; verify: Verifier; bus?: Bus; anon
     await deps.kv?.set(key, JSON.stringify({ v, active, ...(permissions ? { permissions } : {}) }));
   }; const pii = deps.pii ?? piiFromEnv(); const app = buildApp('identity', deps.verify);
   const guestMax = deps.guestMaxPerHour ?? 5;
+  profileDetails(app, { db, pii, publicBase: deps.publicBase ?? 'https://api.prep404.app', normalizePhone: normalizePhoneInput, verifyEmail: deps.verifyEmail });
 
   /** "Explore as guest": a Supabase anonymous user. Server-side so it can be limited per network. Linking an email or
    *  phone later in Supabase keeps the same user id; the next profile save with the upgraded token clears is_guest. */
@@ -317,6 +321,7 @@ export function createIdentity(deps: { db: Db; verify: Verifier; bus?: Bus; anon
       if (b.analyticsConsent !== undefined) await setConsent(q, me.userId, 'analytics', b.analyticsConsent, 'app');
       if (firstProfile) await emit(q, Topics.userRegistered, me.userId, { userId: me.userId, displayName: b.displayName, isGuest: !!me.isGuest });
       else await emit(q, Topics.profileChanged, me.userId, { userId: me.userId, displayName: b.displayName, isGuest: !!me.isGuest, locale: b.locale });
+      await emitCard(q, me.userId);
       return { ok: true, created: firstProfile };
     });
   });
@@ -406,7 +411,7 @@ export function createIdentity(deps: { db: Db; verify: Verifier; bus?: Bus; anon
       const { rows } = await q.query(`UPDATE users SET status = 'deleted', deleted_at = now(), email_enc = NULL, email_lookup = NULL, phone_enc = NULL, phone_lookup = NULL, phone_last4 = NULL WHERE id = $1 AND status <> 'deleted' RETURNING id`, [me.userId]);
       if (!rows.length) throw notFound('account');
       for (const purpose of Purpose.options) await setConsent(q, me.userId, purpose, false, 'app');
-      await q.query(`DELETE FROM profiles WHERE user_id = $1`, [me.userId]);
+      for (const t of ['profiles', 'profile_details', 'avatars']) await q.query(`DELETE FROM ${t} WHERE user_id = $1`, [me.userId]);
       await q.query(`DELETE FROM academic_targets WHERE user_id = $1`, [me.userId]);
       await q.query(`UPDATE support_requests SET body = '[deleted by the learner]', subject = '[deleted]' WHERE user_id = $1`, [me.userId]);
       await q.query(`UPDATE support_notes n SET body = '[deleted]' FROM support_requests r WHERE r.id = n.request_id AND r.user_id = $1 AND NOT n.from_staff`, [me.userId]);
