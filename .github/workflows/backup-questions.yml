@@ -1,0 +1,34 @@
+name: Back up question tables
+
+# Manual only. Saves a dump of the question tables on the server and checks it; see deploy/lightsail/backup-questions.sh.
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+# same group as the main deploy, so a deploy cannot restart Postgres in the middle of a backup
+concurrency:
+  group: "backend-refs/heads/main"
+  cancel-in-progress: false
+
+jobs:
+  backup:
+    name: Back up question tables on Lightsail
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    steps:
+      - name: Run the backup over SSH
+        env:
+          SSH_KEY: ${{ secrets.LIGHTSAIL_SSH_KEY }}
+          SSH_KNOWN_HOSTS: ${{ secrets.LIGHTSAIL_KNOWN_HOSTS }}
+          SSH_HOST: ${{ secrets.LIGHTSAIL_HOST || '3.107.118.29' }}
+          SSH_USER: ${{ secrets.LIGHTSAIL_USER || 'ubuntu' }}
+        run: |
+          install -m 700 -d ~/.ssh
+          printf '%s\n' "$SSH_KEY" > ~/.ssh/id_deploy
+          chmod 600 ~/.ssh/id_deploy
+          printf '%s\n' "$SSH_KNOWN_HOSTS" > ~/.ssh/known_hosts
+          chmod 600 ~/.ssh/known_hosts
+          ssh -i ~/.ssh/id_deploy -o BatchMode=yes -o StrictHostKeyChecking=yes "$SSH_USER@$SSH_HOST" \
+            "sudo bash ~/prep404-backend/deploy/lightsail/backup-questions.sh"
