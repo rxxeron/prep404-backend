@@ -224,3 +224,9 @@ test('management/staff returns public profile fields (avatar_url, university, su
   assert.equal('address' in item, false);
   assert.equal('whatsapp' in item, false);
 });
+
+test('gateway.nginx.conf routes /api/v2/staff/me/resync and /api/v2/management/staff/ to identity', () => {
+  const conf = readFileSync(new URL('../deploy/gateway.nginx.conf', import.meta.url), 'utf8');
+  assert.match(conf, /location\s+(?:=\s+)?\/api\/v2\/staff\/me\/resync\s+[^}]*http:\/\/identity:4141/);
+  assert.match(conf, /location\s+\/api\/v2\/management\/staff\/\s+[^}]*http:\/\/identity:4141/);
+});
