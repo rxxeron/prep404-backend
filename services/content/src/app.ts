@@ -457,13 +457,16 @@ export function createContent(deps: { db: Db; verify: Verifier; now?: () => Date
   /** Question-bank coverage: approved MCQs per topic, and how many full papers each blueprint can make today. */
   app.get('/api/v2/management/coverage', async (req) => {
     requirePermission(req, ['stats', 'exams', 'blueprints', 'questions'], ...CONTENT_ROLES, 'admin', 'analyst');
-    const { rows: topics } = await db.query<any>(`SELECT s.code subject_code, c.code chapter_code, t.id topic_id, t.code topic_code, t.name topic_name,
+    const { rows: topics } = await db.query<any>(`SELECT s.code subject_code, s.name subject_name,
+        c.id chapter_id, c.code chapter_code, c.name chapter_name, c.paper,
+        t.id topic_id, t.code topic_code, t.name topic_name,
         count(q.id) FILTER (WHERE q.status = 'approved')::int approved, count(q.id) FILTER (WHERE q.status = 'in_review')::int in_review,
         count(q.id) FILTER (WHERE q.status = 'approved' AND q.difficulty = 'easy')::int easy,
         count(q.id) FILTER (WHERE q.status = 'approved' AND q.difficulty = 'medium')::int medium,
         count(q.id) FILTER (WHERE q.status = 'approved' AND q.difficulty = 'hard')::int hard
       FROM subjects s JOIN chapters c ON c.subject_id = s.id JOIN topics t ON t.chapter_id = c.id LEFT JOIN questions q ON q.topic_id = t.id AND q.kind = 'mcq'
-      GROUP BY s.code, c.code, t.id, t.code, t.name ORDER BY s.code, c.code, t.code`);
+      GROUP BY s.code, s.name, c.id, c.code, c.name, c.paper, c.sort_order, t.id, t.code, t.name
+      ORDER BY s.code, c.paper NULLS LAST, c.sort_order, c.code, t.code`);
     const bySubject = new Map<string, number>();
     for (const t of topics) bySubject.set(t.subject_code, (bySubject.get(t.subject_code) ?? 0) + t.approved);
     const { rows: bps } = await db.query<any>(`${BLUEPRINT_SELECT} WHERE b.is_active ORDER BY b.code`);
