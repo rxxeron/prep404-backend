@@ -170,17 +170,23 @@ export const supabaseAnonSignup = (url: string, publicKey: string) => async (ip:
   return r.json() as Promise<GuestSession>;
 };
 
-/** Supabase "send password reset email" (POST /auth/v1/recover). */
+/** Supabase admin API headers: new `sb_secret_...` keys must go only in `apikey` (Bearer returns 401); legacy JWT service_role keys go in both. */
+export function supabaseAdminHeaders(serviceKey: string, hasBody = false): Record<string, string> {
+  const headers: Record<string, string> = { apikey: serviceKey };
+  if (!serviceKey.startsWith('sb_secret_')) headers.authorization = `Bearer ${serviceKey}`;
+  if (hasBody) headers['content-type'] = 'application/json';
+  return headers;
+}
 /** Supabase admin API: sets app_metadata.prep404_staff_role (null removes it). Needs the service-role key, server-side only. */
 export const supabaseStaffClaim = (url: string, serviceKey: string, fetchImpl: typeof fetch = fetch) => async (userId: string, role: string | null, version: number) => {
-  const r = await fetchImpl(`${url}/auth/v1/admin/users/${encodeURIComponent(userId)}`, {
-    method: 'PUT', headers: { apikey: serviceKey, authorization: `Bearer ${serviceKey}`, 'content-type': 'application/json' },
+  const r = await fetchImpl(`${url.replace(/\/+$/, '')}/auth/v1/admin/users/${encodeURIComponent(userId)}`, {
+    method: 'PUT', headers: supabaseAdminHeaders(serviceKey, true),
     body: JSON.stringify({ app_metadata: { prep404_staff_role: role, prep404_staff_version: version } }), signal: AbortSignal.timeout(8000), redirect: 'error' });
   if (!r.ok) throw new Error(`supabase staff claim update failed: ${r.status}`);
 };
 export const supabaseVerifyEmail = (url: string, serviceKey: string, fetchImpl: typeof fetch = fetch) => async (userId: string, email: string): Promise<boolean> => {
   const r = await fetchImpl(`${url.replace(/\/+$/, '')}/auth/v1/admin/users/${encodeURIComponent(userId)}`, {
-    headers: { apikey: serviceKey, authorization: `Bearer ${serviceKey}` }, signal: AbortSignal.timeout(8000), redirect: 'error' });
+    headers: supabaseAdminHeaders(serviceKey), signal: AbortSignal.timeout(8000), redirect: 'error' });
   if (!r.ok) return false;
   const u = await r.json() as { email?: string; email_confirmed_at?: string | null };
   return !!u.email_confirmed_at && u.email?.toLowerCase() === email.toLowerCase();
@@ -192,7 +198,7 @@ export type InviteResult = { userId: string; invited: boolean };
 export const supabaseInvite = (url: string, serviceKey: string, fetchImpl: typeof fetch = fetch) => async (email: string, redirectTo: string): Promise<InviteResult> => {
   const base = `${url.replace(/\/+$/, '')}/auth/v1`;
   const call = (method: string, path: string, body: unknown) => fetchImpl(base + path, { method, body: JSON.stringify(body), signal: AbortSignal.timeout(15_000), redirect: 'error',
-    headers: { apikey: serviceKey, authorization: `Bearer ${serviceKey}`, 'content-type': 'application/json' } });
+    headers: supabaseAdminHeaders(serviceKey, true) });
   const failed = (what: string, status: number) => status === 429
     ? new AppError(429, 'too_many_invites', 'the sign-in service is not sending more emails right now; try again later')
     : new AppError(502, 'auth_provider_error', `${what} (${status})`);

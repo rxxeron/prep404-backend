@@ -10,7 +10,7 @@ import { pgliteDb, type Db } from '../packages/platform/src/db.ts';
 import { memoryKv } from '../packages/platform/src/kv.ts';
 import { memoryBus, relayOnce } from '../packages/platform/src/events.ts';
 import { staffChecked, toPrincipal, type Verifier } from '../packages/platform/src/http.ts';
-import { createIdentity, supabaseInvite } from '../services/identity/src/app.ts';
+import { createIdentity, supabaseInvite, supabaseStaffClaim, supabaseVerifyEmail } from '../services/identity/src/app.ts';
 import { createCommunity } from '../services/community/src/app.ts';
 import { createContent } from '../services/content/src/app.ts';
 import { createBilling } from '../services/billing/src/app.ts';
@@ -229,4 +229,26 @@ test('gateway.nginx.conf routes /api/v2/staff/me/resync and /api/v2/management/s
   const conf = readFileSync(new URL('../deploy/gateway.nginx.conf', import.meta.url), 'utf8');
   assert.match(conf, /location\s+(?:=\s+)?\/api\/v2\/staff\/me\/resync\s+[^}]*http:\/\/identity:4141/);
   assert.match(conf, /location\s+\/api\/v2\/management\/staff\/\s+[^}]*http:\/\/identity:4141/);
+});
+
+test('Supabase admin calls omit Authorization Bearer for sb_secret_ keys and strip trailing slashes', async () => {
+  const seen: Array<{ url: string; headers: Record<string, string> }> = [];
+  const fakeFetch = (async (url: any, init: any) => {
+    seen.push({ url: String(url), headers: Object.fromEntries(Object.entries(init?.headers ?? {}).map(([k, v]) => [k.toLowerCase(), String(v)])) });
+    return new Response(JSON.stringify({ id: 'u1', email: 'a@b.co', email_confirmed_at: '2026-01-01T00:00:00Z' }), { status: 200 });
+  }) as typeof fetch;
+
+  await supabaseStaffClaim('https://x.supabase.co/', 'sb_secret_test_123', fakeFetch)('u1', 'super_admin', 2);
+  await supabaseVerifyEmail('https://x.supabase.co/', 'sb_secret_test_123', fakeFetch)('u1', 'a@b.co');
+  await supabaseInvite('https://x.supabase.co/', 'sb_secret_test_123', fakeFetch)('a@b.co', 'https://admin.prep404.app/set-password');
+
+  assert.equal(seen[0].url, 'https://x.supabase.co/auth/v1/admin/users/u1');
+  for (const req of seen) {
+    assert.equal(req.headers.apikey, 'sb_secret_test_123');
+    assert.equal(req.headers.authorization, undefined, `sb_secret_ key must not be sent in Authorization header (${req.url})`);
+  }
+
+  seen.length = 0;
+  await supabaseStaffClaim('https://x.supabase.co', 'eyJhbGciOiJIUzI1NiJ9.legacy', fakeFetch)('u1', 'super_admin', 2);
+  assert.equal(seen[0].headers.authorization, 'Bearer eyJhbGciOiJIUzI1NiJ9.legacy');
 });
