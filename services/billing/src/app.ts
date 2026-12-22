@@ -226,6 +226,33 @@ export function createBilling(deps: { db: Db; bus: Bus; verify: Verifier; webhoo
     return { plans, manualAccounts: await cfg.get('billing.manual_accounts'), onlineAvailable: !!deps.sslcommerz };
   });
 
+  app.post('/api/v2/billing/access-pass', async (req, reply) => {
+    const body = z.object({
+      full_name: z.string().trim().min(2).max(120),
+      institution: z.string().trim().min(2).max(160),
+      partner_code: z.string().trim().max(40).nullable().optional(),
+      phone: z.string().trim().regex(/^01[3-9]\d{8}$/),
+      note: z.string().trim().max(1000).nullable().optional(),
+      consent: z.boolean().default(true),
+      lang: z.enum(['en', 'bn']).default('en'),
+    }).parse(req.body);
+    const { rows: [row] } = await db.query<{ id: string; created_at: string }>(
+      `INSERT INTO access_pass_applications (full_name, institution, partner_code, phone, note, consent, lang)
+       VALUES ($1, $2, $3, $4, $5, $6, $7)
+       RETURNING id, created_at`,
+      [
+        body.full_name,
+        body.institution,
+        body.partner_code || null,
+        body.phone,
+        body.note || null,
+        body.consent,
+        body.lang,
+      ],
+    );
+    return reply.code(201).send({ ok: true, id: row.id, createdAt: row.created_at });
+  });
+
   app.get('/api/v2/billing/batches', async (_req, reply) => {
     reply.header('cache-control', 'public, max-age=60');
     const at = now();
