@@ -56,7 +56,7 @@ export function createBattle(deps: { db: Db; bus: Bus; verify: Verifier; schedul
   async function pickQuestions(n: number, format: string | null) {
     const pick = async (subjects: string[] | null, k: number, not: string[]) => k <= 0 ? [] : (await db.query<any>(
       `SELECT question_id, version, stem, options, correct_option FROM question_versions q WHERE is_current AND ${NOT_RESERVED}
-         AND ($1::text[] IS NULL OR subject_code = ANY($1)) AND NOT (question_id = ANY($2::uuid[])) ORDER BY random() LIMIT $3`, [subjects, not, k])).rows;
+         AND ($1::text[] IS NULL OR subject_code = ANY($1)) AND NOT (question_id = ANY($2::uuid[])) ORDER BY trust = 0, random() LIMIT $3`, [subjects, not, k])).rows;
     if (!format) return (await pick(null, n, [])).map(toQ);
     const { rows: [f] } = await db.query<any>(`SELECT sections FROM formats WHERE code = $1 AND is_active`, [format]);
     if (!f) return [];
@@ -85,9 +85,10 @@ export function createBattle(deps: { db: Db; bus: Bus; verify: Verifier; schedul
     await consumeOnce(db, e, async (env, q) => {
       if (env.topic === Topics.questionApproved) {
         const p = QuestionApproved.parse(env.payload);
-        await q.query(`INSERT INTO question_versions (question_id, version, subject_code, difficulty, stem, options, correct_option, is_current)
-          VALUES ($1, $2, $3, $4, $5, $6, $7, false) ON CONFLICT (question_id, version) DO NOTHING`,
-          [p.questionId, p.version, p.subjectCode, p.difficulty, p.stem, JSON.stringify(p.options), p.correctOption]);
+        await q.query(`INSERT INTO question_versions (question_id, version, subject_code, difficulty, stem, options, correct_option, is_current, trust)
+          VALUES ($1, $2, $3, $4, $5, $6, $7, false,
+            coalesce($8::smallint, (SELECT o.trust FROM question_versions o WHERE o.question_id = $1 AND o.version < $2 ORDER BY o.version DESC LIMIT 1), 0)) ON CONFLICT (question_id, version) DO NOTHING`,
+          [p.questionId, p.version, p.subjectCode, p.difficulty, p.stem, JSON.stringify(p.options), p.correctOption, p.trust ?? null]);
         const { rows: [gone] } = await q.query(`SELECT 1 FROM question_withdrawals WHERE question_id = $1 AND version >= $2`, [p.questionId, p.version]);
         const { rows: [newer] } = await q.query(`SELECT 1 FROM question_versions WHERE question_id = $1 AND version > $2 AND is_current`, [p.questionId, p.version]);
         if (!newer && !gone) {
