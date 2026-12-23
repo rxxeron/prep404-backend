@@ -101,6 +101,10 @@ export function practice(app: FastifyInstance, deps: { db: Db; now: () => Date; 
     const t = now(); let rows: any[]; let examId: string | null = null;
     if (b.mode === 'paper') {
       ({ examId, rows } = await closedPaper(b.examId, me.userId, t));
+      // a paper is long: one that was left half way is picked up again until it is handed in
+      const { rows: [left] } = await db.query<any>(`SELECT s.* FROM practice_sessions s WHERE s.user_id = $1 AND s.exam_id = $2 AND s.status <> 'graded'
+        AND EXISTS (SELECT 1 FROM practice_items i WHERE i.session_id = s.id AND i.chosen IS NOT NULL) ORDER BY s.started_at DESC LIMIT 1`, [me.userId, examId]);
+      if (left) return reply.status(200).send(await view(left));
     } else if (b.mode === 'vault') {
       ({ rows } = await db.query(`SELECT b.question_id, b.version, b.topic_id FROM question_versions b
         WHERE b.question_id = ANY($2::uuid[]) AND b.is_current AND ${NOT_RESERVED}`, [t, b.questionIds]));

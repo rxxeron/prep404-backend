@@ -71,6 +71,21 @@ test('a closed paper opens as one session, longer than a drill, in its own order
   assert.equal((await lite.query<any>(`SELECT count(*)::int n FROM progress.xp_ledger`)).rows[0].n > 0, true, 'it counts as practice');
 });
 
+test('a paper left half way is picked up where it was left; once handed in, or by somebody else, it starts anew', async () => {
+  const [t, other] = [await token(randomUUID()), await token(randomUUID())];
+  const put = (id: string, position: number) => call(assessment.app, 'PUT', `/api/v2/practice/sessions/${id}/items/${position}`, t, { chosen: 3, ms: 900 });
+  await later(async () => {
+    const unused = await practise(t, paper); const s = await practise(t, paper);
+    assert.notEqual(unused.body.sessionId, s.body.sessionId, 'nothing was answered yet, so there is nothing to keep');
+    await put(s.body.sessionId, 1); await put(s.body.sessionId, 2);
+    const again = await practise(t, 'bracu-spring-2024');
+    assert.deepEqual([again.status, again.body.sessionId, again.body.answered.map((a: any) => [a.position, a.correct])], [200, s.body.sessionId, [[1, true], [2, true]]]);
+    assert.notEqual((await practise(other, paper)).body.sessionId, s.body.sessionId);
+    await call(assessment.app, 'POST', `/api/v2/practice/sessions/${s.body.sessionId}/submit`, t, { answers: Array(59).fill(0), answerMs: Array(59).fill(0) });
+    assert.deepEqual([(await practise(t, paper)).status, (await practise(t, paper)).body.answered], [201, undefined]);
+  });
+});
+
 test('a corrected question is practised in its corrected form, and a withdrawn one not at all', async () => {
   const t = await token(randomUUID());
   await lite.query(`INSERT INTO assessment.question_versions (question_id, version, topic_id, subject_code, difficulty, stem, options, correct_option, is_current)
