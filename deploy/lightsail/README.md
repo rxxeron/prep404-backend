@@ -46,6 +46,25 @@ answers. If a new version never answers, the old one stays and the deploy fails.
 `deploy/test/no-gap.sh` checks all of this with real containers. CI runs it for every change to `deploy/`, the compose files or
 the Dockerfile.
 
+## The log of everything
+Nothing of it goes to Postgres. Every container prints lines; `logs` (Fluent Bit) carries them to `loki`, which keeps them for 30 days
+on this server's disk. Both are reachable only from our own containers.
+
+| What happened | Line |
+| --- | --- |
+| A request to a service | `request`: what, by whom, status, milliseconds |
+| A call from a service to somebody else (Supabase, the AI model, Firebase) | `call` |
+| A question to the AI tutor | `ai.request` |
+| A staff action, and any other event in the system | `audit`, `domain` |
+| A request that failed at the gateway or took over a second | `gateway` |
+| An error or a failed request in the app or a portal | `client.*`, filed under that app |
+| A service starts, stops or crashes; a duel opens or closes | `start`, `stop`, `crash`, `battle.open`, `battle.close` |
+| A query over half a second, an error of the database | text of Postgres, without the values |
+
+Read them on the Logs page of the admin panel (admins only; each look is in the audit log) or in Grafana (data source Loki). Internet
+addresses and everything behind a `?` in an address are removed before a line is kept. The audit log in Postgres stays the record of who changed what.
+`deploy/test/logs.sh` follows real lines all the way in CI.
+
 ## 5. Backups
 - Lightsail console → instance → **Snapshots → Enable automatic snapshots** (whole disk, daily).
 - Database dumps run every night at 03:15 UTC and stay on the server for 14 days. `deploy.sh` installs this

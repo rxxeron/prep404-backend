@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Puts the new version of the services live without a moment in which nobody answers.
-#   source deploy/lightsail/replace.sh; replace ai; replace_gateway
+#   source deploy/lightsail/replace.sh; replace ai; reload_gateway
 # C is the docker compose command with its files. It used to be `up -d`, which stops the old containers first: on 24 December every
 # request got a 502 for about 50 seconds while a migration ran.
 
@@ -33,6 +33,7 @@ replace() {
   done
   sleep "${LEARN_SECONDS:-4}"                      # the gateway asks for addresses every 2 seconds
   docker stop -t "$(patience "$s")" "${old[@]}" >/dev/null
+  sleep 1                                          # its last lines are still on their way to the log store
   docker rm "${old[@]}" >/dev/null
   echo "$s: replaced"
 }
@@ -48,3 +49,14 @@ up_to_date() {
 # The gateway and Caddy read their settings again without dropping a connection. A mistake in a file leaves the old settings running.
 reload_gateway() { $C exec -T gateway nginx -c /etc/prep404/gateway.nginx.conf -t -q && $C exec -T gateway nginx -c /etc/prep404/gateway.nginx.conf -s reload; }
 reload_caddy() { $C exec -T caddy caddy reload --config /etc/prep404/lightsail/Caddyfile --adapter caddyfile; }
+# Slow queries, waits for locks and errors of the database go to the log, without the values in them. No restart is needed for it.
+quiet_values() {
+  $C exec -T postgres psql -U postgres -q -v ON_ERROR_STOP=1 -c "ALTER SYSTEM SET log_min_duration_statement = 500" -c "ALTER SYSTEM SET log_parameter_max_length = 0" \
+    -c "ALTER SYSTEM SET log_parameter_max_length_on_error = 0" -c "ALTER SYSTEM SET log_error_verbosity = terse" -c "ALTER SYSTEM SET log_lock_waits = on" -c "SELECT pg_reload_conf()" >/dev/null
+}
+# These read their settings only when they start, and `up` does not see that a mounted file has changed.
+restart_if_changed() {
+  local id; id=$($C ps -q "$1")
+  [[ -n "$id" && -n "$(find "$2" -type f -newermt "$(docker inspect -f '{{.State.StartedAt}}' "$id")" -print -quit)" ]] || return 0
+  echo "$1: new settings"; $C restart "$1" >/dev/null
+}

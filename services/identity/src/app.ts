@@ -11,6 +11,8 @@ import { SettingDefs, isSettingKey, ConfigChanged, CONFIG_TOPIC } from '../../..
 import { profileDetails, emitCard } from './details.ts';
 import type { KV } from '../../../packages/platform/src/kv.ts';
 import { piiFromEnv, type Pii } from '../../../packages/platform/src/pii.ts';
+import type { LogStore } from '../../../packages/platform/src/logs.ts';
+import { logsApi } from './logs-api.ts';
 
 const CurriculumEnum = z.enum(['nctb_bangla', 'nctb_english_version', 'cambridge', 'edexcel', 'ib', 'other']);
 const ProfileIn = z.object({
@@ -240,7 +242,9 @@ export function createIdentity(deps: { db: Db; verify: Verifier; bus?: Bus; anon
   /** Redis: `staff:<userId>` is what every service checks a staff token against (see staffChecked). */
   kv?: Pick<KV, 'set'> & Partial<Pick<KV, 'get'>>;
   /** Database portal (`db.prep404.app`) Google OAuth + Admin RBAC forward-auth gate. */
-  dbPortal?: { supabaseUrl: string; domain: string; viewerUser: string; viewerPass: string; cookieSecret: string } }) {
+  dbPortal?: { supabaseUrl: string; domain: string; viewerUser: string; viewerPass: string; cookieSecret: string };
+  /** Where the log of everything can be read. Without it the log page says it is not set up. */
+  logs?: LogStore }) {
   const { db } = deps;
   /** Publish the current staff state for revocation checks. Ignore older versions if a newer token_version is already in Redis. */
   const publishStaff = async (userId: string, v: number, active: boolean, permissions?: StaffPermission[] | null, access?: PortalAccess | null) => {
@@ -1353,5 +1357,6 @@ export function createIdentity(deps: { db: Db; verify: Verifier; bus?: Bus; anon
     return reply.status(401).send({ error: 'unauthenticated', message: 'Sign in at admin.prep404.app to view Grafana' });
   });
 
+  logsApi(app, { db, now: () => new Date(), logs: deps.logs });
   return { app, onEvent, syncStaffState };
 }

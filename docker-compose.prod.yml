@@ -95,6 +95,7 @@ services:
       DBVIEW_USER: ${DBVIEW_USER:-admin}
       DBVIEW_PASSWORD: ${DBVIEW_PASSWORD:-}
       DBVIEW_COOKIE_SECRET: ${DBVIEW_COOKIE_SECRET:-}
+      LOG_STORE_URL: http://loki:3100
   content:
     <<: *limits
     ports: !reset []

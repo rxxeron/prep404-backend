@@ -1,10 +1,10 @@
-name: Deploy without a gap
+name: The real stack
 
 # The real containers: slow, so only when something about how we run or deploy them changes.
 on:
   pull_request:
     branches: ["main"]
-    paths: ["deploy/**", "docker-compose*.yml", "Dockerfile", ".github/workflows/stack.yml"]
+    paths: ["deploy/**", "docker-compose*.yml", "Dockerfile", ".github/workflows/stack.yml", "packages/platform/src/**", "services/identity/src/logs-api.ts", "services/identity/src/adapters/**"]
 
 permissions:
   contents: read
@@ -16,7 +16,17 @@ jobs:
     timeout-minutes: 25
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-      - run: bash -n deploy/lightsail/deploy.sh deploy/lightsail/replace.sh deploy/test/no-gap.sh
+      - run: for f in deploy/lightsail/*.sh deploy/test/*.sh; do bash -n "$f"; done
       - run: bash deploy/test/no-gap.sh
       - if: failure()
         run: docker compose -f docker-compose.yml -f deploy/test/no-ports.yml logs --tail 60
+
+  logs:
+    name: Every line arrives in the log store
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with: { node-version: "24" }
+      - run: bash deploy/test/logs.sh
