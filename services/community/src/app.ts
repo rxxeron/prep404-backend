@@ -337,13 +337,15 @@ export function createCommunity(deps: { db: Db; bus: Bus; verify: Verifier; now?
       const tab = f.mine ? 'mine' : f.status ?? 'all';
       if (!me.access.mentor?.includes(tab)) throw forbidden('your access does not include this mentor tab; ask your admin');
     }
+    // "mine" without a status is every session the mentor still holds: a reply must not make it disappear
     const { rows } = await db.query(`SELECT r.id, r.subject, r.status, r.question_id, r.language, r.context, r.mentor_id, r.created_at, r.updated_at,
-        (SELECT count(*)::int FROM mentor_messages m WHERE m.request_id = r.id) messages
-      FROM mentor_requests r WHERE ($1::text IS NULL OR r.status = $1) AND (NOT $2 OR r.mentor_id = $3)
+        r.learner_id = $3 own, (SELECT count(*)::int FROM mentor_messages m WHERE m.request_id = r.id) messages
+      FROM mentor_requests r WHERE ($1::text IS NULL OR r.status = $1) AND (NOT $2 OR (r.mentor_id = $3 AND ($1::text IS NOT NULL OR r.status <> 'closed')))
       ORDER BY CASE r.status WHEN 'open' THEN 0 WHEN 'claimed' THEN 1 ELSE 2 END, r.created_at LIMIT 100`, [f.status ?? null, f.mine, me.userId]);
     const { rows: [s] } = await db.query(`SELECT count(*) FILTER (WHERE status = 'open')::int open, count(*) FILTER (WHERE status = 'claimed')::int claimed,
         count(*) FILTER (WHERE status = 'answered')::int answered, round(avg(learner_rating)::numeric, 1)::float avg_rating,
         count(*) FILTER (WHERE status = 'claimed' AND mentor_id = $1)::int my_claimed,
+        count(*) FILTER (WHERE status IN ('claimed', 'answered') AND mentor_id = $1)::int my_active,
         round((avg(learner_rating) FILTER (WHERE mentor_id = $1))::numeric, 1)::float my_rating,
         (SELECT count(*)::int FROM mentor_messages m WHERE m.author_type = 'mentor' AND m.author_id = $1) my_replies FROM mentor_requests`, [me.userId]);
     return { stats: s, items: rows };

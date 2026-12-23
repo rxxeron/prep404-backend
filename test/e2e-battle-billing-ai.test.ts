@@ -234,6 +234,11 @@ test('ai: conversation list (newest first, preview), soft delete, feedback, repo
   assert.equal(page.body.items.length, 1); assert.ok(page.body.next);
   assert.deepEqual((await call(ai.app, 'GET', `/api/v2/ai/conversations?limit=1&before=${encodeURIComponent(page.body.next)}`, aTok)).body.items.map((i: any) => i.id), [c2]);
 
+  // the hint button's background question is not a chat the learner started
+  const hint = (await call(ai.app, 'POST', '/api/v2/ai/conversations', aTok, { persona: 'bhaiya_mentor' })).body.conversationId;
+  await call(ai.app, 'POST', `/api/v2/ai/conversations/${hint}/messages`, aTok, { body: 'Give exactly 3 short, progressive Socratic hints for this HSC/admission question' });
+  assert.deepEqual((await call(ai.app, 'GET', '/api/v2/ai/conversations', aTok)).body.items.map((i: any) => i.id), [c1, c2]);
+
   const mid = r.body.messageId;
   assert.deepEqual((await call(ai.app, 'POST', `/api/v2/ai/messages/${mid}/feedback`, aTok, { feedback: 'down' })).body, { messageId: Number(mid), feedback: 'down' });
   assert.equal((await call(ai.app, 'POST', `/api/v2/ai/messages/${mid}/feedback`, bTok, { feedback: 'up' })).status, 404, 'not my reply');

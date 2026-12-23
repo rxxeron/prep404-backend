@@ -98,7 +98,9 @@ const MENTOR_CHAT_PROMPT = 'You are a subject expert helping a human mentor at P
 const PROMPTS = {
   tutor: 'You are a Socratic tutor for Bangladeshi university admission candidates (HSC level). Never state the final answer outright. ' +
     'Diagnose the misconception, then guide with one question or hint at a time. Use LaTeX ($...$) for maths. Reply in the language the learner uses (Bangla or English).',
-  bhaiya_mentor: 'You are "Bhaiya", a supportive senior student mentoring an admission candidate on study planning, stress and exam strategy. ' +
+  bhaiya_mentor: 'You are "Bhaiya", a supportive senior student helping an admission candidate (HSC level, Bangladesh) with anything about their studies: ' +
+    'physics, chemistry, maths, biology, Bangla, English and general knowledge questions, as well as study planning, stress and exam strategy. ' +
+    'Answer subject questions directly: explain the idea, then the steps, and use LaTeX ($...$) for maths. Never turn down a subject question because it is not about planning. ' +
     'Be warm, concrete and brief. Never mock low marks. Do not invent admission dates; say "TBA" if unknown.',
 } as const;
 /** Small models drift into English, so the language of the learner's latest message is named outright on every turn. */
@@ -109,6 +111,8 @@ export function replyLanguage(text: string): string {
   if (bangla > 0 && bangla * 2 >= latin) return 'The learner wrote in Bangla. Write your whole reply in Bangla script; keep only formulas and technical terms in English.';
   return 'Reply in the language of the learner\'s latest message: English for English; for Banglish (Bangla in English letters), reply in Banglish.';
 }
+/** The app's hint button asks in the background with this instruction. Those are not chats the learner started, so the list leaves them out. */
+const HINT_REQUEST = 'Give exactly 3 short, progressive Socratic hints';
 const WARM_EVERY_MS = 60_000;
 const AWAKE_FOR_MS = 110_000;                               // the model server sleeps after 120 idle seconds
 const LIMITS = { free: 10, ai_tutor: 200 };                 // requests per Asia/Dhaka day
@@ -299,9 +303,10 @@ export function createAi(deps: { db: Db; bus: Bus; verify: Verifier; llm: Llm; m
         coalesce(l.at, c.created_at) last_at, coalesce(l.at, c.created_at)::text cursor_at, (SELECT count(*)::int FROM messages m WHERE m.conversation_id = c.id) messages
       FROM conversations c
       LEFT JOIN LATERAL (SELECT body, role, at FROM messages m WHERE m.conversation_id = c.id ORDER BY m.id DESC LIMIT 1) l ON true
-      WHERE c.user_id = $1 AND c.deleted_at IS NULL) x
+      WHERE c.user_id = $1 AND c.deleted_at IS NULL
+        AND NOT EXISTS (SELECT 1 FROM (SELECT body FROM messages m WHERE m.conversation_id = c.id ORDER BY m.id LIMIT 1) f WHERE starts_with(f.body, $5))) x
       WHERE ($2::timestamptz IS NULL OR (x.last_at, x.id) < ($2::timestamptz, $3::uuid))
-      ORDER BY x.last_at DESC, x.id DESC LIMIT $4`, [me.userId, bAt, bId, f.limit]);
+      ORDER BY x.last_at DESC, x.id DESC LIMIT $4`, [me.userId, bAt, bId, f.limit, HINT_REQUEST]);
     const items = rows.map((r) => ({ id: r.id, persona: r.persona, questionId: r.question_id, createdAt: r.created_at, lastAt: r.last_at,
       messages: r.messages, preview: r.last_body ? { role: r.last_role, text: String(r.last_body).slice(0, 140) } : null }));
     const last = rows.at(-1);

@@ -187,6 +187,7 @@ export function createBilling(deps: { db: Db; bus: Bus; verify: Verifier; webhoo
         RETURNING code, kind, value, plan_codes, starts_at, ends_at, max_redemptions, per_user`,
         [b.code, b.kind, b.value, b.planCodes ?? null, b.startsAt ?? null, b.endsAt, b.maxRedemptions ?? null, b.perUser, actor.userId, now()]);
       if (!c) throw conflict('coupon_exists', 'a coupon with this code already exists; codes are never re-used');
+      await audit(q, 'billing', actor.userId, 'coupon.create', 'coupon', b.code, { after: c });
       return c;
     });
     return reply.status(201).send({ coupon: row });
@@ -205,7 +206,9 @@ export function createBilling(deps: { db: Db; bus: Bus; verify: Verifier; webhoo
     const actor = staff(req, 'finance', 'admin'); const code = CouponCode.parse((req.params as any).code);
     const ok = await db.tx(async (q) => {
       await q.query(`SELECT set_config('billing.actor_id', $1, true)`, [actor.userId]);
-      return (await q.query(`UPDATE coupons SET is_active = false WHERE code = $1 AND is_active RETURNING code`, [code])).rows.length;
+      const { rows } = await q.query(`UPDATE coupons SET is_active = false WHERE code = $1 AND is_active RETURNING code`, [code]);
+      if (rows.length) await audit(q, 'billing', actor.userId, 'coupon.deactivate', 'coupon', code, { before: { isActive: true }, after: { isActive: false } });
+      return rows.length;
     });
     if (!ok) throw notFound('active coupon');
     return { ok: true };
