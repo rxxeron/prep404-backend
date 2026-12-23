@@ -21,10 +21,12 @@ const token = (sub: string, staffRole?: string) => new SignJWT({ app_metadata: s
 
 /** Records every statement the assessment service sends, so a test can say exactly what a start costs. */
 function counting(db: Db) {
-  const log: string[] = [];
-  const wrap = (q: Queryable): Queryable => ({ query: (s, p) => { log.push(s); return q.query(s, p); } });
-  return { log, db: { ...wrap(db), tx: (fn) => db.tx((q) => fn(wrap(q))), close: () => db.close() } as Db };
+  const log: string[] = []; const texts = { rows: 0 };                       // rows that carried a question's text
+  const wrap = (q: Queryable): Queryable => ({ query: async (s: string, p?: unknown[]) => {
+    log.push(s); const r = await q.query<any>(s, p); texts.rows += r.rows.filter((x: any) => x?.stem !== undefined).length; return r as any; } });
+  return { log, texts, db: { ...wrap(db), tx: (fn) => db.tx((q) => fn(wrap(q))), close: () => db.close() } as Db };
 }
+const readsPool = (s: string) => /b\.is_current AND b\.subject_code/.test(s);
 const readsQuestions = (s: string) => /\b(question_versions|exam_items)\b/.test(s) && /^\s*SELECT/i.test(s);
 
 let lite: PGlite; const bus = memoryBus(); const kv = memoryKv();
@@ -99,7 +101,37 @@ test('a new instance fills its cache from Redis, and with Redis empty reads Post
   assert.equal(cold.log.filter(readsQuestions).length, 1);
 });
 
-test('dynamic exam: 200 different papers drawn in memory, one pool read, versions read once', async () => {
+/** An instance that has cached nothing yet, with its own statement log. */
+function coldInstance() {
+  const c = counting(aDb);
+  return { ...c, app: createAssessment({ db: c.db, kv: memoryKv(), bus: memoryBus(), verify }).app };
+}
+
+test('a drawn paper reads only its own questions, never the whole subject', async () => {
+  const cold = coldInstance(); const [t] = await learners(1);
+  assert.equal((await call(cold.app, 'POST', `/api/v2/exams/${dyn}/attempts`, t)).status, 201);
+  assert.equal(cold.texts.rows, 10, 'the subject has 20 free questions; the paper has 10');
+});
+
+test('coming back to a running exam, or having no attempts left, draws nothing', async () => {
+  const [t] = await learners(1); const start = (app: any) => call(app, 'POST', `/api/v2/exams/${dyn}/attempts`, t);
+  const first = await start(assessment.app); assert.equal(first.status, 201);
+  const cold = coldInstance(); const back = await start(cold.app);
+  assert.deepEqual([back.status, back.body.attemptId], [200, first.body.attemptId], 'the running attempt comes back');
+  assert.equal(cold.log.filter(readsPool).length, 0, 'and the bank was not read for it');
+  let last = first;
+  for (let i = 0; i < 10 && last.status !== 409; i++) {
+    await assessment.app.inject({ method: 'POST', url: `/api/v2/attempts/${last.body.attemptId}/submit`,
+      headers: { authorization: `Bearer ${t}`, 'idempotency-key': `submit-${i}-abc` }, payload: { answers: Array(10).fill(3), answerMs: Array(10).fill(1000) } });
+    for (let k = 0; k < 5; k++) await assessment.workOnce();
+    last = await start(assessment.app);
+  }
+  const refusing = coldInstance(); const refused = await start(refusing.app);
+  assert.deepEqual([refused.status, refused.body.error], [409, 'attempt_limit']);
+  assert.equal(refusing.log.filter(readsPool).length, 0, 'a refused start reads no questions either');
+});
+
+test('dynamic exam: 200 different papers drawn in memory, one pool read', async () => {
   const toks = await learners(200); counted.log.length = 0;
   const res = await Promise.all(toks.map((t) => call(assessment.app, 'POST', `/api/v2/exams/${dyn}/attempts`, t)));
   assert.ok(res.every((r) => r.status === 201 && r.body.items.length === 10));
@@ -109,7 +141,8 @@ test('dynamic exam: 200 different papers drawn in memory, one pool read, version
     assert.ok(stems.every((s: string) => Number(s.slice(2)) >= 20), 'never a question the live fixed exam reserves');
   }
   assert.ok(new Set(res.map((r) => r.body.items.map((i: any) => i.questionId).join())).size > 150, 'papers differ');
-  assert.equal(counted.log.filter(readsQuestions).length, 1, 'one pool read (with full versions) for 200 learners');
+  assert.ok(counted.log.filter(readsPool).length <= 1, 'at most one pool read for 200 learners');
+  assert.ok(counted.texts.rows <= 200 * 10, 'only drawn questions are read in full');
   // grading reads the drawn rows of that one attempt and the cached key, and gets the right score
   const a = res[0]; const t0 = toks[0];
   const sub = await assessment.app.inject({ method: 'POST', url: `/api/v2/attempts/${a.body.attemptId}/submit`,

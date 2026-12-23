@@ -10,6 +10,8 @@ export const QuestionVersion = z.object({
   difficulty: z.enum(['easy', 'medium', 'hard']), passageId: z.string().uuid().nullable(), stem: z.string(),
   options: z.array(Option).min(2).max(6), correctOption: z.number().int().min(1).max(6), explanation: z.string().nullable(),
   hints: z.array(z.string()).max(5),
+  /** 2 = approved by someone else than its author, 1 = by its author alone. Left out for the import and for clean-ups. */
+  trust: z.number().int().min(1).max(2).optional(),
 });
 
 export const ExamPublished = z.object({

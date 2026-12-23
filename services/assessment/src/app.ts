@@ -279,21 +279,21 @@ export function createAssessment(deps: { db: Db; kv: KV; bus: Bus; verify: Verif
     if (!ex || ex.status === 'cancelled') throw notFound('exam');
     const resolvedExamId = ex.exam_id as string;
     const sections = ex.dynamic_sections ? (typeof ex.dynamic_sections === 'string' ? JSON.parse(ex.dynamic_sections) : ex.dynamic_sections) as { subjectCode: string; count: number }[] : null;
+    // a drawn paper costs reads, so whoever will not get a new one is answered first; the transaction checks again under its lock
+    if (sections) {
+      const { running } = await startState(db, ex, me.userId, t);
+      if (running) return reply.status(200).send(await loadPaper(running, me.userId));
+    }
     const drawn = sections ? await drawPaper(sections) : null;
     // the paper is resolved before the attempt commits, so a failed load never uses up an attempt
     const items = drawn ? (await papers.versionsOf(drawn)).map((v, i) => publicItem(v, i + 1)) : (await papers.fixed(resolvedExamId, ex.version)).items;
     let out: { attemptId: string; replay: boolean; deadline?: Date; ranked?: boolean };
     try { out = await db.tx(async (q) => {
       const again = await replayOf(q); if (again) return { attemptId: again, replay: true };
-      if (t < new Date(ex.opens_at) || t >= new Date(ex.closes_at)) throw new AppError(409, 'exam_not_open', 'exam is not open');
       // one start at a time per learner and exam, so the attempt count can't be passed by two parallel starts
       await q.query(`SELECT pg_advisory_xact_lock(hashtext($1))`, [`attempt:${me.userId}:${resolvedExamId}`]);
-      const { rows: prior } = await q.query<any>(`SELECT g.is_ranked, g.attempt_id, a.status, a.deadline_at FROM attempt_guards g
-        LEFT JOIN attempts a ON a.id = g.attempt_id AND a.started_at = g.started_at WHERE g.user_id = $1 AND g.exam_id = $2`, [me.userId, resolvedExamId]);
-      // left the exam and came back: hand the running attempt back with its own deadline, never a second one
-      const open = prior.find((p) => p.status === 'in_progress' && new Date(p.deadline_at) > t);
-      if (open) return { attemptId: open.attempt_id as string, replay: true };
-      if (prior.length >= ex.max_attempts) throw conflict('attempt_limit', 'no attempts left for this exam');
+      const { running, prior } = await startState(q, ex, me.userId, t);
+      if (running) return { attemptId: running, replay: true };
       // guests take every exam, but unranked: no leaderboard entry until they make an account
       const ranked = ex.is_ranked && !me.isGuest && !prior.some((p) => p.is_ranked);
       const id = randomUUID();
@@ -321,12 +321,23 @@ export function createAssessment(deps: { db: Db; kv: KV; bus: Bus; verify: Verif
       items: learnerItems(items), saved: null });
   });
 
+  /** What a learner already has for an exam: the running attempt, or a refusal when it is closed or used up. */
+  async function startState(q: Queryable, ex: any, userId: string, t: Date) {
+    if (t < new Date(ex.opens_at) || t >= new Date(ex.closes_at)) throw new AppError(409, 'exam_not_open', 'exam is not open');
+    const { rows: prior } = await q.query<any>(`SELECT g.is_ranked, g.attempt_id, a.status, a.deadline_at FROM attempt_guards g
+      LEFT JOIN attempts a ON a.id = g.attempt_id AND a.started_at = g.started_at WHERE g.user_id = $1 AND g.exam_id = $2`, [userId, ex.exam_id]);
+    // left the exam and came back: hand the running attempt back with its own deadline, never a second one
+    const running = prior.find((p) => p.status === 'in_progress' && new Date(p.deadline_at) > t)?.attempt_id as string | undefined;
+    if (!running && prior.length >= ex.max_attempts) throw conflict('attempt_limit', 'no attempts left for this exam');
+    return { running, prior };
+  }
+
   /** Draw one learner's paper in memory: per section, random current questions of that subject that no open fixed
    *  exam reserves (the pool is a short-lived cached list). Frozen for the attempt by the start transaction. */
   async function drawPaper(sections: { subjectCode: string; count: number }[]): Promise<Ref[]> {
     const picked: Ref[] = []; const used = new Set<string>();
     for (const sec of sections) {
-      const pool = (await papers.pool(sec.subjectCode)).filter((r) => !used.has(r.questionId));
+      const pool = (await papers.pool(sec.subjectCode, sec.count)).filter((r) => !used.has(r.questionId));
       if (pool.length < sec.count) throw new AppError(503, 'not_enough_questions', `the question bank is short of ${sec.subjectCode} questions; try again later`);
       const a = [...pool];
       for (let k = 0; k < sec.count; k++) { const r = randomInt(k, a.length); [a[k], a[r]] = [a[r], a[k]]; }
