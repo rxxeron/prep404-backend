@@ -334,7 +334,7 @@ export function createAssessment(deps: { db: Db; kv: KV; bus: Bus; verify: Verif
   async function drawPaper(sections: { subjectCode: string; count: number }[]): Promise<Ref[]> {
     const picked: Ref[] = []; const used = new Set<string>();
     for (const sec of sections) {
-      const pool = (await papers.pool(sec.subjectCode)).filter((r) => !used.has(r.questionId));
+      const pool = (await papers.pool(sec.subjectCode, sec.count)).filter((r) => !used.has(r.questionId));
       if (pool.length < sec.count) throw new AppError(503, 'not_enough_questions', `the question bank is short of ${sec.subjectCode} questions; try again later`);
       const a = [...pool];
       for (let k = 0; k < sec.count; k++) { const r = randomInt(k, a.length); [a[k], a[r]] = [a[r], a[k]]; }
