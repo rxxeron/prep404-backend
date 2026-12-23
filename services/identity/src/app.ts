@@ -1065,6 +1065,29 @@ export function createIdentity(deps: { db: Db; verify: Verifier; bus?: Bus; anon
     return { learners: rows, total };
   });
 
+  /** Block or unblock a learner. Redis is written before the change commits: if it can't be reached nothing changes,
+   *  so the list never says "blocked" while the account still works. */
+  app.post('/api/v2/management/learners/:userId/status', async (req) => {
+    const me = requirePermission(req, 'learners', 'admin', 'super_admin');
+    const { userId } = z.object({ userId: z.string().uuid() }).parse(req.params);
+    const b = z.object({ status: z.enum(['active', 'suspended']), reason: z.string().trim().min(5).max(500) }).strict().parse(req.body);
+    const kv = deps.kv;
+    if (!kv) throw new AppError(503, 'block_unavailable', 'blocking is not available right now');
+    return db.tx(async (q) => {
+      const { rows: [u] } = await q.query<any>(`SELECT status FROM users WHERE id = $1 AND status <> 'deleted' FOR UPDATE`, [userId]);
+      if (!u) throw notFound('learner');
+      const { rows: [s] } = await q.query(`SELECT 1 FROM staff_members WHERE user_id = $1 AND is_active`, [userId]);
+      if (s && b.status === 'suspended') throw conflict('is_staff', 'this person is staff; remove their staff access first');
+      if (u.status !== b.status) {
+        await q.query(`UPDATE users SET status = $2 WHERE id = $1`, [userId, b.status]);
+        await writeAudit(q, me.userId, b.status === 'suspended' ? 'learner.block' : 'learner.unblock', 'user', userId, { from: u.status, to: b.status, reason: b.reason }, req.ip);
+      }
+      try { await kv.set(`blocked:${userId}`, b.status === 'suspended' ? '1' : '0'); }
+      catch { throw new AppError(503, 'block_unavailable', 'the change could not be applied; nothing was changed'); }
+      return { userId, status: b.status };
+    });
+  });
+
   app.get('/api/v2/management/support/learners/lookup', async (req) => {
     const me = requirePermission(req, 'support', 'support', 'admin', 'finance');
     const { q: raw } = z.object({ q: z.string().trim().min(4).max(60) }).parse(req.query);
@@ -1104,6 +1127,8 @@ export function createIdentity(deps: { db: Db; verify: Verifier; bus?: Bus; anon
   async function syncStaffState() {
     const { rows } = await db.query<any>(`SELECT user_id, token_version, is_active, permissions, access FROM staff_members`);
     for (const r of rows) await publishStaff(r.user_id, r.token_version, r.is_active, normalizePermissions(r.permissions), normalizeAccess(r.access));
+    const { rows: blocked } = await db.query<any>(`SELECT id FROM users WHERE status = 'suspended'`);
+    for (const r of blocked) await deps.kv?.set(`blocked:${r.id}`, '1');
     return rows.length;
   }
 

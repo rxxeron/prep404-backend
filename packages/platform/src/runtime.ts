@@ -3,7 +3,7 @@ import { z } from 'zod';
 import { pgDb, type Db } from './db.ts';
 import { redisKv, type KV } from './kv.ts';
 import { redisBus, startRelay, type Bus } from './events.ts';
-import { supabaseVerifier, staffChecked, type Verifier } from './http.ts';
+import { supabaseVerifier, staffChecked, blockChecked, type Verifier } from './http.ts';
 import { trimStreams } from './events.ts';
 import { hostname } from 'node:os';
 import { readFileSync } from 'node:fs';
@@ -49,8 +49,8 @@ export function boot(service: string, defaults: { port: number; poolMax: number 
     ca: env.DATABASE_CA_FILE ? readFileSync(env.DATABASE_CA_FILE, 'utf8') : undefined });
   const kv = redisKv(env.REDIS_URL, { ca: env.REDIS_CA_FILE ? readFileSync(env.REDIS_CA_FILE, 'utf8') : undefined });
   const bus = redisBus(kv.client, `${service}-${hostname()}-${process.pid}`);
-  const verify = staffChecked(supabaseVerifier({ jwksUrl: env.SUPABASE_JWKS_URL, secret: env.SUPABASE_JWT_SECRET, issuer: env.SUPABASE_ISSUER }),
-    (k) => kv.get(k));
+  const verify = blockChecked(staffChecked(supabaseVerifier({ jwksUrl: env.SUPABASE_JWKS_URL, secret: env.SUPABASE_JWT_SECRET, issuer: env.SUPABASE_ISSUER }),
+    (k) => kv.get(k)), (k) => kv.get(k));
   const stopRelay = startRelay(db, bus, console);
   const trim = setInterval(() => { trimStreams(kv.client).catch((e) => console.error('stream trim failed', e)); }, 10 * 60_000); trim.unref();
   return { env, db, kv, bus, verify, stop: async () => { stopRelay(); await bus.close(); await db.close(); kv.client.disconnect(); } };
