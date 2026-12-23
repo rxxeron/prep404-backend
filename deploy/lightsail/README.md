@@ -36,6 +36,16 @@ curl https://api.yourdomain.com/health
 **Back up `.env`** (e.g. in your password manager). Its `PII_KEYS` encrypt emails and phone numbers; without them that
 data cannot be read again.
 
+## What a deploy does
+`deploy.sh` builds the new version, brings the database up to date while the old version still answers, and then replaces one
+service at a time (`replace.sh`): the new container starts next to the old one, and the old one stops only when the new one
+answers. If a new version never answers, the old one stays and the deploy fails. So:
+- **A migration must not break the version that is running.** Add first, remove in a later deploy.
+- The battle service is the exception. Duels live in its memory, so there is only one, and it is away for a few seconds.
+- At the end the log shows how much memory the server and each container use.
+`deploy/test/no-gap.sh` checks all of this with real containers. CI runs it for every change to `deploy/`, the compose files or
+the Dockerfile.
+
 ## 5. Backups
 - Lightsail console → instance → **Snapshots → Enable automatic snapshots** (whole disk, daily).
 - Database dumps run every night at 03:15 UTC and stay on the server for 14 days. `deploy.sh` installs this

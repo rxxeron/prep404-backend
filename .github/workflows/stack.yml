@@ -1,0 +1,22 @@
+name: Deploy without a gap
+
+# The real containers: slow, so only when something about how we run or deploy them changes.
+on:
+  pull_request:
+    branches: ["main"]
+    paths: ["deploy/**", "docker-compose*.yml", "Dockerfile", ".github/workflows/stack.yml"]
+
+permissions:
+  contents: read
+
+jobs:
+  no-gap:
+    name: Replace every service while the API is in use
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - run: bash -n deploy/lightsail/deploy.sh deploy/lightsail/replace.sh deploy/test/no-gap.sh
+      - run: bash deploy/test/no-gap.sh
+      - if: failure()
+        run: docker compose logs --tail 60
