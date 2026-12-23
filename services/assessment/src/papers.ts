@@ -8,7 +8,7 @@
 //   fixed exam paper   exam_id@version  → items (no key) + key            memory → Redis → Postgres
 //   question version   question_id@ver  → stem, options, key              memory (bounded) → Postgres, in one batch
 //   exam settings      exam_id          → window, limits, version          memory, 2 s (cancel / reschedule show up fast)
-//   draw pool          subject          → current, unreserved versions     memory, 15 s (dynamic papers)
+//   draw pool          subject          → ids of current, unreserved ones  memory, 15 s (dynamic papers)
 import type { Queryable } from '../../../packages/platform/src/db.ts';
 import type { KV } from '../../../packages/platform/src/kv.ts';
 
@@ -133,11 +133,10 @@ export function paperCache(deps: { db: Queryable; kv: KV; now: () => Date; maxVe
     const gen = poolGen;
     return once(`pool:${subjectCode}:${gen}`, async () => {
       stats.dbPoolLoads++;
-      // the full versions come with the pool, so a drawn paper never needs a second read
-      const { rows } = await db.query<any>(`SELECT ${VERSION_COLS.split(', ').map((c) => 'b.' + c).join(', ')} FROM question_versions b WHERE b.is_current AND b.subject_code = $2
+      // ids only: a subject holds tens of thousands of questions, and reading their text here stalled the whole service
+      const { rows } = await db.query<any>(`SELECT b.question_id, b.version FROM question_versions b WHERE b.is_current AND b.subject_code = $2
         AND NOT EXISTS (SELECT 1 FROM exam_items ei JOIN exam_projection p ON p.exam_id = ei.exam_id
           WHERE ei.question_id = b.question_id AND ei.exam_version = p.version AND p.status IN ('scheduled', 'live') AND p.closes_at > $1)`, [now(), subjectCode]);
-      rows.map(fromRow).forEach(remember);
       const refs = rows.map((r) => ({ questionId: r.question_id, version: r.version }));
       if (gen === poolGen) pools.set(subjectCode, { at: Date.now(), refs });     // a change landed meanwhile: don't keep it
       return refs;
