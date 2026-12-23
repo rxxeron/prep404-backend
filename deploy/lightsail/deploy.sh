@@ -19,4 +19,13 @@ $C up -d --remove-orphans
 # Recreate gateway and caddy so bind-mounted config updates (new git inodes) always take effect.
 $C up -d --no-deps --force-recreate gateway caddy
 $C ps
+# Nightly backup and the 5-minute server check. A backup line someone added to root's own crontab is left in charge.
+backup_line="15 3 * * * root flock -n /run/prep404-backup.lock bash $PWD/deploy/lightsail/backup.sh 2>&1 | logger -t prep404-backup"
+if crontab -l 2>/dev/null | grep -v '^ *#' | grep -q 'lightsail/backup\.sh'; then backup_line="# the nightly backup is in root's crontab"; fi
+cat > /etc/cron.d/prep404 <<CRON
+PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+$backup_line
+*/5 * * * * root flock -n /run/prep404-watch.lock bash $PWD/deploy/lightsail/watch.sh 2>&1 | logger -t prep404-watch
+CRON
+chmod 644 /etc/cron.d/prep404
 echo "health: curl -s https://\$(grep ^DOMAIN= .env | cut -d= -f2)/health"
