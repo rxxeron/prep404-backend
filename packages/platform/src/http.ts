@@ -128,6 +128,17 @@ export function staffChecked(verify: Verifier, get: (key: string) => Promise<str
   };
 }
 
+/** An admin can block an account before its token expires: identity keeps `blocked:<userId>` = "1" in Redis (written with
+ *  the change, rebuilt at identity start). Unlike staff roles this fails open: if Redis can't be read, learners keep
+ *  working, because an outage must not lock everyone out. */
+export function blockChecked(verify: Verifier, get: (key: string) => Promise<string | null>): Verifier {
+  return async (token) => {
+    const p = await verify(token);
+    if (await get(`blocked:${p.userId}`).catch(() => null) === '1') throw new AppError(403, 'account_suspended', 'this account has been blocked');
+    return p;
+  };
+}
+
 /** Query values that carry credentials; removed from logged URLs. */
 const SECRET_QUERY = /([?&](?:token|access_token|refresh_token|apikey|key|code|signature|sig)=)[^&#]*/gi;
 export const redactUrl = (url: string) => url.replace(SECRET_QUERY, '$1[redacted]');
@@ -147,7 +158,10 @@ export function buildApp(service: string, verify: Verifier): FastifyInstance {
     const h = req.headers.authorization;
     if (h?.startsWith('Bearer ')) {
       try { req.principal = await verify(h.slice(7)); }
-      catch { throw new AppError(401, 'unauthenticated', 'invalid or expired token'); }
+      catch (e) {
+        if (e instanceof AppError && e.code === 'account_suspended') throw e;
+        throw new AppError(401, 'unauthenticated', 'invalid or expired token');
+      }
     }
   });
   app.setErrorHandler((err: any, req, reply) => {

@@ -157,7 +157,10 @@ export function createBattle(deps: { db: Db; bus: Bus; verify: Verifier; schedul
     // authentication finishes before the upgrade: a bad token gets a plain 401 and no socket is opened
     s.get('/ws/v2/battle', { websocket: true, preValidation: async (req, reply) => {
       try { (req as any).battleUser = (await deps.verify(wsToken(req))).userId; }
-      catch { return reply.code(401).send({ error: 'unauthenticated' }); }
+      catch (e) {
+        const blocked = e instanceof AppError && e.code === 'account_suspended';
+        return reply.code(blocked ? 403 : 401).send({ error: blocked ? 'account_suspended' : 'unauthenticated' });
+      }
     } }, (socket, req) => {
       const userId: string = (req as any).battleUser;
       let open = true;
