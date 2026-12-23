@@ -6,6 +6,7 @@ import type { KV } from '../../../packages/platform/src/kv.ts';
 import { emit, audit, consumeOnce, type Bus, type EventEnvelope } from '../../../packages/platform/src/events.ts';
 import { buildApp, user, requirePermission, notFound, conflict, AppError, type Verifier } from '../../../packages/platform/src/http.ts';
 import { ExamPublished, ExamCancelled, AttemptGraded, UserRegistered, ProfileChanged, UserDeleted, Topics } from '../../../packages/platform/src/contracts.ts';
+import { publicName } from '../../../packages/platform/src/names.ts';
 import { grade, type PaperKey } from './grading.ts';
 import { omr } from './omr.ts';
 import { practice, upsertVersion } from './practice.ts';
@@ -122,8 +123,10 @@ export function createAssessment(deps: { db: Db; kv: KV; bus: Bus; verify: Verif
         await q.query(`INSERT INTO learner_names (user_id, display_name, is_guest) VALUES ($1, $2, $3)
           ON CONFLICT (user_id) DO UPDATE SET display_name = EXCLUDED.display_name, is_guest = EXCLUDED.is_guest, updated_at = now()`, [p.userId, p.displayName, p.isGuest]);
       } else if (env.topic === Topics.userDeleted) {
-        // results stay (removing them would shift everyone else's rank); the name goes, so boards show "Deleted learner"
-        await q.query(`DELETE FROM learner_names WHERE user_id = $1`, [UserDeleted.parse(env.payload).userId]);
+        // exam results stay (removing them would shift everyone else's rank); the name goes, so boards show "Deleted learner".
+        // What only this learner ever saw goes too: practice, hints they opened and their printed sheets.
+        const { userId } = UserDeleted.parse(env.payload);
+        for (const t of ['learner_names', 'practice_sessions', 'hint_reveals', 'omr_attempts', 'omr_packs']) await q.query(`DELETE FROM ${t} WHERE user_id = $1`, [userId]);
       } else if (env.topic === Topics.questionApproved || env.topic === Topics.questionWithdrawn) {
         await practiceMod.onBankEvent(q, env); after.push(() => papers.forgetPools());
       } else if (env.topic === Topics.examCancelled) {
@@ -466,27 +469,29 @@ export function createAssessment(deps: { db: Db; kv: KV; bus: Bus; verify: Verif
     const { rows } = await db.query<any>(`SELECT user_id, display_name FROM learner_names WHERE user_id = ANY($1::uuid[])`, [ids]);
     return new Map(rows.map((r) => [r.user_id, r.display_name as string]));
   };
-  const named = async <T extends { userId: string }>(entries: T[]) => {
+  /** Names for a board: full ones for staff, "Nusrat J." for other learners. */
+  const named = async <T extends { userId: string }>(entries: T[], show: (full: string) => string = (full) => full) => {
     const n = await names(entries.map((e) => e.userId));
-    return entries.map((e) => ({ ...e, name: n.get(e.userId) ?? 'Deleted learner' }));
+    return entries.map((e) => ({ ...e, name: n.has(e.userId) ? show(n.get(e.userId)!) : 'Deleted learner' }));
   };
 
   app.get('/api/v2/exams/:examId/leaderboard', async (req, reply) => {
+    user(req);
     const { examId } = z.object({ examId: z.string().uuid() }).parse(req.params);
     const { limit } = z.object({ limit: z.coerce.number().int().min(1).max(200).default(50) }).parse(req.query);
-    reply.header('cache-control', 'public, max-age=5, stale-while-revalidate=15');
+    reply.header('cache-control', 'private, max-age=5, stale-while-revalidate=15');
     try {
       // the cache is used only when it holds every ranked result; a missed write sends readers to Postgres, which
       // also refills the cache
       const top = await kv.zrevrange(`lb:exam:${examId}`, limit);
       const { rows: [n] } = await db.query<any>(`SELECT count(*)::int n FROM attempts WHERE exam_id = $1 AND is_ranked AND status = 'graded'`, [examId]);
       const size = top.length < limit ? top.length : await kv.zcard(`lb:exam:${examId}`);
-      if (top.length && size === n.n) return { source: 'cache', entries: await named(top.map((t, i) => ({ rank: i + 1, userId: t.member, score: lbDecode(t.score) }))) };
+      if (top.length && size === n.n) return { source: 'cache', entries: await named(top.map((t, i) => ({ rank: i + 1, userId: t.member, score: lbDecode(t.score) })), publicName) };
       if (size !== n.n) void refillBoard(examId).catch(() => {});
     } catch { /* fall through to Postgres */ }
     const { rows } = await db.query<any>(`SELECT user_id, score FROM attempts WHERE exam_id = $1 AND is_ranked AND status = 'graded'
       ORDER BY score DESC, graded_at LIMIT $2`, [examId, limit]);
-    return { source: 'db', entries: await named(rows.map((r, i) => ({ rank: i + 1, userId: r.user_id, score: Number(r.score) }))) };
+    return { source: 'db', entries: await named(rows.map((r, i) => ({ rank: i + 1, userId: r.user_id, score: Number(r.score) })), publicName) };
   });
 
   /** Share-link landing data for a public exam. No sign-in; starting it needs a (guest) token and the normal attempt route. */
@@ -505,8 +510,9 @@ export function createAssessment(deps: { db: Db; kv: KV; bus: Bus; verify: Verif
   /** v1 overall board: ranked exams only, prepRating = total*1.5 + average*5 + exams*20. Recomputed at most once a minute. */
   let overall: { at: number; limit: number; body: unknown } | null = null;
   app.get('/api/v2/leaderboard/overall', async (req, reply) => {
+    user(req);
     const { limit } = z.object({ limit: z.coerce.number().int().min(1).max(100).default(25) }).parse(req.query);
-    reply.header('cache-control', 'public, max-age=15, stale-while-revalidate=45');
+    reply.header('cache-control', 'private, max-age=15, stale-while-revalidate=45');
     if (overall && overall.limit >= limit && Date.now() - overall.at < 60_000) return { ...(overall.body as any), entries: (overall.body as any).entries.slice(0, limit) };
     let { rows } = await db.query<any>(`SELECT user_id, count(DISTINCT exam_id)::int exams, round(avg(score), 1) avg_score, round(sum(score), 1) total_score,
         round(coalesce(sum(correct_count) * 100.0 / nullif(sum(correct_count + wrong_count), 0), 0), 1) accuracy,
@@ -521,7 +527,7 @@ export function createAssessment(deps: { db: Db; kv: KV; bus: Bus; verify: Verif
         ORDER BY prep_rating DESC, avg_score DESC, total_score DESC LIMIT $1`, [Math.max(limit, 25)]));
     }
     const entries = await named(rows.map((r, i) => ({ rank: i + 1, userId: r.user_id, exams: r.exams, avgScore: Number(r.avg_score),
-      totalScore: Number(r.total_score), score: Number(r.total_score), accuracyPct: Number(r.accuracy), prepRating: r.prep_rating, prep_rating: r.prep_rating })));
+      totalScore: Number(r.total_score), score: Number(r.total_score), accuracyPct: Number(r.accuracy), prepRating: r.prep_rating, prep_rating: r.prep_rating })), publicName);
     const body = { generatedAt: new Date().toISOString(), entries, rankings: entries };
     overall = { at: Date.now(), limit: Math.max(limit, 25), body };
     return { ...body, entries: entries.slice(0, limit), rankings: entries.slice(0, limit) };

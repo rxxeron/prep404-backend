@@ -1,6 +1,6 @@
 import { randomBytes } from 'node:crypto';
 import { boot, onShutdown } from '../../../packages/platform/src/runtime.ts';
-import { createIdentity, supabaseAnonSignup, supabaseInvite, supabaseRecover, supabaseStaffClaim, supabaseVerifyEmail } from './app.ts';
+import { createIdentity, supabaseAnonSignup, supabaseDeleteUser, supabaseInvite, supabaseRecover, supabaseStaffClaim, supabaseVerifyEmail } from './app.ts';
 
 const rt = boot('identity', { port: 4141, poolMax: 6 });
 const url = process.env.SUPABASE_URL, key = process.env.SUPABASE_PUBLISHABLE_KEY ?? process.env.SUPABASE_ANON_KEY;
@@ -19,6 +19,7 @@ const svc = createIdentity({ ...(rt as any), publicBase: process.env.PUBLIC_API_
   guestMaxPerHour: Number(guestRaw), dbPortal,
   // the service-role key never leaves this service; without it staff roles are not synced (and a warning is logged)
   setStaffClaim: url && process.env.SUPABASE_SERVICE_ROLE_KEY ? supabaseStaffClaim(url, process.env.SUPABASE_SERVICE_ROLE_KEY) : undefined,
+  deleteAuthUser: url && process.env.SUPABASE_SERVICE_ROLE_KEY ? supabaseDeleteUser(url, process.env.SUPABASE_SERVICE_ROLE_KEY) : undefined,
   verifyEmail: url && process.env.SUPABASE_SERVICE_ROLE_KEY ? supabaseVerifyEmail(url, process.env.SUPABASE_SERVICE_ROLE_KEY) : undefined,
   sendPasswordReset: url && key ? supabaseRecover(url, key) : undefined,
   invite: url && process.env.SUPABASE_SERVICE_ROLE_KEY ? supabaseInvite(url, process.env.SUPABASE_SERVICE_ROLE_KEY) : undefined,
@@ -26,4 +27,6 @@ const svc = createIdentity({ ...(rt as any), publicBase: process.env.PUBLIC_API_
 if (!process.env.SUPABASE_SERVICE_ROLE_KEY) svc.app.log.warn('SUPABASE_SERVICE_ROLE_KEY not set: staff role changes will not reach Supabase tokens');
 await svc.syncStaffState().catch((e) => svc.app.log.error({ err: e }, 'staff state sync failed: staff checks fail closed until it succeeds'));
 await svc.app.listen({ host: '0.0.0.0', port: rt.env.PORT });
-onShutdown(async () => { await svc.app.close(); await rt.stop(); });
+// deleted accounts whose sign-in could not be removed at once
+const cleanup = setInterval(() => { svc.removeSignIns().catch((e) => svc.app.log.error({ err: e }, 'sign-in removal failed')); }, 10 * 60_000); cleanup.unref();
+onShutdown(async () => { clearInterval(cleanup); await svc.app.close(); await rt.stop(); });

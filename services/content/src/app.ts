@@ -142,7 +142,9 @@ export function createContent(deps: { db: Db; verify: Verifier; now?: () => Date
     return reply.header('cache-control', 'public, max-age=300').send({ subject, chapters: rows });
   });
 
+  /** The source books behind the bank, with publishers and folders: for content staff only. */
   app.get('/api/v2/books', async (req, reply) => {
+    requirePermission(req, 'questions', ...CONTENT_ROLES);
     const q = z.object({
       subject: z.string().max(40).optional(),
       track: z.string().max(40).optional(),
@@ -157,7 +159,7 @@ export function createContent(deps: { db: Db; verify: Verifier; now?: () => Date
       WHERE ($1::text IS NULL OR s.code = $1) AND ($2::text IS NULL OR b.exam_track = $2)
       ORDER BY question_count DESC, b.title LIMIT $3 OFFSET $4`,
       [q.subject ?? null, q.track ?? null, q.limit, q.offset]);
-    return reply.header('cache-control', 'public, max-age=300').send({ books: rows });
+    return reply.header('cache-control', 'private, max-age=300').send({ books: rows });
   });
 
   // ---------- question review queue, detail and edit (staff) ----------
