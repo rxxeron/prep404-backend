@@ -251,9 +251,11 @@ export function createContent(deps: { db: Db; verify: Verifier; now?: () => Date
 
   app.get('/api/v2/management/blueprints', async (req) => {
     requirePermission(req, ['blueprints', 'exams', 'stats'], ...CONTENT_ROLES, 'admin');
-    const { rows } = await db.query<any>(`SELECT x.*, (SELECT json_object_agg(s.code, (SELECT count(*)::int FROM questions q JOIN topics tp ON tp.id = q.topic_id
-        JOIN chapters c ON c.id = tp.chapter_id WHERE c.subject_id = s.id AND q.approved_version IS NOT NULL))
-        FROM blueprint_sections bs JOIN subjects s ON s.id = bs.subject_id WHERE bs.blueprint_code = x.code) approved_by_subject
+    // the bank is counted once, not again for every section of every blueprint
+    const { rows } = await db.query<any>(`WITH approved AS MATERIALIZED (SELECT c.subject_id, count(*)::int n FROM questions q JOIN topics tp ON tp.id = q.topic_id
+        JOIN chapters c ON c.id = tp.chapter_id WHERE q.approved_version IS NOT NULL GROUP BY c.subject_id)
+      SELECT x.*, (SELECT json_object_agg(s.code, COALESCE(a.n, 0)) FROM blueprint_sections bs JOIN subjects s ON s.id = bs.subject_id
+        LEFT JOIN approved a ON a.subject_id = s.id WHERE bs.blueprint_code = x.code) approved_by_subject
       FROM (${BLUEPRINT_SELECT}) x ORDER BY x.institution_code NULLS LAST, x.code`);
     return { items: rows.map((r) => ({ ...r, sections: parseSections(r.sections) })) };
   });
