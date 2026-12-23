@@ -61,6 +61,10 @@ before(async () => {
 });
 
 test('question bank: filters, literal search, total, roles', async () => {
+  const twice = await call(content.app, 'POST', '/api/v2/management/questions', lead, { stem: 'Which unit is force in?', topicId: 1,
+    options: [{ body: 'newton', isCorrect: true }, { body: ' newton ', isCorrect: false }] });
+  assert.equal(twice.status, 400, 'two options that read the same are refused');
+  assert.match(twice.body.issues[0].message, /every option must be different/);
   const all = await call(content.app, 'GET', '/api/v2/management/questions', lead);
   assert.equal(all.status, 200); assert.equal(all.body.total, 5);
   assert.equal(all.body.questions[0].options.length, 4);

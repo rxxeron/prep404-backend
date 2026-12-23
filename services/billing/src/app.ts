@@ -173,6 +173,7 @@ export function createBilling(deps: { db: Db; bus: Bus; verify: Verifier; webhoo
     const b = z.object({ code: CouponCode, kind: z.enum(['percent', 'fixed']), value: z.number().int().positive(),
       planCodes: z.array(z.string().min(1).max(40)).min(1).max(20).optional(), startsAt: z.string().datetime().optional(),
       endsAt: z.string().datetime(), maxRedemptions: z.number().int().positive().optional(), perUser: z.number().int().min(1).max(10).default(1) }).parse(req.body);
+    if (new Date(b.endsAt) <= (b.startsAt ? new Date(b.startsAt) : now())) throw new AppError(400, 'invalid_window', 'the coupon must end after it starts; choose a later end date');
     const maxPct = await cfg.get('billing.coupon_max_percent');
     if (b.kind === 'percent' && b.value > maxPct) throw new AppError(400, 'invalid_request', `a percentage coupon can take at most ${maxPct}% off`);
     const row = await db.tx(async (q) => {
