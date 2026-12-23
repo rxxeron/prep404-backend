@@ -137,7 +137,9 @@ test('progress: graded event updates XP, streak, vault, stats — once even if r
   const p = await call(progress.app, 'GET', '/api/v2/me/progress', aliceTok);
   assert.equal(p.body.xp, 14); assert.equal(p.body.streak.current, 1); assert.equal(p.body.totals.correct, 2);
   const v = await call(progress.app, 'GET', '/api/v2/me/vault', aliceTok);
-  assert.deepEqual(v.body.items.map((i: any) => i.kind).sort(), ['skipped', 'wrong']);
+  assert.deepEqual([v.body.items.length, v.body.locked.questions], [0, 2], 'the exam is still open, so its questions wait');
+  const { rows: missed } = await lite.query<any>(`SELECT kind FROM progress.mistake_vault WHERE user_id = $1 ORDER BY kind`, [alice]);
+  assert.deepEqual(missed.map((m) => m.kind), ['skipped', 'wrong']);
   // redeliver the same event (at-least-once bus)
   const { rows: [e] } = await lite.query<any>(`SELECT event_id, aggregate_id, payload, created_at FROM assessment.outbox WHERE topic = 'attempt.graded'`);
   await progress.onEvent({ eventId: e.event_id, topic: 'attempt.graded', aggregateId: e.aggregate_id, payload: e.payload, occurredAt: '' });
