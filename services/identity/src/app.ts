@@ -1047,14 +1047,47 @@ export function createIdentity(deps: { db: Db; verify: Verifier; bus?: Bus; anon
   app.get('/api/v2/management/learners', async (req) => {
     const me = requirePermission(req, 'learners', 'support', 'admin', 'super_admin');
     const f = z.object({ status: z.enum(['active', 'suspended']).optional(), guests: z.enum(['true', 'false']).default('false').transform((v) => v === 'true'),
+      q: z.string().trim().max(100).optional(), curriculum: CurriculumEnum.optional(),
       limit: z.coerce.number().int().min(1).max(100).default(50), offset: z.coerce.number().int().min(0).max(100_000).default(0) }).parse(req.query);
-    const where = `u.status <> 'deleted' AND u.is_guest = $1 AND ($2::text IS NULL OR u.status = $2)`;
-    const { rows: [{ total }] } = await db.query<any>(`SELECT count(*)::int total FROM users u WHERE ${where}`, [f.guests, f.status ?? null]);
+    // exact matches only: learners can't be browsed by name (privacy), and email and phone are stored sealed
+    const q = f.q || null; const digits = (q ?? '').replace(/[\s()+-]/g, '');
+    const by = !q ? null : z.string().uuid().safeParse(q).success ? 'id' : z.string().email().safeParse(q).success ? 'email' : /^(880?|0)1\d{9}$/.test(digits) ? 'phone' : 'none';
+    if (by === 'none') throw new AppError(400, 'bad_query', 'search with a full email, a full phone number or a learner id; names cannot be searched');
+    const needle = by === 'email' ? pii.lookup(q!.toLowerCase(), 'email') : by === 'phone' ? pii.lookup(`+880${digits.slice(-10)}`, 'phone') : q;
+    const match = { id: 'u.id = $3::uuid', email: 'u.email_lookup = $3', phone: 'u.phone_lookup = $3' };
+    const where = `u.status <> 'deleted' AND u.is_guest = $1 AND ($2::text IS NULL OR u.status = $2)
+      AND ${by ? match[by as keyof typeof match] : '$3::text IS NULL'} AND ($4::curriculum IS NULL OR p.curriculum = $4::curriculum)`;
+    const args = [f.guests, f.status ?? null, needle, f.curriculum ?? null];
+    const { rows: [{ total }] } = await db.query<any>(`SELECT count(*)::int total FROM users u LEFT JOIN profiles p ON p.user_id = u.id WHERE ${where}`, args);
     const { rows } = await db.query(`SELECT u.id, u.status, u.is_guest, u.created_at, u.phone_last4 phone_last_four, p.display_name, p.hsc_batch, p.district,
         p.curriculum, p.onboarded_at FROM users u LEFT JOIN profiles p ON p.user_id = u.id WHERE ${where}
-      ORDER BY u.created_at DESC, u.id LIMIT $3 OFFSET $4`, [f.guests, f.status ?? null, f.limit, f.offset]);
-    await db.tx((q) => writeAudit(q, me.userId, 'learners.list_view', 'user', null, { offset: f.offset, rows: rows.length }, req.ip));
+      ORDER BY u.created_at DESC, u.id LIMIT $5 OFFSET $6`, [...args, f.limit, f.offset]);
+    // what was typed may be personal, so only the kind of search is recorded
+    await db.tx((q) => writeAudit(q, me.userId, 'learners.list_view', 'user', null, { offset: f.offset, rows: rows.length, searchedBy: by }, req.ip));
     return { learners: rows, total };
+  });
+
+  /** Block or unblock a learner. Redis is written before the change commits: if it can't be reached nothing changes,
+   *  so the list never says "blocked" while the account still works. */
+  app.post('/api/v2/management/learners/:userId/status', async (req) => {
+    const me = requirePermission(req, 'learners', 'admin', 'super_admin');
+    const { userId } = z.object({ userId: z.string().uuid() }).parse(req.params);
+    const b = z.object({ status: z.enum(['active', 'suspended']), reason: z.string().trim().min(5).max(500) }).strict().parse(req.body);
+    const kv = deps.kv;
+    if (!kv) throw new AppError(503, 'block_unavailable', 'blocking is not available right now');
+    return db.tx(async (q) => {
+      const { rows: [u] } = await q.query<any>(`SELECT status FROM users WHERE id = $1 AND status <> 'deleted' FOR UPDATE`, [userId]);
+      if (!u) throw notFound('learner');
+      const { rows: [s] } = await q.query(`SELECT 1 FROM staff_members WHERE user_id = $1 AND is_active`, [userId]);
+      if (s && b.status === 'suspended') throw conflict('is_staff', 'this person is staff; remove their staff access first');
+      if (u.status !== b.status) {
+        await q.query(`UPDATE users SET status = $2 WHERE id = $1`, [userId, b.status]);
+        await writeAudit(q, me.userId, b.status === 'suspended' ? 'learner.block' : 'learner.unblock', 'user', userId, { from: u.status, to: b.status, reason: b.reason }, req.ip);
+      }
+      try { await kv.set(`blocked:${userId}`, b.status === 'suspended' ? '1' : '0'); }
+      catch { throw new AppError(503, 'block_unavailable', 'the change could not be applied; nothing was changed'); }
+      return { userId, status: b.status };
+    });
   });
 
   app.get('/api/v2/management/support/learners/lookup', async (req) => {
@@ -1096,6 +1129,8 @@ export function createIdentity(deps: { db: Db; verify: Verifier; bus?: Bus; anon
   async function syncStaffState() {
     const { rows } = await db.query<any>(`SELECT user_id, token_version, is_active, permissions, access FROM staff_members`);
     for (const r of rows) await publishStaff(r.user_id, r.token_version, r.is_active, normalizePermissions(r.permissions), normalizeAccess(r.access));
+    const { rows: blocked } = await db.query<any>(`SELECT id FROM users WHERE status = 'suspended'`);
+    for (const r of blocked) await deps.kv?.set(`blocked:${r.id}`, '1');
     return rows.length;
   }
 

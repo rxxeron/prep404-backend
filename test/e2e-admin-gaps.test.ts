@@ -61,6 +61,10 @@ before(async () => {
 });
 
 test('question bank: filters, literal search, total, roles', async () => {
+  const twice = await call(content.app, 'POST', '/api/v2/management/questions', lead, { stem: 'Which unit is force in?', topicId: 1,
+    options: [{ body: 'newton', isCorrect: true }, { body: ' newton ', isCorrect: false }] });
+  assert.equal(twice.status, 400, 'two options that read the same are refused');
+  assert.match(twice.body.issues[0].message, /every option must be different/);
   const all = await call(content.app, 'GET', '/api/v2/management/questions', lead);
   assert.equal(all.status, 200); assert.equal(all.body.total, 5);
   assert.equal(all.body.questions[0].options.length, 4);
@@ -115,6 +119,16 @@ test('dashboard stats and learner directory: no name search, last 4 digits only,
   const mitu = l.body.learners.find((x: any) => x.id === L1);
   assert.equal(mitu.phone_last_four, '5678'); assert.equal(JSON.stringify(l.body).includes('1712345678'), false);
   assert.equal((await call(identity.app, 'GET', '/api/v2/management/learners', lead)).status, 403);
+  const find = (q: string) => call(identity.app, 'GET', `/api/v2/management/learners?q=${encodeURIComponent(q)}`, support);
+  for (const q of ['01712-345678', '+8801712345678', L1]) {
+    const r = await find(q);
+    assert.deepEqual([r.body.total, r.body.learners.map((x: any) => x.id)], [1, [L1]], q);
+  }
+  assert.equal((await find('nobody@example.com')).body.total, 0);
+  for (const q of ['Mitu', '5678', '%']) assert.equal((await find(q)).status, 400, 'names and partial numbers are refused');
+  assert.equal((await call(identity.app, 'GET', '/api/v2/management/learners?curriculum=ib', support)).body.total, 0);
+  const { rows: [seen] } = await lite.query<any>(`SELECT bool_or(concat(before::text, after::text) LIKE '%345678%') leaked FROM identity.audit_log`);
+  assert.equal(seen.leaked, false, 'the audit log never stores what was typed');
   const { rows } = await lite.query<any>(`SELECT count(*)::int n FROM identity.audit_log WHERE action LIKE '%learners.list_view'`);
   assert.ok(rows[0].n >= 1);
   assert.equal((await call(progress.app, 'GET', '/api/v2/management/activity-stats', admin)).status, 200);
