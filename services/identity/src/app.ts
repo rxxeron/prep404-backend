@@ -1045,13 +1045,23 @@ export function createIdentity(deps: { db: Db; verify: Verifier; bus?: Bus; anon
   app.get('/api/v2/management/learners', async (req) => {
     const me = requirePermission(req, 'learners', 'support', 'admin', 'super_admin');
     const f = z.object({ status: z.enum(['active', 'suspended']).optional(), guests: z.enum(['true', 'false']).default('false').transform((v) => v === 'true'),
+      q: z.string().trim().max(100).optional(), curriculum: CurriculumEnum.optional(),
       limit: z.coerce.number().int().min(1).max(100).default(50), offset: z.coerce.number().int().min(0).max(100_000).default(0) }).parse(req.query);
-    const where = `u.status <> 'deleted' AND u.is_guest = $1 AND ($2::text IS NULL OR u.status = $2)`;
-    const { rows: [{ total }] } = await db.query<any>(`SELECT count(*)::int total FROM users u WHERE ${where}`, [f.guests, f.status ?? null]);
+    // exact matches only: learners can't be browsed by name (privacy), and email and phone are stored sealed
+    const q = f.q || null; const digits = (q ?? '').replace(/[\s()+-]/g, '');
+    const by = !q ? null : z.string().uuid().safeParse(q).success ? 'id' : z.string().email().safeParse(q).success ? 'email' : /^(880?|0)1\d{9}$/.test(digits) ? 'phone' : 'none';
+    if (by === 'none') throw new AppError(400, 'bad_query', 'search with a full email, a full phone number or a learner id; names cannot be searched');
+    const needle = by === 'email' ? pii.lookup(q!.toLowerCase(), 'email') : by === 'phone' ? pii.lookup(`+880${digits.slice(-10)}`, 'phone') : q;
+    const match = { id: 'u.id = $3::uuid', email: 'u.email_lookup = $3', phone: 'u.phone_lookup = $3' };
+    const where = `u.status <> 'deleted' AND u.is_guest = $1 AND ($2::text IS NULL OR u.status = $2)
+      AND ${by ? match[by as keyof typeof match] : '$3::text IS NULL'} AND ($4::curriculum IS NULL OR p.curriculum = $4::curriculum)`;
+    const args = [f.guests, f.status ?? null, needle, f.curriculum ?? null];
+    const { rows: [{ total }] } = await db.query<any>(`SELECT count(*)::int total FROM users u LEFT JOIN profiles p ON p.user_id = u.id WHERE ${where}`, args);
     const { rows } = await db.query(`SELECT u.id, u.status, u.is_guest, u.created_at, u.phone_last4 phone_last_four, p.display_name, p.hsc_batch, p.district,
         p.curriculum, p.onboarded_at FROM users u LEFT JOIN profiles p ON p.user_id = u.id WHERE ${where}
-      ORDER BY u.created_at DESC, u.id LIMIT $3 OFFSET $4`, [f.guests, f.status ?? null, f.limit, f.offset]);
-    await db.tx((q) => writeAudit(q, me.userId, 'learners.list_view', 'user', null, { offset: f.offset, rows: rows.length }, req.ip));
+      ORDER BY u.created_at DESC, u.id LIMIT $5 OFFSET $6`, [...args, f.limit, f.offset]);
+    // what was typed may be personal, so only the kind of search is recorded
+    await db.tx((q) => writeAudit(q, me.userId, 'learners.list_view', 'user', null, { offset: f.offset, rows: rows.length, searchedBy: by }, req.ip));
     return { learners: rows, total };
   });
 

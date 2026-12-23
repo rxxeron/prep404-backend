@@ -38,8 +38,32 @@ data cannot be read again.
 
 ## 5. Backups
 - Lightsail console → instance → **Snapshots → Enable automatic snapshots** (whole disk, daily).
-- Database dumps every night: `sudo crontab -e` and add
-  `15 3 * * * bash /home/ubuntu/prep404-backend/deploy/lightsail/backup.sh`
+- Database dumps run every night at 03:15 UTC and stay on the server for 14 days. `deploy.sh` installs this
+  (`/etc/cron.d/prep404`); if root's own crontab already runs `backup.sh`, that line stays in charge.
+- **Copy off the server.** Without this, losing the server loses the dumps too. Make a **private** bucket in any
+  S3-compatible storage (Cloudflare R2, Amazon S3 and so on; not Supabase), and a key that can only read and write objects
+  in that bucket. Add to `.env` with `sudo nano .env`:
+  ```
+  BACKUP_S3_BUCKET=
+  BACKUP_S3_ACCESS_KEY_ID=
+  BACKUP_S3_SECRET_ACCESS_KEY=
+  BACKUP_S3_ENDPOINT=      # R2: https://<account id>.r2.cloudflarestorage.com   Amazon S3: leave empty
+  BACKUP_S3_REGION=        # Amazon S3: e.g. ap-southeast-2   R2: leave empty
+  ```
+  Try it with `sudo bash deploy/lightsail/backup.sh`; it ends with "copied to s3://...". The script never deletes from the
+  bucket, so add a lifecycle rule there (for example, delete after 90 days). Dumps hold learners' names and answers: keep
+  the bucket private. Emails and phone numbers inside are encrypted with `PII_KEYS`, so a restore needs your saved `.env`.
+- Restore into an empty database first, never straight over the live one: `pg_restore -d <scratch db> <file>`.
+
+## Phone alerts
+Every 5 minutes `watch.sh` checks that all containers run, the disk has room and a backup was made in the last 30 hours. It
+messages you once when something breaks and once when it is fixed. A failed backup messages you too.
+1. In Telegram, message **@BotFather**, send `/newbot`, and copy the token. Then send your new bot any message.
+2. Open `https://api.telegram.org/bot<token>/getUpdates` and copy the number after `"chat":{"id":`.
+3. `sudo nano .env` and add `ALERT_TELEGRAM_BOT_TOKEN=` and `ALERT_TELEGRAM_CHAT_ID=`.
+4. Test: `sudo bash -c 'set -a; source .env; bash deploy/lightsail/notify.sh "test message"'`
+If the whole server is off it cannot message anyone. The **Uptime check** workflow in `rxxeron/prep404` covers that; add the
+same two names there under Settings, Secrets and variables, Actions.
 
 ## 6. Database viewer (read-only, Google Admin-only at `DB_DOMAIN`, e.g. `db.prep404.app`)
 A browser view of every table, like Supabase's table editor but read-only. It runs [pgweb](https://github.com/sosedoff/pgweb)

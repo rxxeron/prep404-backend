@@ -17,7 +17,9 @@ const QuestionIn = z.object({
   passageId: z.string().uuid().nullish(),
   hints: z.array(z.string().trim().min(1).max(2_000)).max(5).default([]),   // revealed one level at a time
   options: z.array(z.object({ body: z.string().min(1).max(2_000), isCorrect: z.boolean() })).min(2).max(6)
-    .refine((o) => o.filter((x) => x.isCorrect).length === 1, 'exactly one option must be correct'),
+    .refine((o) => o.filter((x) => x.isCorrect).length === 1, 'exactly one option must be correct')
+    // case and symbols matter in science (P and p, x² and x2), so only spacing is ignored
+    .refine((o) => new Set(o.map((x) => x.body.replace(/\s+/g, ' ').trim())).size === o.length, 'every option must be different'),
   sources: z.array(z.object({ institutionCode: z.string(), unitCode: z.string().nullish(), examYear: z.number().int().nullish(), bookRef: z.string().nullish() })).default([]),
 });
 const ExamIn = z.object({

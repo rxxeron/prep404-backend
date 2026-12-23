@@ -52,6 +52,10 @@ test('staff create codes; only finance or admin; codes are upper-cased, never re
   assert.equal((await mk({ code: 'GREEDY', kind: 'percent', value: 95 })).status, 400);
   assert.equal((await mk({ code: 'NOPLAN', kind: 'fixed', value: 100, planCodes: ['free'] })).status, 400, 'free or unknown plans are refused');
   assert.equal((await mk({ code: 'BAD CODE', kind: 'fixed', value: 100 })).status, 400);
+  const past = await mk({ code: 'PASTEND', kind: 'fixed', value: 100, endsAt: iso(clock - DAY) });
+  assert.equal(past.status, 400, 'an end date in the past is refused, not a server error');
+  assert.match(past.body.message, /later end date/);
+  assert.equal((await mk({ code: 'REVERSED', kind: 'fixed', value: 100, startsAt: iso(clock + 5 * DAY), endsAt: iso(clock + DAY) })).status, 400);
 });
 
 test('check: every coupon-sheet state the app shows', async () => {
