@@ -732,10 +732,12 @@ export function createIdentity(deps: { db: Db; verify: Verifier; bus?: Bus; anon
     const f = z.object({ actorId: z.string().uuid().optional(), action: z.string().max(80).optional(), targetType: z.string().max(40).optional(),
       targetId: z.string().max(200).optional(), before: z.coerce.number().int().positive().optional(),
       limit: z.coerce.number().int().min(1).max(200).default(50) }).parse(req.query);
-    const { rows } = await db.query<any>(`SELECT id, actor_id, action, target_type, target_id, before, after, host(ip) ip, at FROM audit_log
-      WHERE ($1::uuid IS NULL OR actor_id = $1) AND ($2::text IS NULL OR action LIKE $2 || '%') AND ($3::text IS NULL OR target_type = $3)
-        AND ($4::text IS NULL OR target_id = $4) AND ($5::bigint IS NULL OR id < $5)
-      ORDER BY id DESC LIMIT $6`, [f.actorId ?? null, f.action ?? null, f.targetType ?? null, f.targetId ?? null, f.before ?? null, f.limit]);
+    // the name and role are today's, for reading; the actor's id is what the log itself keeps
+    const { rows } = await db.query<any>(`SELECT a.id, a.actor_id, p.display_name actor_name, s.role actor_role, a.action, a.target_type, a.target_id, a.before, a.after,
+        host(a.ip) ip, a.at FROM audit_log a LEFT JOIN profiles p ON p.user_id = a.actor_id LEFT JOIN staff_members s ON s.user_id = a.actor_id
+      WHERE ($1::uuid IS NULL OR a.actor_id = $1) AND ($2::text IS NULL OR a.action LIKE $2 || '%') AND ($3::text IS NULL OR a.target_type = $3)
+        AND ($4::text IS NULL OR a.target_id = $4) AND ($5::bigint IS NULL OR a.id < $5)
+      ORDER BY a.id DESC LIMIT $6`, [f.actorId ?? null, f.action ?? null, f.targetType ?? null, f.targetId ?? null, f.before ?? null, f.limit]);
     return { items: rows, next: rows.length === f.limit ? rows.at(-1).id : null };
   });
 

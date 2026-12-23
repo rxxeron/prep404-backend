@@ -224,7 +224,7 @@ export function createProgress(deps: { db: Db; bus: Bus; verify: Verifier; now?:
         await q.query(`SELECT pg_advisory_xact_lock(hashtextextended('progress-user:' || $1, 0))`, [userId]);   // see PUT /me/goal
         await q.query(`INSERT INTO deleted_users (user_id) VALUES ($1) ON CONFLICT DO NOTHING`, [userId]);
         for (const t of ['learner_stats', 'learner_goals', 'daily_activity', 'xp_ledger', 'league_memberships', 'league_results', 'topic_mastery', 'fsrs_cards',
-                         'mistake_vault', 'device_tokens', 'notification_events', 'notifications', 'learner_events', 'consent_state'])
+                         'mistake_vault', 'device_tokens', 'notification_events', 'notifications', 'learner_events', 'consent_state', 'notification_settings'])
           await q.query(`DELETE FROM ${t} WHERE user_id = $1`, [userId]);
       }
     });
@@ -318,6 +318,34 @@ export function createProgress(deps: { db: Db; bus: Bus; verify: Verifier; now?:
     return { goal: await goalOf(db, me.userId) };
   });
 
+  // ---------- notification switches (kept with the account, so they follow the learner to a new phone) ----------
+  const SWITCHES = { practiceReminders: 'practice_reminders', streakAlerts: 'streak_alerts', circularAlerts: 'circular_alerts',
+    examScheduleAlerts: 'exam_schedule_alerts', contentUpdates: 'content_updates', weeklySummary: 'weekly_summary' } as const;
+  type Switch = keyof typeof SWITCHES; const switchNames = Object.keys(SWITCHES) as Switch[];
+  const SwitchesIn = z.object(Object.fromEntries(switchNames.map((k) => [k, z.boolean().optional()])) as Record<Switch, z.ZodOptional<z.ZodBoolean>>)
+    .strict().refine((b) => Object.keys(b).length > 0, 'give at least one switch');
+  async function switchesOf(q: Queryable, userId: string) {
+    const { rows: [r] } = await q.query<any>(`SELECT * FROM notification_settings WHERE user_id = $1`, [userId]);
+    return { ...Object.fromEntries(switchNames.map((k) => [k, r?.[SWITCHES[k]] ?? true])), isSet: !!r };
+  }
+  app.get('/api/v2/me/notification-settings', async (req) => ({ settings: await switchesOf(db, user(req).userId) }));
+
+  /** Only the switches in the body change; the others keep their value. */
+  app.put('/api/v2/me/notification-settings', async (req) => {
+    const me = user(req); const b = SwitchesIn.parse(req.body);
+    return db.tx(async (q) => {
+      await q.query(`SELECT pg_advisory_xact_lock(hashtextextended('progress-user:' || $1, 0))`, [me.userId]);   // see PUT /me/goal
+      const { rows: [gone] } = await q.query(`SELECT 1 FROM deleted_users WHERE user_id = $1`, [me.userId]);
+      if (gone) throw new AppError(410, 'account_deleted', 'this account was deleted');
+      const next = { ...await switchesOf(q, me.userId), ...b } as Record<Switch, boolean>;
+      await q.query(`INSERT INTO notification_settings (user_id, ${switchNames.map((k) => SWITCHES[k]).join(', ')}, updated_at)
+        VALUES ($1, $2, $3, $4, $5, $6, $7, $8) ON CONFLICT (user_id) DO UPDATE SET
+          ${switchNames.map((k) => `${SWITCHES[k]} = EXCLUDED.${SWITCHES[k]}`).join(', ')}, updated_at = EXCLUDED.updated_at`,
+        [me.userId, ...switchNames.map((k) => next[k]), now()]);
+      return { settings: await switchesOf(q, me.userId) };
+    });
+  });
+
   /** Everything the Today screen needs in one call: the goal so far, streak, reviews due, and one next step. */
   app.get('/api/v2/me/today', async (req) => {
     const me = user(req); const t = now(); const day = dhakaDay(t);
@@ -399,7 +427,9 @@ export function createProgress(deps: { db: Db; bus: Bus; verify: Verifier; now?:
       SELECT g.user_id, 'goal_reminder', $3, $4, '/today', 'reminder:' || $1
       FROM learner_goals g
       LEFT JOIN daily_activity a ON a.user_id = g.user_id AND a.day = $1::date
+      LEFT JOIN notification_settings n ON n.user_id = g.user_id
       WHERE g.reminder_at IS NOT NULL
+        AND coalesce(n.practice_reminders, true)                         -- the learner's own switch
         AND g.reminder_at <= $2::time                                   -- due today, by now
         AND (g.reminder_at > $2::time - make_interval(mins => $5) OR $2::time < time '00:00' + make_interval(mins => $5))   -- not too late (time arithmetic wraps at midnight)
         AND coalesce(a.seconds, 0) < g.daily_minutes * 60                -- goal not met yet

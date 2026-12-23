@@ -108,6 +108,9 @@ test('mentors: contact details refused, limit of 3 open, claim, reply redacted, 
   assert.equal((await call(community.app, 'POST', `/api/v2/management/mentor/requests/${reqId}/claim`, mentor2)).status, 409);
   assert.equal((await call(community.app, 'POST', `/api/v2/management/mentor/requests/${reqId}/reply`, mentor2, { body: 'mine now' })).body.error, 'not_yours');
   await call(community.app, 'POST', `/api/v2/management/mentor/requests/${reqId}/reply`, mentor, { body: 'Cross product! Ping me at 01812345678 if stuck.' });
+  const held = await call(community.app, 'GET', '/api/v2/management/mentor/requests?mine=true', mentor);
+  assert.deepEqual([held.body.items.map((i: any) => [i.id, i.status, i.own]), held.body.stats.my_active], [[[reqId, 'answered', false]], 1], 'an answered session stays with its mentor');
+  assert.ok((await call(community.app, 'GET', '/api/v2/management/mentor/requests?status=open', self)).body.items.every((i: any) => i.own), 'your own question is marked');
   const mine = await call(community.app, 'GET', `/api/v2/mentor/requests/${reqId}`, tok[1]);
   assert.equal(mine.body.status, 'answered');
   assert.equal(mine.body.messages.at(-1).body, 'Cross product! Ping me at [contact removed] if stuck.');
@@ -118,6 +121,8 @@ test('mentors: contact details refused, limit of 3 open, claim, reply redacted, 
   assert.deepEqual((await call(community.app, 'POST', `/api/v2/mentor/requests/${reqId}/rate`, tok[1], { rating: 5, comment: 'great, email x@y.com' })).body, { status: 'closed', rating: 5 });
   assert.equal((await lite.query<any>(`SELECT learner_comment FROM community.mentor_requests WHERE id = $1`, [reqId])).rows[0].learner_comment, 'great, email [contact removed]');
   assert.equal((await call(community.app, 'POST', `/api/v2/mentor/requests/${reqId}/messages`, tok[1], { body: 'one more' })).status, 404, 'closed');
+  assert.deepEqual((await call(community.app, 'GET', '/api/v2/management/mentor/requests?mine=true', mentor)).body.items, [], 'a closed session leaves it');
+  assert.equal((await call(community.app, 'GET', '/api/v2/management/mentor/requests?mine=true&status=closed', mentor)).body.items.length, 1);
   assert.equal((await call(community.app, 'GET', '/api/v2/management/mentor/requests', mentor)).body.stats.avg_rating, 5);
   assert.equal((await call(community.app, 'GET', '/api/v2/management/mentor/requests', mentor)).body.stats.my_replies, 1);
   assert.equal((await call(community.app, 'GET', '/api/v2/management/mentor/requests', mentor2)).body.stats.my_replies, 0, 'replies are counted per mentor');

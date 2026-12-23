@@ -300,6 +300,7 @@ export function createContent(deps: { db: Db; verify: Verifier; now?: () => Date
       await t.query(`UPDATE questions SET status = $2 WHERE id = $1`, [id, status]);
       await t.query(`INSERT INTO question_reviews (question_id, version, reviewer_id, decision, note) SELECT $1, version, $2, $3, $4 FROM questions WHERE id = $1`,
         [id, me.userId, b.decision, b.note ?? null]);
+      await audit(t, 'content', me.userId, `question.${b.decision}`, 'question', id, { before: { status: cur.status }, after: { status, version: cur.version, note: b.note ?? null } });
       if (status === 'approved') { await approveVersion(t, id, me.userId); await emitApproved(t, id); }
       return { id, status };
     });

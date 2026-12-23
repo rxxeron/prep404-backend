@@ -72,6 +72,26 @@ test('today: goal so far, live streak, reviews due and a next step from the last
   assert.equal((await call(svc.app, 'GET', '/api/v2/me/today', tok)).body.streak.current, 0, 'a day missed: the streak shows as broken');
 });
 
+test('notification switches: all on at first, saved with the account, one at a time; a switched-off reminder is not sent', async () => {
+  dhaka('18:00', '2026-12-20'); const a = await newLearner(); const url = '/api/v2/me/notification-settings';
+  const on = { practiceReminders: true, streakAlerts: true, circularAlerts: true, examScheduleAlerts: true, contentUpdates: true, weeklySummary: true };
+  assert.deepEqual((await call(svc.app, 'GET', url, a.tok)).body.settings, { ...on, isSet: false });
+  await call(svc.app, 'PUT', url, a.tok, { weeklySummary: false });
+  assert.deepEqual((await call(svc.app, 'PUT', url, a.tok, { practiceReminders: false })).body.settings, { ...on, weeklySummary: false, practiceReminders: false, isSet: true });
+  assert.deepEqual((await call(svc.app, 'GET', url, a.tok)).body.settings, { ...on, weeklySummary: false, practiceReminders: false, isSet: true });
+  for (const bad of [{}, { weeklySummary: 'no' }, { unknown: true }]) assert.equal((await call(svc.app, 'PUT', url, a.tok, bad)).status, 400);
+  assert.equal((await call(svc.app, 'GET', url)).status, 401);
+
+  await call(svc.app, 'PUT', '/api/v2/me/goal', a.tok, { dailyMinutes: 20, reminderAt: '19:30' });
+  const sent = async () => (await sql(`SELECT count(*)::int n FROM progress.notifications WHERE user_id = $1 AND kind = 'goal_reminder'`, [a.id])).rows[0].n;
+  dhaka('19:31', '2026-12-20'); await svc.sendReminders(); assert.equal(await sent(), 0, 'switched off');
+  await call(svc.app, 'PUT', url, a.tok, { practiceReminders: true });
+  await svc.sendReminders(); assert.equal(await sent(), 1, 'switched on again');
+  await svc.onEvent({ eventId: randomUUID(), topic: Topics.userDeleted, aggregateId: a.id, payload: { userId: a.id }, occurredAt: new Date().toISOString() });
+  assert.equal((await sql(`SELECT count(*)::int n FROM progress.notification_settings WHERE user_id = $1`, [a.id])).rows[0].n, 0, 'removed with the account');
+  assert.equal((await call(svc.app, 'PUT', url, a.tok, { weeklySummary: true })).status, 410);
+});
+
 test('reminders: on time, once a day, not when the goal is met, never more than an hour late', async () => {
   const a = await newLearner(), met = await newLearner(), late = await newLearner(), night = await newLearner();
   for (const [l, at] of [[a, '19:30'], [met, '19:30'], [late, '17:00'], [night, '23:50']] as const)

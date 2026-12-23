@@ -179,3 +179,19 @@ test('exam telemetry: leaderboard, tie-break by time, distribution, median and a
   assert.equal(res.body.distribution.reduce((n: number, b: any) => n + b.count, 0), 3);
   assert.ok(typeof res.body.generatedAt === 'string');
 });
+
+test('audit: reviews, coupons and names show up, so the log answers who did what', async () => {
+  const LEAD = randomUUID(); const named = await token(LEAD, 'content_lead');
+  await call(identity.app, 'PUT', '/api/v2/me/profile', named, { displayName: 'Nadia' });
+  const id = (await call(content.app, 'POST', '/api/v2/management/questions', named, mcq('Unclear question'))).body.id;
+  assert.equal((await call(content.app, 'POST', `/api/v2/management/questions/${id}/review`, named, { decision: 'reject', version: 1, note: 'no unit given' })).status, 200);
+  const endsAt = new Date(Date.now() + 86_400_000).toISOString();
+  assert.equal((await call(billing.app, 'POST', '/api/v2/management/coupons', fin, { code: 'AUDIT10', kind: 'percent', value: 10, endsAt })).status, 201);
+  assert.equal((await call(billing.app, 'POST', '/api/v2/management/coupons/AUDIT10/deactivate', fin)).status, 200);
+  assert.equal((await call(billing.app, 'POST', '/api/v2/management/coupons/AUDIT10/deactivate', fin)).status, 404, 'already off: nothing to record');
+  await pump();
+  const items = async (q: string) => (await call(identity.app, 'GET', `/api/v2/management/audit-log?${q}`, admin)).body.items;
+  const [review] = await items(`targetId=${id}&action=content:question.`);
+  assert.deepEqual([review.action, review.actor_name, review.after.status, review.after.note], ['content:question.reject', 'Nadia', 'rejected', 'no unit given']);
+  assert.deepEqual((await items('targetId=AUDIT10')).map((e: any) => e.action), ['billing:coupon.deactivate', 'billing:coupon.create']);
+});
