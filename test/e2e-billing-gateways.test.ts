@@ -23,12 +23,12 @@ async function call(app: any, method: string, url: string, auth?: string, body?:
 const form = (o: Record<string, string>) => ({ body: new URLSearchParams(o).toString(), headers: { 'content-type': 'application/x-www-form-urlencoded' } });
 
 // fake SSLCommerz: init returns a page; validation answers from `validations`
-const validations = new Map<string, Record<string, string>>(); const sslCalls: string[] = []; let initFails = false;
+const validations = new Map<string, Record<string, string>>(); const sslCalls: string[] = []; let initFails = false; let sentEmail: string | null = null;
 const fakeFetch: typeof fetch = async (input: any, init?: any) => {
   const url = new URL(String(input)); sslCalls.push(url.pathname);
   if (url.pathname.endsWith('/api.php')) {
     if (initFails) return new Response(JSON.stringify({ status: 'FAILED', failedreason: 'store inactive' }), { status: 200 });
-    const tran = new URLSearchParams(init.body).get('tran_id');
+    const sent = new URLSearchParams(init.body); const tran = sent.get('tran_id'); sentEmail = sent.get('cus_email');
     return new Response(JSON.stringify({ status: 'SUCCESS', GatewayPageURL: `https://sandbox.sslcommerz.com/pay/${tran}` }));
   }
   const v = validations.get(url.searchParams.get('val_id')!);
@@ -64,6 +64,7 @@ test('sslcommerz: checkout returns the hosted page; a forged IPN changes nothing
   assert.equal((await call(noGw.app, 'POST', '/api/v2/billing/checkout', aTok, { planCode: 'pro_monthly', provider: 'sslcommerz' })).body.error, 'gateway_unavailable');
   const co = await call(billing.app, 'POST', '/api/v2/billing/checkout', aTok, { planCode: 'pro_monthly', provider: 'sslcommerz', phone: '01712345678' });
   assert.equal(co.status, 201); assert.equal(co.body.gatewayUrl, `https://sandbox.sslcommerz.com/pay/${co.body.paymentId}`);
+  assert.match(sentEmail ?? '', /@prep404\.app$/, 'receipts for a buyer without an email go to a domain we own');
   const pid = co.body.paymentId;
   const ipn = async (o: Record<string, string>) => { const f = form(o); return call(billing.app, 'POST', '/api/v2/billing/gateway/sslcommerz/ipn', undefined, f.body, f.headers); };
   assert.equal((await ipn({ tran_id: pid, status: 'FAILED' })).body.result, 'ignored', 'no val_id: unverifiable');

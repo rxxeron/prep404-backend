@@ -25,7 +25,7 @@ export async function sslInit(c: SslcommerzConfig, i: InitInput): Promise<string
     success_url: `${i.callbackBase}/return/success`, fail_url: `${i.callbackBase}/return/fail`, cancel_url: `${i.callbackBase}/return/cancel`,
     ipn_url: `${i.callbackBase}/ipn`, shipping_method: 'NO', product_name: i.productName.slice(0, 100), product_category: 'Education',
     product_profile: 'non-physical-goods', num_of_item: '1', cus_name: i.customerName.slice(0, 50) || 'Prep404 Student',
-    cus_email: i.customerEmail || 'student@prep404.com', cus_phone: i.customerPhone || '01700000000',
+    cus_email: i.customerEmail || 'student@prep404.app', cus_phone: i.customerPhone || '01700000000',
     cus_add1: 'Dhaka', cus_city: 'Dhaka', cus_country: 'Bangladesh', value_a: 'prep404',
   });
   const r = await (c.fetch ?? fetch)(`${host(c)}/gwprocess/v4/api.php`, { method: 'POST',
