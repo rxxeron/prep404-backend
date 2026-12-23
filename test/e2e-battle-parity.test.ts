@@ -82,6 +82,12 @@ test('blueprints: staff-only, validated, become battle formats grouped by instit
   await pump();
   const list = await call(content.app, 'GET', '/api/v2/management/blueprints', lead);
   assert.deepEqual(list.body.items.find((b: any) => b.code === 'du-ka').approved_by_subject, { physics: 10, chemistry: 10 });
+  // a subject without one approved question is counted as 0, not left out
+  await lite.exec(`INSERT INTO content.subjects (code, name) VALUES ('empty_subject', 'Empty'); INSERT INTO content.blueprints (code, name, updated_by) VALUES ('empty-bp', 'Empty', '00000000-0000-4000-8000-000000000001');
+    INSERT INTO content.blueprint_sections SELECT 'empty-bp', 1, id, 5 FROM content.subjects WHERE code = 'empty_subject'`);
+  const withEmpty = await call(content.app, 'GET', '/api/v2/management/blueprints', lead);
+  assert.deepEqual(withEmpty.body.items.find((b: any) => b.code === 'empty-bp').approved_by_subject, { 'empty_subject': 0 });
+  await lite.exec(`DELETE FROM content.blueprints WHERE code = 'empty-bp'; DELETE FROM content.subjects WHERE code = 'empty_subject'`);
   const f = await call(battle.app, 'GET', '/api/v2/battle/formats');
   assert.deepEqual(f.body.institutions.map((i: any) => i.institutionCode), ['DU', 'GENERAL']);
   assert.equal(f.body.institutions[0].formats[0].name, 'DU KA (science)', 'latest version wins');
