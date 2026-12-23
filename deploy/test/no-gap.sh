@@ -3,7 +3,7 @@
 # question got no answer. Runs in CI for every change to how we deploy (needs Docker).
 set -euo pipefail
 cd "$(dirname "$0")/../.."
-C="docker compose -f docker-compose.yml"
+C="docker compose -f docker-compose.yml -f deploy/test/no-ports.yml"
 # shellcheck source=deploy/lightsail/replace.sh
 source deploy/lightsail/replace.sh
 SERVICES="identity content assessment progress ai billing community"

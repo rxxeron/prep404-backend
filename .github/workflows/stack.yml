@@ -19,4 +19,4 @@ jobs:
       - run: bash -n deploy/lightsail/deploy.sh deploy/lightsail/replace.sh deploy/test/no-gap.sh
       - run: bash deploy/test/no-gap.sh
       - if: failure()
-        run: docker compose logs --tail 60
+        run: docker compose -f docker-compose.yml -f deploy/test/no-ports.yml logs --tail 60
