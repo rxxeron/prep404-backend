@@ -26,12 +26,17 @@ export const NOT_RESERVED = `NOT EXISTS (SELECT 1 FROM exam_items ei JOIN exam_p
   AND NOT EXISTS (SELECT 1 FROM attempt_papers ap JOIN attempts a ON a.id = ap.attempt_id AND a.started_at = ap.started_at
     JOIN exam_projection p ON p.exam_id = a.exam_id
   WHERE ap.question_id = b.question_id AND p.status IN ('scheduled', 'live') AND p.closes_at > $1)`;
-/** Stores a version (versions never change, so a replay is a no-op). */
+/** Stores a version (its text never changes, so a replay is a no-op). A version nobody vouches for, such as one from a
+ *  bulk clean-up, keeps what was known about the version before it. */
 export async function upsertVersion(q: Queryable, v: { questionId: string; version: number; topicId: number; subjectCode: string; difficulty: string;
-  passageId: string | null; stem: string; options: unknown; correctOption: number; explanation: string | null; hints: string[] }) {
-  await q.query(`INSERT INTO question_versions (question_id, version, topic_id, subject_code, difficulty, passage_id, stem, options, correct_option, explanation, hints)
-    VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11) ON CONFLICT (question_id, version) DO NOTHING`,
-    [v.questionId, v.version, v.topicId, v.subjectCode, v.difficulty, v.passageId, v.stem, JSON.stringify(v.options), v.correctOption, v.explanation, v.hints]);
+  passageId: string | null; stem: string; options: unknown; correctOption: number; explanation: string | null; hints: string[]; trust?: number }) {
+  const { rows: [old] } = v.trust ? { rows: [] as any[] } : await q.query<any>(`SELECT trust, topic_sure OR topic_id <> $3 AS topic_sure FROM question_versions
+    WHERE question_id = $1 AND version < $2 ORDER BY version DESC LIMIT 1`, [v.questionId, v.version, v.topicId]);
+  await q.query(`INSERT INTO question_versions (question_id, version, topic_id, subject_code, difficulty, passage_id, stem, options, correct_option, explanation, hints, trust, topic_sure)
+    VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13)
+    ON CONFLICT (question_id, version) DO UPDATE SET trust = EXCLUDED.trust, topic_sure = true WHERE question_versions.trust < EXCLUDED.trust`,
+    [v.questionId, v.version, v.topicId, v.subjectCode, v.difficulty, v.passageId, v.stem, JSON.stringify(v.options), v.correctOption, v.explanation, v.hints,
+     v.trust ?? old?.trust ?? 0, old?.topic_sure ?? true]);
 }
 
 export function practice(app: FastifyInstance, deps: { db: Db; now: () => Date }) {
@@ -97,11 +102,11 @@ export function practice(app: FastifyInstance, deps: { db: Db; now: () => Date }
       const order = new Map(b.questionIds.map((id, i) => [id, i])); rows.sort((x, y) => order.get(x.question_id)! - order.get(y.question_id)!);
     } else {
       const topics = b.mode === 'topic' ? [b.topicId] : b.topicIds;
-      // prefer questions this learner has not practised in their last 20 sessions, then random
+      // questions known to be about the topic; first the ones this learner has not practised in their last 20 sessions, then trusted ones
       ({ rows } = await db.query(`SELECT b.question_id, b.version, b.topic_id FROM question_versions b
-        WHERE b.topic_id = ANY($2::int[]) AND b.is_current AND ($3::text IS NULL OR b.difficulty = $3) AND ${NOT_RESERVED}
+        WHERE b.topic_id = ANY($2::int[]) AND b.is_current AND b.topic_sure AND ($3::text IS NULL OR b.difficulty = $3) AND ${NOT_RESERVED}
         ORDER BY EXISTS (SELECT 1 FROM practice_items pi WHERE pi.question_id = b.question_id AND pi.session_id IN
-          (SELECT id FROM practice_sessions WHERE user_id = $4 ORDER BY started_at DESC LIMIT 20)), random()
+          (SELECT id FROM practice_sessions WHERE user_id = $4 ORDER BY started_at DESC LIMIT 20)), b.trust = 0, random()
         LIMIT $5`, [t, topics, b.mode === 'topic' ? b.difficulty ?? null : null, me.userId, b.size]));
     }
     if (!rows.length) throw new AppError(409, 'no_questions', 'no practice questions are available for this selection yet');
@@ -160,13 +165,13 @@ export function practice(app: FastifyInstance, deps: { db: Db; now: () => Date }
       if (s.status === 'graded') return s;                                     // resubmit returns the stored result
       if (a.answers.length !== s.item_count || a.answerMs.length !== s.item_count)
         throw new AppError(400, 'invalid_answers', `expected ${s.item_count} answers`);
-      const { rows: its } = await q.query<any>(`SELECT v.question_id, v.version, v.topic_id, v.correct_option, i.chosen, i.answer_ms FROM practice_items i
+      const { rows: its } = await q.query<any>(`SELECT v.question_id, v.version, v.topic_id, v.correct_option, v.difficulty, i.chosen, i.answer_ms FROM practice_items i
         JOIN question_versions v ON v.question_id = i.question_id AND v.version = i.version WHERE i.session_id = $1 ORDER BY i.position`, [id]);
       // answers already checked one at a time are final: the learner saw the key, so they can't be changed now
       a.answers = a.answers.map((x, i) => its[i].chosen ?? x);
       a.answerMs = a.answerMs.map((x, i) => its[i].answer_ms ?? x);
       const key = { examId: id, version: 1, marksPerCorrect: 1, negativeMark: 0,
-        items: its.map((r) => ({ questionId: r.question_id, version: r.version, topicId: r.topic_id, correctOption: r.correct_option })) };
+        items: its.map((r) => ({ questionId: r.question_id, version: r.version, topicId: r.topic_id, correctOption: r.correct_option, difficulty: r.difficulty })) };
       const g = grade(key, a.answers, a.answerMs); const at = now();
       const { rows: [u] } = await q.query<any>(`UPDATE practice_sessions SET status = 'graded', answers = $2, answer_ms = $3, correct_count = $4,
         wrong_count = $5, skipped_count = $6, graded_at = $7 WHERE id = $1 RETURNING *`, [id, a.answers, a.answerMs, g.correct, g.wrong, g.skipped, at]);
