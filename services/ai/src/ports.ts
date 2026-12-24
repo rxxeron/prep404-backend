@@ -10,6 +10,8 @@ export interface LlmContext {
   subject?: string;
   maxTokens?: number;
   temperature?: number;
+  /** One of the versions of the model by name; without it the model server chooses. */
+  model?: string;
 }
 export interface Completion {
   text: string;
