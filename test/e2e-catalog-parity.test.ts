@@ -70,3 +70,13 @@ test('public catalog blueprints, batches, and locations work without auth', asyn
   assert.equal(dhaka.statusCode, 200);
   assert.equal(JSON.parse(dhaka.body).districts.length, 13);
 });
+
+test('a blueprint keeps the marks of each section, and a section without them says so', async () => {
+  const call = async (method: string, url: string, payload?: object) => { const r = await content.app.inject({ method: method as any, url, payload, headers: { authorization: `Bearer ${admin}` } }); return { status: r.statusCode, body: JSON.parse(r.body) }; };
+  const put = (sections: object[]) => call('PUT', '/api/v2/management/blueprints/du_ka', { name: 'DU Ka Standard', institutionCode: 'DU', unitCode: 'KA', sections });
+  const saved = await put([{ subjectCode: 'physics', count: 20, marks: 30 }, { subjectCode: 'math', count: 10 }]);
+  assert.equal(saved.status, 200, JSON.stringify(saved.body));
+  assert.deepEqual(saved.body.sections, [{ subjectCode: 'physics', count: 20, marks: 30 }, { subjectCode: 'math', count: 10, marks: null }]);
+  assert.deepEqual((await call('GET', '/api/v2/management/blueprints')).body.items[0].sections, saved.body.sections);
+  assert.equal((await put([{ subjectCode: 'physics', count: 20, marks: 0 }])).status, 400);
+});

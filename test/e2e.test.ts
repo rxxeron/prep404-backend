@@ -128,7 +128,7 @@ test('assessment: autosave → accept-then-grade submit → worker grades exactl
   const changed = await call(assessment.app, 'POST', `/api/v2/attempts/${aliceAttempt}/submit`, aliceTok, { ...set, answers: [1, 2, 3, 4] }, { 'idempotency-key': 'submit-alice' });
   assert.equal(changed.body.error, 'payload_mismatch');
   // the cached board shows the real score (the sort key's tie-break is not part of it)
-  const lb = await call(assessment.app, 'GET', `/api/v2/exams/${examId}/leaderboard`);
+  const lb = await call(assessment.app, 'GET', `/api/v2/exams/${examId}/leaderboard`, aliceTok);
   assert.deepEqual([lb.body.source, lb.body.entries[0].score], ['cache', 1.75]);
 });
 
@@ -137,7 +137,9 @@ test('progress: graded event updates XP, streak, vault, stats — once even if r
   const p = await call(progress.app, 'GET', '/api/v2/me/progress', aliceTok);
   assert.equal(p.body.xp, 14); assert.equal(p.body.streak.current, 1); assert.equal(p.body.totals.correct, 2);
   const v = await call(progress.app, 'GET', '/api/v2/me/vault', aliceTok);
-  assert.deepEqual(v.body.items.map((i: any) => i.kind).sort(), ['skipped', 'wrong']);
+  assert.deepEqual([v.body.items.length, v.body.locked.questions], [0, 2], 'the exam is still open, so its questions wait');
+  const { rows: missed } = await lite.query<any>(`SELECT kind FROM progress.mistake_vault WHERE user_id = $1 ORDER BY kind`, [alice]);
+  assert.deepEqual(missed.map((m) => m.kind), ['skipped', 'wrong']);
   // redeliver the same event (at-least-once bus)
   const { rows: [e] } = await lite.query<any>(`SELECT event_id, aggregate_id, payload, created_at FROM assessment.outbox WHERE topic = 'attempt.graded'`);
   await progress.onEvent({ eventId: e.event_id, topic: 'attempt.graded', aggregateId: e.aggregate_id, payload: e.payload, occurredAt: '' });
@@ -154,7 +156,7 @@ test('redis down: autosave falls back to Postgres and submit grades synchronousl
     assert.equal((await call(assessment.app, 'PUT', `/api/v2/attempts/${a.body.attemptId}/answers`, bobTok, set)).status, 204);
     const s = await call(assessment.app, 'POST', `/api/v2/attempts/${a.body.attemptId}/submit`, bobTok, set, { 'idempotency-key': 'submit-bob' });
     assert.equal(s.status, 200); assert.equal(s.body.score, 4);
-    const lb = await call(assessment.app, 'GET', `/api/v2/exams/${examId}/leaderboard`);
+    const lb = await call(assessment.app, 'GET', `/api/v2/exams/${examId}/leaderboard`, aliceTok);
     assert.equal(lb.body.source, 'db'); assert.equal(lb.body.entries[0].userId, bob);
   } finally { kv.down = false; }
 });
