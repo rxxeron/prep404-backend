@@ -39,6 +39,9 @@ export const SettingDefs = {
     startStrength: z.number().positive().max(100), subjectStrength: z.number().positive().max(100),
     /** first answers, on this many different days, before a topic can count as on target */
     provenAnswers: z.number().int().min(1).max(200), provenDays: z.number().int().min(1).max(60),
+    /** how sure we must be; how many of the answers are medium or hard, and how many are from the last `recentDays` */
+    confidence: z.number().min(0.5).max(0.99).default(0.8), provenHarder: z.number().int().min(0).max(200).default(4),
+    provenRecent: z.number().int().min(0).max(200).default(2), recentDays: z.number().int().min(1).max(365).default(21),
   }).strict().refine((s) => s.building <= s.close, 'building may not be above close'),
   'reminders.max_late_min': z.number().int().min(1).max(720),
   'reminders.goal_text': z.object({ bn: Text, en: Text }),
