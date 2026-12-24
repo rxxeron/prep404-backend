@@ -64,7 +64,9 @@ export function createProgress(deps: { db: Db; bus: Bus; verify: Verifier; now?:
   async function learnFrom(q: Queryable, p: Activity, source: 'start_test' | 'practice' | 'attempt' | 'check') {
     const s = await cfg.get('learning.plan', q);
     // a question they had met before, or had help with, still counts for streak and practice, but says nothing here
-    const first = p.items.filter((i) => i.fresh !== false);
+    // blank after the last one they answered: never reached, so it says nothing. In a starting test or a check, 0 is "I don't know".
+    const reached = source === 'attempt' || source === 'practice' ? p.items.reduce((n, i, at) => (i.chosen !== 0 ? at + 1 : n), 0) : p.items.length;
+    const first = p.items.slice(0, reached).filter((i) => i.fresh !== false);
     if (first.length) await q.query(`INSERT INTO first_answers (user_id, question_id, topic_id, difficulty, is_right, source, at)
       SELECT $1, qid, tid, d, r, $6, $7 FROM unnest($2::uuid[], $3::int[], $4::text[], $5::boolean[]) AS x(qid, tid, d, r) ON CONFLICT DO NOTHING`,
       [p.userId, first.map((i) => i.questionId), first.map((i) => i.topicId), first.map((i) => i.difficulty ?? 'medium'), first.map((i) => isRight(i, s)), source, p.gradedAt]);
