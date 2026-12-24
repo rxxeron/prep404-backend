@@ -1,0 +1,79 @@
+name: Load question bank
+
+# Manual only. Replaces the questions of the bank with a prepared set that is attached to a release of this private repository.
+# Nothing is deleted; the old questions are hidden, and the whole batch can be undone with the same batch name.
+on:
+  workflow_dispatch:
+    inputs:
+      mode:
+        description: trial rolls everything back; apply needs the counts the trial printed
+        type: choice
+        options: [trial, apply, undo]
+        default: trial
+      batch:
+        description: batch name (a-z, 0-9 and -)
+        required: true
+      release:
+        description: "trial and apply: the release that holds question-load.ndjson.gz"
+        default: ""
+      sha256:
+        description: "trial and apply: sha256 of that file"
+        default: ""
+      keep_papers:
+        description: keep the questions of the ready papers and of the reading texts
+        type: choice
+        options: ["yes", "no"]
+        default: "yes"
+      expected:
+        description: "apply only: added/kept/hidden of the trial, e.g. 160000/9000/110000"
+        default: ""
+
+permissions:
+  contents: read
+
+# same group as the main deploy, so a deploy cannot restart Postgres in the middle
+concurrency:
+  group: "backend-refs/heads/main"
+  cancel-in-progress: false
+
+jobs:
+  load:
+    name: ${{ inputs.mode }} ${{ inputs.batch }}
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    env:
+      MODE: ${{ inputs.mode }}
+      BATCH: ${{ inputs.batch }}
+      RELEASE: ${{ inputs.release }}
+      SHA256: ${{ inputs.sha256 }}
+      KEEP: ${{ inputs.keep_papers }}
+      EXPECTED: ${{ inputs.expected }}
+      REMOTE: ${{ secrets.LIGHTSAIL_USER || 'ubuntu' }}@${{ secrets.LIGHTSAIL_HOST || '3.107.118.29' }}
+    steps:
+      - name: Check the inputs
+        run: |
+          [[ "$BATCH" =~ ^[a-z0-9-]{3,40}$ ]] || { echo "bad batch name"; exit 1; }
+          [ "$MODE" = undo ] && exit 0
+          [[ "$RELEASE" =~ ^[A-Za-z0-9._-]{1,80}$ ]] || { echo "bad release name"; exit 1; }
+          [[ "$SHA256" =~ ^[0-9a-f]{64}$ ]] || { echo "sha256 is needed"; exit 1; }
+          [ "$MODE" = trial ] || [[ "$EXPECTED" =~ ^[0-9]+/[0-9]+/[0-9]+$ ]] || { echo "apply needs the counts the trial printed"; exit 1; }
+      - name: Fetch the set
+        if: inputs.mode != 'undo'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release download "$RELEASE" --repo "$GITHUB_REPOSITORY" --pattern question-load.ndjson.gz --dir "$RUNNER_TEMP"
+          echo "$SHA256  $RUNNER_TEMP/question-load.ndjson.gz" | sha256sum -c -
+          echo "questions in the set: $(gunzip -c "$RUNNER_TEMP/question-load.ndjson.gz" | wc -l)"
+      - name: Set up SSH
+        env:
+          SSH_KEY: ${{ secrets.LIGHTSAIL_SSH_KEY }}
+          SSH_KNOWN_HOSTS: ${{ secrets.LIGHTSAIL_KNOWN_HOSTS }}
+        run: |
+          install -m 700 -d ~/.ssh
+          (umask 077; printf '%s\n' "$SSH_KEY" > ~/.ssh/id_deploy; printf '%s\n' "$SSH_KNOWN_HOSTS" > ~/.ssh/known_hosts)
+      - name: Run on the server
+        run: |
+          run() { ssh -i ~/.ssh/id_deploy -o BatchMode=yes -o StrictHostKeyChecking=yes -o ServerAliveInterval=30 "$REMOTE" "sudo bash ~/prep404-backend/deploy/lightsail/question-load.sh $*"; }
+          if [ "$MODE" = undo ]; then run undo "$BATCH" < /dev/null
+          else run "$MODE" "$BATCH" "$KEEP" "$EXPECTED" < "$RUNNER_TEMP/question-load.ndjson.gz"; fi
