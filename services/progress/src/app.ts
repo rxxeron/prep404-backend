@@ -30,7 +30,7 @@ export function createProgress(deps: { db: Db; bus: Bus; verify: Verifier; now?:
   const cfg = settingsStore(db);
 
   type Activity = { userId: string; sourceId: string; gradedAt: string; correct: number; wrong: number; durationMs: number;
-    items: { questionId: string; version: number; topicId: number; chosen: number; correctOption: number; ms: number; difficulty?: 'easy' | 'medium' | 'hard' }[];
+    items: { questionId: string; version: number; topicId: number; chosen: number; correctOption: number; ms: number; difficulty?: 'easy' | 'medium' | 'hard'; fresh?: boolean }[];
     xp: number; reason: 'attempt' | 'practice'; ranked: boolean };
 
   async function applyGraded(q: Queryable, e: EventEnvelope) {
@@ -60,16 +60,18 @@ export function createProgress(deps: { db: Db; bus: Bus; verify: Verifier; now?:
   /** Keeps the first answer to every question, then puts the plan in its new order and remembers what this test moved. */
   async function learnFrom(q: Queryable, p: Activity, source: 'start_test' | 'practice' | 'attempt') {
     const s = await cfg.get('learning.plan', q);
-    if (p.items.length) await q.query(`INSERT INTO first_answers (user_id, question_id, topic_id, difficulty, is_right, source, at)
+    // a question they had met before, or had help with, still counts for streak and practice, but says nothing here
+    const first = p.items.filter((i) => i.fresh !== false);
+    if (first.length) await q.query(`INSERT INTO first_answers (user_id, question_id, topic_id, difficulty, is_right, source, at)
       SELECT $1, qid, tid, d, r, $6, $7 FROM unnest($2::uuid[], $3::int[], $4::text[], $5::boolean[]) AS x(qid, tid, d, r) ON CONFLICT DO NOTHING`,
-      [p.userId, p.items.map((i) => i.questionId), p.items.map((i) => i.topicId), p.items.map((i) => i.difficulty ?? 'medium'), p.items.map((i) => isRight(i, s)), source, p.gradedAt]);
+      [p.userId, first.map((i) => i.questionId), first.map((i) => i.topicId), first.map((i) => i.difficulty ?? 'medium'), first.map((i) => isRight(i, s)), source, p.gradedAt]);
     const { rows: [plan] } = await q.query<any>(`SELECT blueprint_code, topic_order FROM plans WHERE user_id = $1 FOR UPDATE`, [p.userId]);
     const map = plan && await mapOf(q, plan.blueprint_code); if (!map) return;
     const next = buildPlan(map, await answersOf(q, p.userId), now(), s).milestones.map((m) => m.topicId); const before = plan.topic_order as number[];
     const moves: Record<string, Move> = {};
-    for (const id of new Set(p.items.map((i) => i.topicId))) {
+    for (const id of new Set(first.map((i) => i.topicId))) {
       const from = before.indexOf(id) + 1, to = next.indexOf(id) + 1; if (!from || !to || from === to) continue;
-      const mine = p.items.filter((i) => i.topicId === id); moves[id] = { from, right: mine.filter((i) => isRight(i, s)).length, asked: mine.length };
+      const mine = first.filter((i) => i.topicId === id); moves[id] = { from, right: mine.filter((i) => isRight(i, s)).length, asked: mine.length };
     }
     await q.query(`UPDATE plans SET topic_order = $2, moves = $3, updated_at = $4 WHERE user_id = $1`, [p.userId, next, JSON.stringify(moves), now()]);
   }
