@@ -1,4 +1,4 @@
-# Prep404 Observability Stack: Prometheus + Grafana
+# Prep404 Observability Stack: Prometheus + Grafana, and Loki with everything that happens (nothing of it goes to Postgres)
 # Run alongside docker-compose.prod.yml:
 #   docker compose -f docker-compose.yml -f docker-compose.prod.yml -f deploy/observability/docker-compose.observability.yml up -d
 services:
@@ -41,6 +41,27 @@ services:
     depends_on:
       - prometheus
 
+  # The log. `logs` reads what every container prints and carries it to `loki`; the admin panel and Grafana read it there.
+  loki:
+    image: grafana/loki:3.5.0
+    restart: unless-stopped
+    command: ["-config.file=/etc/loki/loki.yml"]
+    volumes: ["./deploy/observability/loki.yml:/etc/loki/loki.yml:ro", "lokidata:/loki"]
+    environment: { GOMEMLIMIT: 200MiB }
+    mem_limit: 256m
+    logging: &small { driver: json-file, options: { max-size: 10m, max-file: "2" } }
+  logs:
+    image: fluent/fluent-bit:4.0.3
+    restart: unless-stopped
+    command: ["/fluent-bit/bin/fluent-bit", "-c", "/etc/logs/fluent-bit.conf"]
+    environment: { LOG_STORE_HOST: loki }
+    volumes: ["./deploy/observability/logs:/etc/logs:ro", "/var/lib/docker/containers:/var/lib/docker/containers:ro", "logsdata:/state"]
+    depends_on: [loki]
+    mem_limit: 64m
+    logging: *small
+
 volumes:
+  lokidata: {}
+  logsdata: {}
   promdata: {}
   grafanadata: {}
