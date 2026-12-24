@@ -5,6 +5,8 @@ import { redisKv, type KV } from './kv.ts';
 import { redisBus, startRelay, type Bus } from './events.ts';
 import { supabaseVerifier, staffChecked, blockChecked, type Verifier } from './http.ts';
 import { trimStreams } from './events.ts';
+import { lineLog } from './logs.ts';
+import { logOutgoing } from './outgoing.ts';
 import { hostname } from 'node:os';
 import { readFileSync } from 'node:fs';
 
@@ -45,15 +47,20 @@ export interface Runtime { env: z.infer<typeof Env>; db: Db; kv: KV; bus: Bus; v
 export function boot(service: string, defaults: { port: number; poolMax: number }): Runtime {
   const env = Env.parse({ PORT: defaults.port, DATABASE_POOL_MAX: defaults.poolMax, ...process.env });
   checkTransport(env);
+  const log = lineLog(service);
+  log.info({ event: 'start' }, `${service} is starting`);
+  process.on('uncaughtExceptionMonitor', (err) => log.error({ event: 'crash', err }, `${service} stopped by an error nobody caught`));
+  logOutgoing(log);
   const db = pgDb({ url: env.DATABASE_URL, schema: service, poolMax: env.DATABASE_POOL_MAX,
+    onLost: (err) => log.error({ event: 'database', err }, 'a database connection was lost'),
     ca: env.DATABASE_CA_FILE ? readFileSync(env.DATABASE_CA_FILE, 'utf8') : undefined });
   const kv = redisKv(env.REDIS_URL, { ca: env.REDIS_CA_FILE ? readFileSync(env.REDIS_CA_FILE, 'utf8') : undefined });
-  const bus = redisBus(kv.client, `${service}-${hostname()}-${process.pid}`);
+  const bus = redisBus(kv.client, `${service}-${hostname()}-${process.pid}`, log);
   const verify = blockChecked(staffChecked(supabaseVerifier({ jwksUrl: env.SUPABASE_JWKS_URL, secret: env.SUPABASE_JWT_SECRET, issuer: env.SUPABASE_ISSUER }),
     (k) => kv.get(k)), (k) => kv.get(k));
-  const stopRelay = startRelay(db, bus, console);
-  const trim = setInterval(() => { trimStreams(kv.client).catch((e) => console.error('stream trim failed', e)); }, 10 * 60_000); trim.unref();
-  return { env, db, kv, bus, verify, stop: async () => { stopRelay(); await bus.close(); await db.close(); kv.client.disconnect(); } };
+  const stopRelay = startRelay(db, bus, log);
+  const trim = setInterval(() => { trimStreams(kv.client).catch((err) => log.error({ err }, 'stream trim failed')); }, 10 * 60_000); trim.unref();
+  return { env, db, kv, bus, verify, stop: async () => { log.info({ event: 'stop' }, `${service} is stopping`); stopRelay(); await bus.close(); await db.close(); kv.client.disconnect(); } };
 }
 
 export function onShutdown(fn: () => Promise<void>) {

@@ -29,9 +29,15 @@ export async function audit(q: Queryable, service: string, actorId: string, acti
     service, at: new Date().toISOString() });
 }
 
+/** What the log says about an event: that it happened and to what. For a staff action also who did what; never the values, which stay in
+ *  the audit log. */
+export const eventLine = (r: { topic: string; aggregate_id: string; event_id: string; payload: any }) => (r.topic === 'staff.audited'
+  ? { event: 'audit', action: r.payload.action, actorId: r.payload.actorId, userId: r.payload.actorId, targetType: r.payload.targetType, targetId: r.payload.targetId, eventId: r.event_id }
+  : { event: 'domain', topic: r.topic, aggregateId: r.aggregate_id, userId: r.payload?.userId, eventId: r.event_id });
+
 /** Publish one batch of unpublished outbox rows. Safe to run on several instances (SKIP LOCKED). */
-export async function relayOnce(db: Db, bus: Bus, batch = 500): Promise<number> {
-  return db.tx(async (q) => {
+export async function relayOnce(db: Db, bus: Bus, batch = 500, log?: { info: (data: object, msg: string) => void }): Promise<number> {
+  const sent = await db.tx(async (q) => {
     const { rows } = await q.query<any>(
       `SELECT id, event_id, topic, aggregate_id, payload, created_at FROM outbox
        WHERE published_at IS NULL ORDER BY id LIMIT $1 FOR UPDATE SKIP LOCKED`, [batch]);
@@ -39,15 +45,18 @@ export async function relayOnce(db: Db, bus: Bus, batch = 500): Promise<number> 
       payload: typeof r.payload === 'string' ? JSON.parse(r.payload) : r.payload, occurredAt: new Date(r.created_at).toISOString() });
     if (rows.length && bus.flush) await bus.flush();
     if (rows.length) await q.query(`UPDATE outbox SET published_at = now() WHERE id = ANY($1::bigint[])`, [rows.map((r: any) => r.id)]);
-    return rows.length;
+    return rows as any[];
   });
+  // after the commit: a line in the log is something that did happen
+  if (log) for (const r of sent) { const line = eventLine({ ...r, payload: typeof r.payload === 'string' ? JSON.parse(r.payload) : r.payload }); log.info(line, line.event === 'audit' ? String(line.action) : r.topic); }
+  return sent.length;
 }
 
-export function startRelay(db: Db, bus: Bus, log: { error: (...a: any[]) => void }, intervalMs = 200) {
+export function startRelay(db: Db, bus: Bus, log: { error: (...a: any[]) => void; info?: (data: object, msg: string) => void }, intervalMs = 200) {
   let stopped = false;
   const loop = async () => {
     while (!stopped) {
-      try { const n = await relayOnce(db, bus); if (n === 0) await sleep(intervalMs); }
+      try { const n = await relayOnce(db, bus, 500, log.info ? { info: log.info } : undefined); if (n === 0) await sleep(intervalMs); }
       catch (e) { log.error({ err: e }, 'outbox relay failed'); await sleep(2_000); }
     }
   };

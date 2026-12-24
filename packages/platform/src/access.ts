@@ -10,7 +10,7 @@ export const PORTAL_TABS = {
     authoring: 'questions', pool: 'questions', review: 'questions', ingestion: 'questions', questionSets: 'questions',
     universities: 'blueprints', exams: 'exams', telemetry: 'exams', notifications: 'exams', learners: 'learners',
     mentoring: 'support', support: 'support', reports: 'support', aiReports: 'support', battleReports: 'support', applications: 'support',
-    billing: 'billing', audit: 'audit', health: 'audit', incidents: 'audit', settings: 'audit',
+    billing: 'billing', audit: 'audit', logs: 'audit', health: 'audit', incidents: 'audit', settings: 'audit',
   },
   staff: {
     classes: 'classrooms', setter: 'questions', blueprints: 'blueprints', questionSets: 'questions', exams: 'exams', cohorts: 'billing', stats: 'stats',

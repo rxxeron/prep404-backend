@@ -39,7 +39,7 @@ export function createAssessment(deps: { db: Db; kv: KV; bus: Bus; verify: Verif
     for (const r of rows) await kv.zaddNxRank(`lb:exam:${examId}`, lbScore(Number(r.score), r.graded_at), r.user_id);
   }
   const texts = passageTexts(db);
-  const practiceMod = practice(app, { db, now, texts });
+  const practiceMod = practice(app, { db, now, draw: drawPaper, texts });
   const cfg = settingsStore(db);
   const start = startTest(app, { db, now, cfg });
   const bank = questionPools(app, { db, cfg });
@@ -247,7 +247,8 @@ export function createAssessment(deps: { db: Db; kv: KV; bus: Bus; verify: Verif
 
   // ---------- learner API ----------
   /** view=current: live + upcoming (default). view=today: everything opening on today's Dhaka calendar day, plus anything live.
-   *  view=past: closed exams from the last `days` days; a signed-in learner also gets their own result per exam. */
+   *  view=past: closed exams; daily ones from the last `days` days, papers and model tests for good, because they can still be
+   *  practised. A signed-in learner also gets their own result per exam. */
   const handleExamFeed = async (req: any) => {
     const f = z.object({ view: z.enum(['current', 'today', 'past']).default('current'),
       institution: z.string().optional(), institutionCode: z.string().optional(), universityCode: z.string().optional(),
@@ -277,10 +278,10 @@ export function createAssessment(deps: { db: Db; kv: KV; bus: Bus; verify: Verif
         FROM exam_projection p
         LEFT JOIN LATERAL (SELECT a.id, a.status, a.score FROM attempts a WHERE $4::uuid IS NOT NULL AND a.user_id = $4 AND a.exam_id = p.exam_id
                            ORDER BY a.is_ranked DESC, a.started_at DESC LIMIT 1) mine ON true
-        WHERE p.status <> 'cancelled' AND p.closes_at <= $1 AND p.closes_at > $2
+        WHERE p.status <> 'cancelled' AND p.closes_at <= $1 AND (p.closes_at > $2 OR p.category_slug <> 'daily_live')
           AND ($3::text IS NULL OR p.institution_code = $3)
           AND ($5::text IS NULL OR p.category_slug = $5)
-        ORDER BY p.closes_at DESC LIMIT 100`, [t, new Date(t.getTime() - f.days * DAY), inst, me, cat]);
+        ORDER BY p.closes_at DESC LIMIT 200`, [t, new Date(t.getTime() - f.days * DAY), inst, me, cat]);
       return { success: true, view: f.view, exams: rows.map(({ my_attempt_id, my_status, my_score, ...e }: any) =>
         ({ ...mapExam(e), mine: my_attempt_id ? { attemptId: my_attempt_id, status: my_status, score: my_score === null ? null : Number(my_score) } : null })) };
     }
