@@ -11,6 +11,7 @@ import { omr } from './omr.ts';
 import { practice, upsertVersion } from './practice.ts';
 import { paperCache, publicItem, type Ref } from './papers.ts';
 import { startTest } from './start-test.ts';
+import { questionPools } from './pools.ts';
 import { settingsStore, CONFIG_TOPIC } from '../../../packages/platform/src/settings.ts';
 
 export const GRADE_QUEUE = 'q:grade';
@@ -35,6 +36,7 @@ export function createAssessment(deps: { db: Db; kv: KV; bus: Bus; verify: Verif
   const practiceMod = practice(app, { db, now });
   const cfg = settingsStore(db);
   const start = startTest(app, { db, now, cfg });
+  const bank = questionPools(app, { db, cfg });
   omr(app, { db, now });          // examId@version → answer key
 
   /** The attempt's frozen paper with keys: attempt_papers rows → exact question versions. Fixed papers are shared, so
@@ -704,6 +706,6 @@ export function createAssessment(deps: { db: Db; kv: KV; bus: Bus; verify: Verif
     return reply.status(204).send();
   });
 
-  return { app, papers, sendMaps: start.sendMaps, workOnce, sweepOnce, gradeAttempt, onEvent, recover: () => kv.recover(GRADE_QUEUE) };
+  return { app, papers, sendMaps: start.sendMaps, refreshPools: async () => { const out = await bank.refresh(); papers.forgetPools(); start.forgetPools(); return out; }, workOnce, sweepOnce, gradeAttempt, onEvent, recover: () => kv.recover(GRADE_QUEUE) };
 }
 

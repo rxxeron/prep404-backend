@@ -12,6 +12,7 @@ import type { settingsStore } from '../../../packages/platform/src/settings.ts';
 import { isRight, levelOf, subjectEstimate, targetOf, type Difficulty } from '../../../packages/platform/src/mastery.ts';
 import { LEVELS, nextAsk, settingsFor, shareOut, type Part, type StartSettings } from './start-rules.ts';
 import { NOT_RESERVED } from './practice.ts';
+import { NOT_HELD } from './pools.ts';
 
 interface Pooled { id: string; version: number; topicId: number; level: number; trust: number; english: boolean }
 type Section = { subjectCode: string; count: number };
@@ -32,7 +33,7 @@ export function startTest(app: FastifyInstance, deps: { db: Db; now: () => Date;
     // no passage: the text it belongs to is not part of the question; topic_sure: a level per topic needs a topic somebody knows
     const items = q.query<any>(`SELECT v.question_id, v.version, v.topic_id, coalesce(l.level, v.difficulty::text) difficulty, v.trust, (v.stem || v.options::text) !~ '[ঀ-৿]' english
       FROM question_versions v LEFT JOIN question_levels l ON l.question_id = v.question_id
-      WHERE v.subject_code = $1 AND v.is_current AND v.topic_sure AND v.trust > 0 AND v.passage_id IS NULL`, [subjectCode])
+      WHERE v.subject_code = $1 AND v.is_current AND v.topic_sure AND v.trust > 0 AND v.passage_id IS NULL AND ${NOT_HELD.replaceAll('b.question_id', 'v.question_id')}`, [subjectCode])
       .then(({ rows }) => rows.map((r) => ({ id: r.question_id, version: r.version, topicId: r.topic_id, level: LEVELS.indexOf(r.difficulty), trust: r.trust, english: r.english })));
     pools.set(subjectCode, { at: now().getTime(), items }); items.catch(() => pools.delete(subjectCode));
     return items;
