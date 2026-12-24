@@ -50,7 +50,7 @@ INSERT INTO progress.chapter_links (subject, paper, chapter, first_subject, firs
   ('chemistry', 1, 5, 'chemistry', 1, 4, 'helpful'),
   ('chemistry', 2, 1, 'chemistry', 1, 4, 'helpful'),
   ('chemistry', 2, 2, 'chemistry', 1, 3, 'must'),
-  ('chemistry', 2, 3, 'chemistry', 1, 4, 'must'),
+  ('chemistry', 1, 4, 'chemistry', 2, 3, 'must'),
   ('chemistry', 2, 4, 'chemistry', 1, 4, 'must'),
   ('chemistry', 2, 4, 'chemistry', 2, 3, 'must'),
   ('higher_mathematics', 1, 4, 'higher_mathematics', 1, 3, 'must'),
