@@ -132,6 +132,32 @@ test('every graded test puts the plan in a new order, and says what moved', asyn
   assert.match(one.reason.en, new RegExp(`^Moved down from ${was} to ${one.place}: ${more.length} of ${more.length} right in your last test\\.$`)); assert.match(one.reason.bn, /^\d থেকে \d নম্বরে নেমেছে/);
 });
 
+test('questions never reached in a long exam say nothing, passed-over ones do', async () => {
+  const id = randomUUID(); const { rows } = await lite.query<any>(`SELECT question_id, correct_option FROM assessment.question_versions WHERE topic_id = 1 LIMIT 12`);
+  const kept = async () => (await lite.query<any>(`SELECT question_id, is_right FROM progress.first_answers WHERE user_id = $1`, [id])).rows;
+  const sit = async (rs: any[], chosen: (r: any, i: number) => number) => { const s = randomUUID(); const items = rs.map((r, i) => ({ questionId: r.question_id, version: 1, topicId: 1, chosen: chosen(r, i), correctOption: r.correct_option, ms: 9000, difficulty: 'medium' }));
+    const right = items.filter((i) => i.chosen === i.correctOption).length; const skipped = items.filter((i) => i.chosen === 0).length;
+    await emit(dbs.assessment!, 'practice.graded', s, { sessionId: s, userId: id, mode: 'topic', correct: right, wrong: items.length - right - skipped, skipped, gradedAt: now().toISOString(), durationMs: 9000, items }); await pump(); };
+  await sit(rows.slice(0, 6), () => 0); assert.deepEqual(await kept(), [], 'opened and left: nothing is known');
+  await sit(rows.slice(6), (r, i) => (i === 0 || i === 2 ? r.correct_option : 0)); const after = await kept();
+  assert.deepEqual([after.length, after.filter((r) => r.is_right).length], [3, 2], 'the one passed over counts, the three after the last answer do not');
+});
+
+test('the old rows of questions never reached go, and only those', async () => {
+  const id = randomUUID(); const s = randomUUID(); const at = now(); const { rows } = await lite.query<any>(`SELECT question_id, correct_option FROM assessment.question_versions WHERE topic_id = 1 LIMIT 7`);
+  const chosen = [rows[0].correct_option, 0, (rows[2].correct_option % 4) + 1, 0, 0];
+  await lite.query(`INSERT INTO assessment.practice_sessions (id, user_id, mode, item_count, status, started_at, graded_at, answers, answer_ms) VALUES ($1, $2, 'topic', 5, 'graded', $3, $3, $4, $5)`, [s, id, at, chosen, [9000, 9000, 9000, 0, 0]]);
+  for (let i = 0; i < 5; i++) {
+    await lite.query(`INSERT INTO assessment.practice_items (session_id, position, question_id, version) VALUES ($1, $2, $3, 1)`, [s, i + 1, rows[i].question_id]);
+    await lite.query(`INSERT INTO progress.first_answers VALUES ($1, $2, 1, 'medium', $3, 'practice', $4)`, [id, rows[i].question_id, i === 0, at]);
+  }
+  // an "I don't know" in a starting test, and an answer of another day
+  await lite.query(`INSERT INTO progress.first_answers VALUES ($1, $2, 1, 'medium', false, 'start_test', $4), ($1, $3, 1, 'medium', false, 'practice', $5)`, [id, rows[5].question_id, rows[6].question_id, at, new Date(at.getTime() - 86_400_000)]);
+  await lite.exec(readFileSync(new URL('../db/migrations/0055_unreached_questions.sql', import.meta.url), 'utf8'));
+  const { rows: left } = await lite.query<any>(`SELECT question_id FROM progress.first_answers WHERE user_id = $1`, [id]);
+  assert.deepEqual(left.map((r) => r.question_id).sort(), [0, 1, 2, 5, 6].map((i) => rows[i].question_id).sort());
+});
+
 test('only questions the learner was never shown, and only good ones', async () => {
   const id = randomUUID(); const tok = await token(id); const passage = randomUUID();
   await lite.exec(`UPDATE assessment.question_versions SET is_current = false WHERE topic_id = 11`); clock += 11 * 60_000;                          // new physics pool, read again after ten minutes
