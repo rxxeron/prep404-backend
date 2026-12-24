@@ -37,4 +37,7 @@ Y
 good=$($C ps -q ai)
 if ( C="$C -f /tmp/broken.yml"; WAIT_SECONDS=5 replace ai ); then echo "a broken version was put live"; exit 1; fi
 [[ "$($C ps -q ai)" == "$good" ]] && curl -fsS http://127.0.0.1:4140/api/v2/ai/fleet/status >/dev/null
+
+echo "== one person asking far too much is slowed down, everybody else is not"
+node deploy/test/flood.mjs
 echo "passed"
