@@ -169,12 +169,13 @@ export function createBattle(deps: { db: Db; bus: Bus; verify: Verifier; schedul
         return reply.code(blocked ? 403 : 401).send({ error: blocked ? 'account_suspended' : 'unauthenticated' });
       }
     } }, (socket, req) => {
-      const userId: string = (req as any).battleUser;
+      const userId: string = (req as any).battleUser; const since = Date.now();
       let open = true;
+      req.log.info({ event: 'battle.open', userId }, 'battle connection opened');
       const send = (m: object) => { if (socket.readyState === 1) socket.send(JSON.stringify(m)); };
       socket.on('message', (buf: Buffer) => { let msg: unknown; try { msg = JSON.parse(buf.toString()); } catch { return send({ type: 'ERROR', code: 'bad_json' }); }
         handle(userId, send, msg, () => open).catch((err) => { app.log.error({ err }, 'battle command failed'); send({ type: 'ERROR', code: 'internal' }); }); });
-      socket.on('close', () => { open = false; engine.leave(userId, send); });
+      socket.on('close', (code: number) => { open = false; engine.leave(userId, send); req.log.info({ event: 'battle.close', userId, code, seconds: Math.round((Date.now() - since) / 1000) }, 'battle connection closed'); });
     });
   });
 

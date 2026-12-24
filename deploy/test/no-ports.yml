@@ -1,0 +1,10 @@
+# As in production, only the gateway has a port on the machine. Two copies of a service could not share one.
+services:
+  identity: { ports: !reset [] }
+  content: { ports: !reset [] }
+  assessment: { ports: !reset [] }
+  battle: { ports: !reset [] }
+  progress: { ports: !reset [] }
+  ai: { ports: !reset [] }
+  billing: { ports: !reset [] }
+  community: { ports: !reset [] }
