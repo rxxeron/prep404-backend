@@ -174,7 +174,9 @@ export function createContent(deps: { db: Db; verify: Verifier; now?: () => Date
       limit: z.coerce.number().int().min(1).max(100).default(25), after: z.string().optional() }).parse(req.query);
     const [afterAt, afterId] = f.after ? Buffer.from(f.after, 'base64url').toString().split('|') : [null, null];
     // the cursor carries the stored time as text (microseconds), so paging never repeats or skips a row
-    const { rows } = await db.query<any>(`SELECT x.*, x.created_at::text cursor_at FROM (${QUESTION_DETAIL}
+    // why it is here: a clean-up or a reviewer wrote it down ("The book prints A as the answer, the bank marks D")
+    const { rows } = await db.query<any>(`SELECT x.*, x.created_at::text cursor_at,
+        (SELECT r.note FROM question_reviews r WHERE r.question_id = x.id ORDER BY r.at DESC, r.id DESC LIMIT 1) review_note FROM (${QUESTION_DETAIL}
       WHERE q.status = $1 AND ($2::int IS NULL OR q.topic_id = $2)
         AND ($3::timestamptz IS NULL OR (q.created_at, q.id) > ($3::timestamptz, $4::uuid))
       ORDER BY q.created_at, q.id LIMIT $5) x ORDER BY x.created_at, x.id`, [f.status, f.topicId ?? null, afterAt, afterId, f.limit]);
@@ -297,6 +299,34 @@ export function createContent(deps: { db: Db; verify: Verifier; now?: () => Date
         institutionCode: bp.institution_code, unitCode: bp.unit_code, sections: parseSections(bp.sections), isActive: bp.is_active }));
       await audit(t, 'content', me.userId, 'blueprint.upsert', 'blueprint', code, { after: b });
       return { ...bp, sections: parseSections(bp.sections) };
+    });
+  });
+
+  /** Settles the answer key of a question in the review list, and publishes it: "the book prints A, the bank marks D". One step, because
+   *  nothing else about it is in doubt; the text stays on the server. */
+  app.post('/api/v2/management/questions/:id/key', async (req) => {
+    const me = requirePermission(req, 'questions', 'content_lead', 'reviewer', 'admin'); const { id } = z.object({ id: z.string().uuid() }).parse(req.params);
+    const b = z.object({ correct: z.number().int().min(1).max(6), version: z.number().int().min(1) }).parse(req.body);
+    return db.tx(async (t) => {
+      const { rows: [cur] } = await t.query<any>(`${QUESTION_DETAIL} WHERE q.id = $1 FOR UPDATE OF q`, [id]);
+      if (!cur || cur.kind !== 'mcq' || !['draft', 'in_review'].includes(cur.status)) throw notFound('reviewable question');
+      if (cur.version !== b.version) throw conflict('version_changed', `the question is now at version ${cur.version}; reload it before reviewing`);
+      const options = (typeof cur.options === 'string' ? JSON.parse(cur.options) : cur.options) as { position: number; body: string; isCorrect: boolean }[];
+      if (!options.some((o) => o.position === b.correct)) throw new AppError(422, 'no_such_option', 'this question has no such option');
+      const was = options.find((o) => o.isCorrect)?.position ?? null; const letter = (n: number | null) => (n ? 'ABCDEF'[n - 1] : 'none');
+      const note = was === b.correct ? `The key was checked: ${letter(was)} is right.` : `The key was changed from ${letter(was)} to ${letter(b.correct)}.`;
+      if (was !== b.correct) {
+        await t.query(`INSERT INTO question_revisions (question_id, version, snapshot, edited_by, note) VALUES ($1, $2, $3, $4, $5)`,
+          [id, cur.version, JSON.stringify({ stem: cur.stem, explanation: cur.explanation, hints: cur.hints, topicId: cur.topic_id, difficulty: cur.difficulty, passageId: cur.passage_id, options, sources: cur.sources }), me.userId, note]);
+        await t.query(`UPDATE question_options SET is_correct = false WHERE question_id = $1 AND is_correct`, [id]);
+        await t.query(`UPDATE question_options SET is_correct = true WHERE question_id = $1 AND position = $2`, [id, b.correct]);
+        await t.query(`UPDATE questions SET version = version + 1 WHERE id = $1`, [id]);
+      }
+      const { rows: [now] } = await t.query<any>(`UPDATE questions SET status = 'approved' WHERE id = $1 RETURNING version`, [id]);
+      await t.query(`INSERT INTO question_reviews (question_id, version, reviewer_id, decision, note) VALUES ($1, $2, $3, 'approve', $4)`, [id, now.version, me.userId, note]);
+      await audit(t, 'content', me.userId, 'question.key', 'question', id, { before: { status: cur.status, correct: was }, after: { status: 'approved', correct: b.correct, version: now.version } });
+      await approveVersion(t, id, me.userId); await emitApproved(t, id);
+      return { id, status: 'approved', version: now.version, correct: b.correct };
     });
   });
 

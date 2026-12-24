@@ -87,7 +87,20 @@ test('review queue: staff only, oldest first, paginated', async () => {
   assert.deepEqual(p2.body.items.map((q: any) => q.id), qids.slice(3)); assert.equal(p2.body.next, null);
   const byTopic = await call(content.app, 'GET', '/api/v2/management/questions/review-queue?topicId=2', reviewer);
   assert.equal(byTopic.body.items.length, 2);
-  for (const id of qids) await call(content.app, 'POST', `/api/v2/management/questions/${id}/review`, reviewer, { decision: 'approve', version: 1 });
+  // the list says why a question is there
+  assert.equal(p1.body.items[0].review_note, null);
+  await call(content.app, 'POST', `/api/v2/management/questions/${qids[0]}/review`, reviewer, { decision: 'request_changes', version: 1, note: 'The key looks wrong' });
+  assert.deepEqual((await call(content.app, 'GET', '/api/v2/management/questions/review-queue?status=draft', reviewer)).body.items.map((q: any) => [q.id, q.review_note]), [[qids[0], 'The key looks wrong']]);
+  // the key in one step: another one is a new version, the same one is only confirmed
+  const key = (id: string, correct: number, version = 1, who = reviewer) => call(content.app, 'POST', `/api/v2/management/questions/${id}/key`, who, { correct, version });
+  const right = p1.body.items[1].options.find((o: any) => o.isCorrect).position; const other = right === 1 ? 2 : 1;
+  assert.deepEqual([(await key(qids[1]!, other, 1, learner)).status, (await key(qids[1]!, 6)).body.error, (await key(qids[1]!, other, 9)).body.error], [403, 'no_such_option', 'version_changed']);
+  assert.deepEqual((await key(qids[1]!, other)).body, { id: qids[1], status: 'approved', version: 2, correct: other });
+  assert.equal((await key(qids[2]!, p1.body.items[2].options.find((o: any) => o.isCorrect).position)).body.version, 1);
+  const seen = (await call(content.app, 'GET', `/api/v2/management/questions/${qids[1]}`, reviewer)).body;
+  assert.deepEqual([seen.approved_version, seen.options.filter((o: any) => o.isCorrect).map((o: any) => o.position), seen.reviews[0].note], [2, [other], `The key was changed from ${'ABCD'[right - 1]} to ${'ABCD'[other - 1]}.`]);
+  assert.equal((await key(qids[1]!, right, 2)).status, 404, 'it is no longer in the list');
+  for (const id of [qids[0], qids[3], qids[4]]) await call(content.app, 'POST', `/api/v2/management/questions/${id}/review`, reviewer, { decision: 'approve', version: 1 });
   assert.equal((await call(content.app, 'GET', '/api/v2/management/questions/review-queue', reviewer)).body.items.length, 0);
 });
 
