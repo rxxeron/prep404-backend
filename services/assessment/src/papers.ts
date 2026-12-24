@@ -47,7 +47,7 @@ export function paperCache(deps: { db: Queryable; kv: KV; now: () => Date; maxVe
     const k = `${v.questionId}@${v.version}`; versions.delete(k); versions.set(k, v);
     if (versions.size > maxVersions) versions.delete(versions.keys().next().value!);
   };
-  const redisKey = (examId: string, version: number) => `paper:${examId}:${version}`;
+  const redisKey = (examId: string, version: number) => `paper2:${examId}:${version}`;     // 2: copies made before the reading texts were linked are not used
 
   /** Called from exam.published with the paper the event carries: warm before anyone can start. */
   async function put(examId: string, version: number, vs: (Version & { position: number })[]) {
