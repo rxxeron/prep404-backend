@@ -353,6 +353,36 @@ export function createProgress(deps: { db: Db; bus: Bus; verify: Verifier; now?:
     return { days: rows };
   });
 
+  /** "Learn this first": chapters under the ones this learner keeps getting wrong. Only must-know links, only where the learner
+   *  has not already shown they know the earlier chapter, and only topics that have questions to practise. */
+  async function learnFirst(userId: string, t: Date) {
+    const { rows } = await db.query<any>(`WITH weak AS (
+        SELECT c.subject, c.paper, c.chapter, min(c.chapter_name) chapter_name, count(*)::int wrong
+        FROM mistake_vault v JOIN topic_chapters c ON c.topic_id = v.topic_id
+        WHERE v.user_id = $1 AND v.resolved_at IS NULL AND v.kind = 'wrong' AND ${free('v.question_id', '$2')}
+        GROUP BY 1, 2, 3 HAVING count(*) >= 2),
+      firsts AS (
+        SELECT l.first_subject, l.first_paper, l.first_chapter, sum(w.wrong)::int wrong,
+          array_agg(w.chapter_name ORDER BY w.wrong DESC, w.chapter_name) builds
+        FROM weak w JOIN chapter_links l ON (l.subject, l.paper, l.chapter) = (w.subject, w.paper, w.chapter)
+        WHERE l.strength = 'must' GROUP BY 1, 2, 3)
+      SELECT f.wrong, f.builds, c.topic_id, c.subject, c.chapter_name FROM firsts f
+      CROSS JOIN LATERAL (SELECT c.topic_id, c.subject, c.chapter_name FROM topic_chapters c
+        LEFT JOIN topic_mastery m ON m.user_id = $1 AND m.topic_id = c.topic_id
+        WHERE (c.subject, c.paper, c.chapter) = (f.first_subject, f.first_paper, f.first_chapter) AND c.questions > 0
+        ORDER BY m.ewma NULLS LAST, c.sort_order, c.topic_id LIMIT 1) c
+      WHERE NOT EXISTS (SELECT 1 FROM topic_chapters k JOIN topic_mastery m ON m.user_id = $1 AND m.topic_id = k.topic_id
+        WHERE (k.subject, k.paper, k.chapter) = (f.first_subject, f.first_paper, f.first_chapter)
+        HAVING sum(m.seen) >= 5 AND sum(m.correct)::numeric / sum(m.seen) >= 0.7)
+      ORDER BY f.wrong DESC, c.topic_id LIMIT 2`, [userId, t]);
+    const plain = (name: string) => name.replace(/^Ch \d+: /, '');
+    return rows.map((r) => {
+      const builds = r.builds.slice(0, 2).map(plain);
+      return { topicId: r.topic_id as number, subjectCode: r.subject as string,
+        reason: `You have ${r.wrong} mistakes in ${builds.join(' and ')}. ${builds.length > 1 ? 'They build' : 'It builds'} on ${plain(r.chapter_name)}, so start here.` };
+    });
+  }
+
   /** Learner insights alias used by the History "Where you stand" screen. */
   app.get('/api/v2/me/insights', async (req) => {
     const me = user(req);
@@ -370,6 +400,14 @@ export function createProgress(deps: { db: Db; bus: Bus; verify: Verifier; now?:
       `SELECT topic_id, seen, correct, ewma FROM topic_mastery WHERE user_id = $1 ORDER BY ewma DESC LIMIT 5`,
       [me.userId],
     );
+    const first = await learnFirst(me.userId, now());
+    const drill = (topicId: number, reason: string, subjectCode: string | null = null) =>
+      ({ kind: 'practice_topic', reason, topicId, subjectCode, practice: { mode: 'topic', topicId, size: 10 } });
+    const recommendations = [
+      ...first.map((f) => drill(f.topicId, f.reason, f.subjectCode)),
+      ...topics.filter((x) => !first.some((f) => f.topicId === x.topic_id)).slice(0, 3)
+        .map((x) => drill(x.topic_id, `You are at ${Math.round(x.ewma * 100)}% here after ${x.seen} questions.`)),
+    ];
     const answered = Number(s?.questions_answered ?? 0);
     const correct = Number(s?.questions_correct ?? 0);
     const accuracyPct = answered > 0 ? Math.round((correct / answered) * 100) : 0;
@@ -390,6 +428,7 @@ export function createProgress(deps: { db: Db; bus: Bus; verify: Verifier; now?:
       last7Days: week,
       weakestTopics: topics,
       strongestTopics: strongest,
+      recommendations,
     };
   });
 
