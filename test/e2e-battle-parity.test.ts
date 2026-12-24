@@ -147,13 +147,13 @@ test('overall leaderboard: v1 prep rating, ranked exams only, names from identit
   await lite.exec(`INSERT INTO assessment.attempts (id, exam_id, exam_version, user_id, status, is_ranked, started_at, deadline_at, submitted_at, graded_at,
     correct_count, wrong_count, skipped_count, score) VALUES ${[att(A, ex1, 70), att(A, ex2, 80), att(B, ex1, 95), att(C, ex1, 100, false),
     att(C, ex3, 0), att(C, ex2, 0), att(E, ex3, 1.5)].join(',')}`);
-  const lb = await call(assessment.app, 'GET', '/api/v2/leaderboard/overall');
+  const lb = await call(assessment.app, 'GET', '/api/v2/leaderboard/overall', aTok);
   // A: 150*1.5 + 75*5 + 2*20 = 640; B: 95*1.5 + 95*5 + 20 = 637.5 → 638; C is unranked
   assert.deepEqual(lb.body.entries.slice(0, 2).map((e: any) => [e.name, e.prepRating, e.exams]), [['Ayesha', 640, 2], ['Bilal R.', 638, 1]]);
   // Second QA pass, 21 Dec: two score-0 tests (rating 40) ranked above a real score of 1.5 (rating 30). Score ranks first.
   assert.deepEqual(lb.body.entries.slice(2).map((e: any) => [e.userId, e.totalScore, e.prepRating]), [[E, 1.5, 30], [C, 0, 40]]);
   assert.equal(lb.body.entries[0].accuracyPct, 80);
   await call(identity.app, 'DELETE', '/api/v2/me', bTok); await pump();
-  const exLb = await call(assessment.app, 'GET', `/api/v2/exams/${ex1}/leaderboard`);
+  const exLb = await call(assessment.app, 'GET', `/api/v2/exams/${ex1}/leaderboard`, aTok);
   assert.deepEqual(exLb.body.entries.map((e: any) => e.name), ['Deleted learner', 'Ayesha'], 'results stay, name goes');
 });
