@@ -8,7 +8,7 @@ export const PORTAL_TABS = {
   admin: {
     overview: 'stats', analytics: 'stats', coverage: 'stats',
     authoring: 'questions', pool: 'questions', review: 'questions', ingestion: 'questions', questionSets: 'questions',
-    universities: 'blueprints', exams: 'exams', telemetry: 'exams', notifications: 'exams', learners: 'learners',
+    universities: 'blueprints', exams: 'exams', telemetry: 'exams', notifications: 'exams', panda: 'exams', learners: 'learners',
     mentoring: 'support', support: 'support', reports: 'support', aiReports: 'support', battleReports: 'support', applications: 'support',
     billing: 'billing', audit: 'audit', logs: 'audit', health: 'audit', incidents: 'audit', settings: 'audit',
   },
