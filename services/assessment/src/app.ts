@@ -6,6 +6,7 @@ import type { KV } from '../../../packages/platform/src/kv.ts';
 import { emit, audit, consumeOnce, type Bus, type EventEnvelope } from '../../../packages/platform/src/events.ts';
 import { buildApp, user, requirePermission, notFound, conflict, AppError, type Verifier } from '../../../packages/platform/src/http.ts';
 import { ExamPublished, ExamCancelled, AttemptGraded, UserRegistered, ProfileChanged, UserDeleted, Topics } from '../../../packages/platform/src/contracts.ts';
+import { examHandedIn, examStarted } from '../../../packages/platform/src/exam-running.ts';
 import { grade, type PaperKey } from './grading.ts';
 import { omr } from './omr.ts';
 import { practice, upsertVersion } from './practice.ts';
@@ -325,6 +326,8 @@ export function createAssessment(deps: { db: Db; kv: KV; bus: Bus; verify: Verif
       throw err;
     }
     if (out.replay) return reply.status(200).send(await loadPaper(out.attemptId, me.userId));
+    // Redis being down must not stop an exam: then the tutor simply stays available
+    if (out.ranked) await examStarted(kv, me.userId, out.attemptId, out.deadline!).catch(() => {});
     return reply.status(201).send({ attemptId: out.attemptId, examId: resolvedExamId, status: 'in_progress', isRanked: out.ranked, deadlineAt: out.deadline,
       items: learnerItems(items), saved: null });
   });
@@ -455,6 +458,7 @@ export function createAssessment(deps: { db: Db; kv: KV; bus: Bus; verify: Verif
         if (prev.hash !== hash.toString('base64')) throw conflict('payload_mismatch', 'this key was used with different answers');
       }
       await kv.durable();
+      await examHandedIn(kv, me.userId, id).catch(() => {});
       return reply.status(202).send({ attemptId: id, status: 'grading' });
     } catch (err) {
       if (err instanceof AppError) throw err;
