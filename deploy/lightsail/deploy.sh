@@ -14,11 +14,19 @@ add_secret GRAFANA_ADMIN_PASSWORD
 grep -q "^DB_DOMAIN=" .env || { d=$(grep ^DOMAIN= .env | cut -d= -f2 | tr -d "'\""); echo "DB_DOMAIN=db.${d#*.}" >> .env; echo "added DB_DOMAIN to .env"; }
 C="docker compose -f docker-compose.yml -f docker-compose.prod.yml"
 [[ -f deploy/observability/docker-compose.observability.yml ]] && C="$C -f deploy/observability/docker-compose.observability.yml"
+# shellcheck source=deploy/lightsail/replace.sh
+source deploy/lightsail/replace.sh
 $C build
-$C up -d --remove-orphans
-# Recreate gateway and caddy so bind-mounted config updates (new git inodes) always take effect.
-$C up -d --no-deps --force-recreate gateway caddy
+# The database is brought up to date while the old version still answers, so a migration must not break the version that is running.
+$C up -d postgres redis
+$C run --rm --no-deps migrate
+for s in identity content assessment progress ai billing community; do replace "$s"; done
+$C up -d --no-deps battle          # live duels are in its memory, so there is only ever one; it waits for them to end
+$C up -d --remove-orphans          # whatever is new
+reload_gateway
+reload_caddy
 $C ps
+echo "== memory"; free -m; docker stats --no-stream --format '{{.Name}} {{.MemUsage}}' | sort
 # Nightly backup and the 5-minute server check. A backup line someone added to root's own crontab is left in charge.
 backup_line="15 3 * * * root flock -n /run/prep404-backup.lock bash $PWD/deploy/lightsail/backup.sh 2>&1 | logger -t prep404-backup"
 if crontab -l 2>/dev/null | grep -v '^ *#' | grep -q 'lightsail/backup\.sh'; then backup_line="# the nightly backup is in root's crontab"; fi
