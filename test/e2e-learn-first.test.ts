@@ -1,0 +1,75 @@
+// "Learn this first": mistakes in a chapter point the learner to the chapter it builds on (links from the syllabus graph).
+import { test, before } from 'node:test';
+import assert from 'node:assert/strict';
+import { readdirSync, readFileSync } from 'node:fs';
+import { randomUUID } from 'node:crypto';
+import { PGlite } from '@electric-sql/pglite';
+import { btree_gist } from '@electric-sql/pglite/contrib/btree_gist';
+import { SignJWT, jwtVerify } from 'jose';
+import { pgliteDb } from '../packages/platform/src/db.ts';
+import { memoryBus } from '../packages/platform/src/events.ts';
+import { toPrincipal, type Verifier } from '../packages/platform/src/http.ts';
+import { createProgress } from '../services/progress/src/app.ts';
+import { seedCatalogIfEmpty } from '../services/content/src/seed.ts';
+
+const secret = new TextEncoder().encode('test-secret-test-secret-test-secret!!');
+const verify: Verifier = async (t) => toPrincipal((await jwtVerify(t, secret, { audience: 'authenticated' })).payload);
+let lite: PGlite; let svc: any; const sql = async (q: string, p: unknown[] = []) => (await lite.query<any>(q, p)).rows;
+const topic = async (code: string) => (await sql(`SELECT id FROM content.topics WHERE code = $1`, [code]))[0].id as number;
+before(async () => {
+  lite = new PGlite({ extensions: { btree_gist } });
+  const dir = new URL('../db/migrations/', import.meta.url);
+  for (const f of readdirSync(dir).sort()) await lite.exec(readFileSync(new URL(f, dir), 'utf8'));
+  await seedCatalogIfEmpty(pgliteDb(lite, 'content'));
+  svc = createProgress({ db: pgliteDb(lite, 'progress'), bus: memoryBus(), verify });
+});
+const learner = async () => {
+  const id = randomUUID(); const tok = await new SignJWT({}).setProtectedHeader({ alg: 'HS256' }).setSubject(id).setAudience('authenticated').setExpirationTime('1h').sign(secret);
+  return { id, recs: async () => JSON.parse((await svc.app.inject({ url: '/api/v2/me/insights', headers: { authorization: `Bearer ${tok}` } })).body).recommendations };
+};
+const miss = (id: string, topicId: number, n: number, kind = 'wrong') => sql(`INSERT INTO progress.mistake_vault (user_id, question_id, version, topic_id, kind) SELECT $1, gen_random_uuid(), 1, $2, $3 FROM generate_series(1, $4::int)`, [id, topicId, kind, n]);
+/** Make the topic one that can be practised. */
+const stock = async (topicId: number) => {
+  const [{ id }] = await sql(`INSERT INTO content.questions (stem, topic_id, content_hash, created_by) VALUES ('q', $1, sha256($2::text::bytea), gen_random_uuid()) RETURNING id`, [topicId, `q${topicId}`]);
+  await sql(`INSERT INTO content.question_options (question_id, position, body, is_correct) VALUES ($1, 1, 'a', true), ($1, 2, 'b', false)`, [id]);
+  await sql(`UPDATE content.questions SET status = 'approved' WHERE id = $1`, [id]);
+};
+
+test('every link names two chapters that exist in the curriculum', async () => {
+  const lost = await sql(`SELECT * FROM progress.chapter_links l WHERE NOT EXISTS (SELECT 1 FROM progress.topic_chapters c WHERE (c.subject, c.paper, c.chapter) = (l.subject, l.paper, l.chapter))
+    OR NOT EXISTS (SELECT 1 FROM progress.topic_chapters c WHERE (c.subject, c.paper, c.chapter) = (l.first_subject, l.first_paper, l.first_chapter))`);
+  assert.deepEqual(lost, []); assert.equal((await sql(`SELECT count(*)::int n FROM progress.chapter_links`))[0].n, 79);
+});
+
+test('the progress role may read the topic view but not change curriculum through it', async () => {
+  await lite.exec('SET ROLE svc_progress');
+  try {
+    assert.ok((await sql(`SELECT topic_id, questions FROM progress.topic_chapters LIMIT 1`)).length);
+    await assert.rejects(sql(`DELETE FROM progress.topic_chapters`)); await assert.rejects(sql(`SELECT 1 FROM content.questions`), /permission denied/);
+  } finally { await lite.exec('RESET ROLE'); }
+});
+
+test('mistakes in Dynamics: start with Vectors, not with the merely helpful Differentiation', async () => {
+  const a = await learner(); const vectors = await topic('phys1_vectors_core'); await stock(vectors); await stock(await topic('limits_differentiation'));
+  await miss(a.id, await topic('phys1_projectiles'), 1); assert.deepEqual(await a.recs(), [], 'one mistake says nothing yet');
+  await miss(a.id, await topic('phys1_projectiles'), 2);
+  const recs = await a.recs(); assert.equal(recs.length, 1);
+  assert.deepEqual([recs[0].kind, recs[0].topicId, recs[0].practice], ['practice_topic', vectors, { mode: 'topic', topicId: vectors, size: 10 }]);
+  assert.equal(recs[0].reason, 'You have 3 mistakes in Dynamics. It builds on Vectors, so start here.');
+});
+
+test('not suggested when the earlier chapter is already known, or was only skipped, or has no questions', async () => {
+  const projectiles = await topic('phys1_projectiles'), vectors = await topic('phys1_vectors_core');
+  const known = await learner(); await miss(known.id, projectiles, 3);
+  await sql(`INSERT INTO progress.topic_mastery (user_id, topic_id, seen, correct, ewma) VALUES ($1, $2, 10, 9, 0.9)`, [known.id, vectors]);
+  assert.deepEqual((await known.recs()).filter((r: any) => /builds on/.test(r.reason)), []);
+  const skipped = await learner(); await miss(skipped.id, projectiles, 3, 'skipped'); assert.deepEqual(await skipped.recs(), []);
+  const empty = await learner(); await miss(empty.id, await topic('calculus'), 3); assert.equal((await empty.recs()).length, 1);
+  await sql(`UPDATE content.questions SET status = 'draft' WHERE topic_id = $1`, [await topic('limits_differentiation')]); assert.deepEqual(await empty.recs(), []);
+});
+
+test('the weakest topics still follow, each with a request that practice accepts', async () => {
+  const a = await learner(); const t = await topic('phys1_surface_viscosity');
+  await sql(`INSERT INTO progress.topic_mastery (user_id, topic_id, seen, correct, ewma) VALUES ($1, $2, 8, 2, 0.25)`, [a.id, t]);
+  assert.deepEqual(await a.recs(), [{ kind: 'practice_topic', reason: 'You are at 25% here after 8 questions.', topicId: t, subjectCode: null, practice: { mode: 'topic', topicId: t, size: 10 } }]);
+});
