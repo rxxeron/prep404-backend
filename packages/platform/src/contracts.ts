@@ -78,6 +78,9 @@ export const ExamMapChanged = z.object({
   topics: z.array(z.object({ topicId: z.number().int(), subjectCode: z.string(), marks: z.number(), from: z.enum(['past_papers', 'even']) })),
 });
 
+/** assessment → battle: questions that only milestone checks may show, and ones that are free again. */
+export const QuestionsHeld = z.object({ hold: z.array(z.string().uuid()), free: z.array(z.string().uuid()) });
+
 export const UserRegistered = z.object({ userId: z.string().uuid(), displayName: z.string(), isGuest: z.boolean().default(false) });
 export const UserDeleted = z.object({ userId: z.string().uuid() });
 
@@ -87,7 +90,7 @@ export const Topics = {
   questionApproved: 'question.approved', questionWithdrawn: 'question.withdrawn', practiceGraded: 'practice.graded',
   blueprintPublished: 'blueprint.published', profileChanged: 'user.profile_changed', cardChanged: 'user.card_changed', staffAudited: 'staff.audited',
   consentChanged: 'user.consent_changed', catalogChanged: 'catalog.changed',
-  startTestGraded: 'start_test.graded', examMapChanged: 'exam_map.changed',
+  startTestGraded: 'start_test.graded', examMapChanged: 'exam_map.changed', questionsHeld: 'questions.held',
 } as const;
 /** Any service → identity.audit_log: one place to see every staff action. */
 export const StaffAudited = z.object({ actorId: z.string().uuid(), action: z.string().max(80), targetType: z.string().max(40),

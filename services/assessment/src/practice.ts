@@ -9,6 +9,7 @@ import { emit, type EventEnvelope } from '../../../packages/platform/src/events.
 import { user, notFound, conflict, AppError } from '../../../packages/platform/src/http.ts';
 import { QuestionApproved, QuestionWithdrawn, PracticeGraded, Topics } from '../../../packages/platform/src/contracts.ts';
 import { grade } from './grading.ts';
+import { NOT_HELD } from './pools.ts';
 
 const StartIn = z.discriminatedUnion('mode', [
   z.object({ mode: z.literal('topic'), topicId: z.number().int(), size: z.number().int().min(1).max(50).default(10),
@@ -113,7 +114,7 @@ export function practice(app: FastifyInstance, deps: { db: Db; now: () => Date; 
       const topics = b.mode === 'topic' ? [b.topicId] : b.topicIds;
       // questions known to be about the topic; first the ones this learner has not practised in their last 20 sessions, then trusted ones
       ({ rows } = await db.query(`SELECT b.question_id, b.version, b.topic_id FROM question_versions b
-        WHERE b.topic_id = ANY($2::int[]) AND b.is_current AND b.topic_sure AND ($3::text IS NULL OR b.difficulty = $3) AND ${NOT_RESERVED}
+        WHERE b.topic_id = ANY($2::int[]) AND b.is_current AND b.topic_sure AND ($3::text IS NULL OR b.difficulty = $3) AND ${NOT_RESERVED} AND ${NOT_HELD}
         ORDER BY EXISTS (SELECT 1 FROM practice_items pi WHERE pi.question_id = b.question_id AND pi.session_id IN
           (SELECT id FROM practice_sessions WHERE user_id = $4 ORDER BY started_at DESC LIMIT 20)), b.trust = 0, random()
         LIMIT $5`, [t, topics, b.mode === 'topic' ? b.difficulty ?? null : null, me.userId, b.size]));
@@ -356,7 +357,7 @@ export function practice(app: FastifyInstance, deps: { db: Db; now: () => Date; 
     const topics = parsedTopicIds ?? (parsedTopicId ? [parsedTopicId] : null);
     const like = searchQ ? `%${searchQ.replace(/[\\%_]/g, (c) => '\\' + c)}%` : null;
     const { rows } = await db.query<any>(`SELECT question_id, topic_id, subject_code, difficulty, passage_id, stem, options, cardinality(hints) hint_levels
-      FROM question_versions b WHERE is_current AND ${NOT_RESERVED}
+      FROM question_versions b WHERE is_current AND ${NOT_RESERVED} AND ${NOT_HELD}
         AND ($2::int[] IS NULL OR topic_id = ANY($2)) AND ($3::text IS NULL OR difficulty = $3)
         AND ($4::text IS NULL OR stem ILIKE $4) AND ($5::uuid IS NULL OR question_id > $5)
         AND ($7::text[] IS NULL OR subject_code = ANY($7))

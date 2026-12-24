@@ -29,6 +29,8 @@ export const SettingDefs = {
     englishOnly: z.boolean(), retakeAfterDays: z.number().int().min(0).max(365),
     perBlueprint: z.record(Code, StartTestSize.extend({ englishOnly: z.boolean() }).partial().strict()),
   }).strict().refine((s) => s.minPerSubject <= s.maxPerSubject && s.easierTo < s.harderFrom, 'minPerSubject may not be above maxPerSubject, nor easierTo above harderFrom'),
+  /** Questions held back for milestone checks: their share, the families a topic needs first, and how alike two copies are. */
+  'learning.pools': z.object({ checkShare: Share, minFamilies: z.number().int().min(1).max(10_000), similarity: z.number().min(0.3).max(1) }).strict(),
   /** How answers become levels and the order of the plan. */
   'learning.plan': z.object({
     target: Share, targetPerBlueprint: z.record(Code, Share), close: Share, building: Share,
