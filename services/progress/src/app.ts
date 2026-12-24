@@ -820,7 +820,7 @@ export function createProgress(deps: { db: Db; bus: Bus; verify: Verifier; now?:
       queryProm('sum(prep404_ai_requests_total)'),
       queryProm('sum(prep404_ai_errors_total)'),
       queryProm('sum(prep404_ai_handovers_total)'),
-      queryProm('histogram_quantile(0.95, sum(rate(prep404_ai_latency_ms_bucket[15m])) by (le))'),
+      queryProm('max(prep404_ai_latency_p95_ms)'),
     ]);
     const scalar = (res: any[] | null) => (res && res[0]?.value?.[1] != null ? Number(res[0].value[1]) : null);
     reply.header('cache-control', 'no-store');
