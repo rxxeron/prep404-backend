@@ -5,7 +5,9 @@ import { consumeOnce, audit, type Bus, type EventEnvelope } from '../../../packa
 import { buildApp, user, requirePermission, notFound, AppError, type Verifier } from '../../../packages/platform/src/http.ts';
 import { settingsStore, CONFIG_TOPIC } from '../../../packages/platform/src/settings.ts';
 import { newCard, review as fsrsReview, preview as fsrsPreview, Ratings, type Card } from './fsrs.ts';
-import { AttemptGraded, PracticeGraded, ExamPublished, ExamCancelled, UserRegistered, UserDeleted, ConsentChanged, Topics, BattleFinished, BattleTopics } from '../../../packages/platform/src/contracts.ts';
+import { buildPlan, reasonFor, type ExamMap, type FirstAnswer, type Move } from './plan.ts';
+import { isRight } from '../../../packages/platform/src/mastery.ts';
+import { AttemptGraded, PracticeGraded, StartTestGraded, ExamMapChanged, ExamPublished, ExamCancelled, UserRegistered, UserDeleted, ConsentChanged, Topics, BattleFinished, BattleTopics } from '../../../packages/platform/src/contracts.ts';
 
 const DHAKA_OFFSET_MS = 6 * 3_600_000;                       // Asia/Dhaka has no DST
 export const dhakaDay = (d: Date) => new Date(d.getTime() + DHAKA_OFFSET_MS).toISOString().slice(0, 10);
@@ -28,7 +30,7 @@ export function createProgress(deps: { db: Db; bus: Bus; verify: Verifier; now?:
   const cfg = settingsStore(db);
 
   type Activity = { userId: string; sourceId: string; gradedAt: string; correct: number; wrong: number; durationMs: number;
-    items: { questionId: string; version: number; topicId: number; chosen: number; correctOption: number; ms: number }[];
+    items: { questionId: string; version: number; topicId: number; chosen: number; correctOption: number; ms: number; difficulty?: 'easy' | 'medium' | 'hard' }[];
     xp: number; reason: 'attempt' | 'practice'; ranked: boolean };
 
   async function applyGraded(q: Queryable, e: EventEnvelope) {
@@ -47,7 +49,42 @@ export function createProgress(deps: { db: Db; bus: Bus; verify: Verifier; now?:
       durationMs: p.durationMs, items: p.items, xp: Math.min(20, 2 * p.correct), reason: 'practice', ranked: false });
   }
 
-  async function applyActivity(q: Queryable, p: Activity) {
+  // ---------- the plan ----------
+  const jsonOf = <T>(v: T | string): T => (typeof v === 'string' ? JSON.parse(v) : v);
+  const mapOf = async (q: Queryable, code: string): Promise<ExamMap | null> => {
+    const { rows: [m] } = await q.query<any>(`SELECT * FROM exam_maps WHERE blueprint_code = $1`, [code]);
+    return m ? { blueprintCode: m.blueprint_code, name: m.name, institutionCode: m.institution_code, sections: jsonOf(m.sections), topics: jsonOf(m.topics) } : null;
+  };
+  const answersOf = async (q: Queryable, userId: string): Promise<FirstAnswer[]> => (await q.query<any>(`SELECT topic_id, is_right, difficulty, at FROM first_answers WHERE user_id = $1`, [userId]))
+    .rows.map((r) => ({ topicId: r.topic_id, right: r.is_right, difficulty: r.difficulty, at: new Date(r.at) }));
+  /** Keeps the first answer to every question, then puts the plan in its new order and remembers what this test moved. */
+  async function learnFrom(q: Queryable, p: Activity, source: 'start_test' | 'practice' | 'attempt') {
+    const s = await cfg.get('learning.plan', q);
+    if (p.items.length) await q.query(`INSERT INTO first_answers (user_id, question_id, topic_id, difficulty, is_right, source, at)
+      SELECT $1, qid, tid, d, r, $6, $7 FROM unnest($2::uuid[], $3::int[], $4::text[], $5::boolean[]) AS x(qid, tid, d, r) ON CONFLICT DO NOTHING`,
+      [p.userId, p.items.map((i) => i.questionId), p.items.map((i) => i.topicId), p.items.map((i) => i.difficulty ?? 'medium'), p.items.map((i) => isRight(i, s)), source, p.gradedAt]);
+    const { rows: [plan] } = await q.query<any>(`SELECT blueprint_code, topic_order FROM plans WHERE user_id = $1 FOR UPDATE`, [p.userId]);
+    const map = plan && await mapOf(q, plan.blueprint_code); if (!map) return;
+    const next = buildPlan(map, await answersOf(q, p.userId), now(), s).milestones.map((m) => m.topicId); const before = plan.topic_order as number[];
+    const moves: Record<string, Move> = {};
+    for (const id of new Set(p.items.map((i) => i.topicId))) {
+      const from = before.indexOf(id) + 1, to = next.indexOf(id) + 1; if (!from || !to || from === to) continue;
+      const mine = p.items.filter((i) => i.topicId === id); moves[id] = { from, right: mine.filter((i) => isRight(i, s)).length, asked: mine.length };
+    }
+    await q.query(`UPDATE plans SET topic_order = $2, moves = $3, updated_at = $4 WHERE user_id = $1`, [p.userId, next, JSON.stringify(moves), now()]);
+  }
+  /** A finished starting test counts as practice, and it makes the learner's plan for that exam. */
+  async function applyStartTest(q: Queryable, e: EventEnvelope) {
+    const p = StartTestGraded.parse(e.payload); const at = now();
+    const a: Activity = { userId: p.userId, sourceId: p.testId, gradedAt: p.gradedAt, correct: p.correct, wrong: p.wrong, durationMs: p.durationMs, items: p.items, xp: Math.min(20, 2 * p.correct), reason: 'practice', ranked: false };
+    await q.query(`DELETE FROM plans WHERE user_id = $1`, [p.userId]);
+    await applyActivity(q, a, 'start_test');
+    const map = await mapOf(q, p.blueprintCode); if (!map) throw new Error(`no exam map for ${p.blueprintCode} yet`);       // the event is tried again
+    const order = buildPlan(map, await answersOf(q, p.userId), at, await cfg.get('learning.plan', q)).milestones.map((m) => m.topicId);
+    await q.query(`INSERT INTO plans (user_id, blueprint_code, test_id, topic_order, created_at, updated_at) VALUES ($1, $2, $3, $4, $5, $5)`, [p.userId, p.blueprintCode, p.testId, order, at]);
+  }
+
+  async function applyActivity(q: Queryable, p: Activity, source: 'start_test' | 'practice' | 'attempt' = p.reason) {
     const day = dhakaDay(new Date(p.gradedAt));
     const answered = p.correct + p.wrong; const xp = p.xp;
 
@@ -128,6 +165,7 @@ export function createProgress(deps: { db: Db; bus: Bus; verify: Verifier; now?:
       [p.items.map((i) => i.questionId), p.items.map((i) => i.chosen), p.items.map((i) => i.correctOption), p.items.map((i) => i.ms), p.items.map((i) => i.version)]);
 
     if (awarded) await addLeagueXp(q, p.userId, day, awarded);
+    await learnFrom(q, p, source);
   }
 
   async function addLeagueXp(q: Queryable, userId: string, day: string, xp: number) {
@@ -218,6 +256,15 @@ export function createProgress(deps: { db: Db; bus: Bus; verify: Verifier; now?:
         return;
       }
       if (env.topic === Topics.practiceGraded) return applyPractice(q, env);
+      if (env.topic === Topics.startTestGraded) return applyStartTest(q, env);
+      if (env.topic === Topics.examMapChanged) {
+        const m = ExamMapChanged.parse(env.payload);
+        await q.query(`INSERT INTO exam_maps (blueprint_code, revision, name, institution_code, sections, topics, is_active) VALUES ($1, $2, $3, $4, $5, $6, $7)
+          ON CONFLICT (blueprint_code) DO UPDATE SET revision = EXCLUDED.revision, name = EXCLUDED.name, institution_code = EXCLUDED.institution_code, sections = EXCLUDED.sections,
+            topics = EXCLUDED.topics, is_active = EXCLUDED.is_active WHERE exam_maps.revision < EXCLUDED.revision`,
+          [m.blueprintCode, m.revision, m.name, m.institutionCode, JSON.stringify(m.sections), JSON.stringify(m.topics), m.isActive]);
+        return;
+      }
       if (env.topic === BattleTopics.battleFinished) {
         // battle events carry several learners; tombstoned ones are skipped individually
         const p = BattleFinished.parse(env.payload); const d = dhakaDay(new Date(p.finishedAt));
@@ -245,12 +292,12 @@ export function createProgress(deps: { db: Db; bus: Bus; verify: Verifier; now?:
         await q.query(`SELECT pg_advisory_xact_lock(hashtextextended('progress-user:' || $1, 0))`, [userId]);   // see PUT /me/goal
         await q.query(`INSERT INTO deleted_users (user_id) VALUES ($1) ON CONFLICT DO NOTHING`, [userId]);
         for (const t of ['learner_stats', 'learner_goals', 'daily_activity', 'xp_ledger', 'league_memberships', 'league_results', 'topic_mastery', 'fsrs_cards',
-                         'mistake_vault', 'device_tokens', 'notification_events', 'notifications', 'learner_events', 'consent_state', 'notification_settings'])
+                         'mistake_vault', 'device_tokens', 'notification_events', 'notifications', 'learner_events', 'consent_state', 'notification_settings', 'first_answers', 'plans'])
           await q.query(`DELETE FROM ${t} WHERE user_id = $1`, [userId]);
       }
     });
   }
-  deps.bus.subscribe('progress', [Topics.attemptGraded, Topics.practiceGraded, BattleTopics.battleFinished, Topics.userRegistered, Topics.userDeleted,
+  deps.bus.subscribe('progress', [Topics.attemptGraded, Topics.practiceGraded, Topics.startTestGraded, Topics.examMapChanged, BattleTopics.battleFinished, Topics.userRegistered, Topics.userDeleted,
     Topics.consentChanged, Topics.examPublished, Topics.examCancelled, CONFIG_TOPIC], onEvent);
 
   // ---------- learner API ----------
@@ -377,6 +424,18 @@ export function createProgress(deps: { db: Db; bus: Bus; verify: Verifier; now?:
     return { questions: r.n as number, until: r.until as Date | null };
   };
 
+  /** The learner's plan: what to work on, most to win first, each with one line that says why. `plan` is null until a starting test
+   *  is done. Names of topics and subjects come from GET /api/v2/curriculum/tree. */
+  app.get('/api/v2/me/plan', async (req, reply) => {
+    const me = user(req); const s = await cfg.get('learning.plan'); reply.header('cache-control', 'no-store');
+    const { rows: [p] } = await db.query<any>(`SELECT * FROM plans WHERE user_id = $1`, [me.userId]);
+    const map = p && await mapOf(db, p.blueprint_code); if (!map) return { plan: null };
+    const { target, subjects, milestones } = buildPlan(map, await answersOf(db, me.userId), now(), s); const moves = jsonOf<Record<string, Move>>(p.moves);
+    return { plan: { blueprintCode: map.blueprintCode, name: map.name, institutionCode: map.institutionCode, testId: p.test_id, target, subjects,
+      milestones: milestones.slice(0, s.milestones).map(({ subjectShare, ...m }, i) => ({ place: i + 1, ...m, movedFrom: moves[m.topicId]?.from ?? null, reason: reasonFor({ subjectShare, ...m }, i + 1, target, s, moves[m.topicId]) })),
+      later: Math.max(0, milestones.length - s.milestones), createdAt: p.created_at, updatedAt: p.updated_at } };
+  });
+
   /** Everything the Today screen needs in one call: the goal so far, streak, reviews due, and one next step. */
   app.get('/api/v2/me/today', async (req) => {
     const me = user(req); const t = now(); const day = dhakaDay(t);
@@ -394,8 +453,11 @@ export function createProgress(deps: { db: Db; bus: Bus; verify: Verifier; now?:
     // a streak only counts as alive if the learner was active today or yesterday
     const alive = s?.last_active_day && (s.last_active_day === day || daysBetween(s.last_active_day, day) === 1);
     const v = vault.rows[0];
+    const { rows: [plan] } = await db.query<any>(`SELECT topic_order[1] topic_id FROM plans WHERE user_id = $1`, [me.userId]);
     const [size, qSec, cardSec] = await Promise.all([cfg.get('learning.next_step_questions'), cfg.get('learning.question_seconds_estimate'), cfg.get('learning.review_card_seconds')]);
-    const nextStep = v ? { mode: 'vault', topicId: v.topic_id, questions: Math.min(size, v.n), reason: 'last_mistakes' }
+    // somebody with a plan goes on with its first milestone; mistakes wait in Review
+    const nextStep = plan?.topic_id ? { mode: 'topic', topicId: plan.topic_id, questions: size, reason: 'plan' }
+      : v ? { mode: 'vault', topicId: v.topic_id, questions: Math.min(size, v.n), reason: 'last_mistakes' }
       : weak.rows[0] ? { mode: 'topic', topicId: weak.rows[0].topic_id, questions: size, reason: 'weakest_topic' }
       : { mode: 'mixed', topicId: null, questions: size, reason: 'getting_started' };
     const reviewDue = due.rows[0].n;

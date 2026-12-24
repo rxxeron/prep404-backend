@@ -4,6 +4,8 @@ import { createAssessment } from './app.ts';
 const rt = boot('assessment', { port: 4143, poolMax: 8 });
 const svc = createAssessment(rt as any);
 await svc.app.listen({ host: '0.0.0.0', port: rt.env.PORT });
+// after a deploy the exams' topic maps may be new or different; unchanged ones are not sent
+void svc.sendMaps().then((sent) => svc.app.log.info({ sent }, 'exam maps checked')).catch((err) => svc.app.log.error({ err }, 'exam maps could not be sent'));
 
 // The deadline sweep and shutdown don't depend on Redis; only the queue workers wait for its recovery.
 let running = true;
