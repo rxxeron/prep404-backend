@@ -6,10 +6,13 @@ import type { KV } from '../../../packages/platform/src/kv.ts';
 import { emit, audit, consumeOnce, type Bus, type EventEnvelope } from '../../../packages/platform/src/events.ts';
 import { buildApp, user, requirePermission, notFound, conflict, AppError, type Verifier } from '../../../packages/platform/src/http.ts';
 import { ExamPublished, ExamCancelled, AttemptGraded, UserRegistered, ProfileChanged, UserDeleted, Topics } from '../../../packages/platform/src/contracts.ts';
+import { examHandedIn, examStarted } from '../../../packages/platform/src/exam-running.ts';
 import { grade, type PaperKey } from './grading.ts';
 import { omr } from './omr.ts';
 import { practice, upsertVersion } from './practice.ts';
 import { paperCache, publicItem, type Ref } from './papers.ts';
+import { startTest } from './start-test.ts';
+import { settingsStore, CONFIG_TOPIC } from '../../../packages/platform/src/settings.ts';
 
 export const GRADE_QUEUE = 'q:grade';
 const GRACE_MS = 30_000;                       // network grace after the deadline
@@ -31,6 +34,8 @@ export function createAssessment(deps: { db: Db; kv: KV; bus: Bus; verify: Verif
     for (const r of rows) await kv.zaddNxRank(`lb:exam:${examId}`, lbScore(Number(r.score), r.graded_at), r.user_id);
   }
   const practiceMod = practice(app, { db, now, draw: drawPaper });
+  const cfg = settingsStore(db);
+  const start = startTest(app, { db, now, cfg });
   omr(app, { db, now });          // examId@version → answer key
 
   /** The attempt's frozen paper with keys: attempt_papers rows → exact question versions. Fixed papers are shared, so
@@ -117,6 +122,12 @@ export function createAssessment(deps: { db: Db; kv: KV; bus: Bus; verify: Verif
         // warm the paper before anyone can start: versions never change, so this copy never goes stale
         if (!p.dynamic && p.items.length) after.push(() => papers.put(p.examId, p.version, p.items as any));
         after.push(() => { papers.forgetExam(p.examId); papers.forgetPools(); });   // its questions are now reserved
+        // a university's paper shows which topics its exam asks
+        if (p.institutionCode && !p.dynamic) after.push(async () => { start.forgetPools(); await start.sendMaps({ institution: p.institutionCode }); });
+      } else if (env.topic === Topics.blueprintPublished) {
+        await start.onBlueprint(q, env.payload); after.push(async () => { start.forgetPools(); await start.sendMaps({ code: (env.payload as any).code }); });
+      } else if (env.topic === CONFIG_TOPIC) {
+        await cfg.apply(q, env.payload);
       } else if (env.topic === Topics.userRegistered || env.topic === Topics.profileChanged) {
         const p = (env.topic === Topics.userRegistered ? UserRegistered : ProfileChanged).parse(env.payload);
         await q.query(`INSERT INTO learner_names (user_id, display_name, is_guest) VALUES ($1, $2, $3)
@@ -124,6 +135,7 @@ export function createAssessment(deps: { db: Db; kv: KV; bus: Bus; verify: Verif
       } else if (env.topic === Topics.userDeleted) {
         // results stay (removing them would shift everyone else's rank); the name goes, so boards show "Deleted learner"
         await q.query(`DELETE FROM learner_names WHERE user_id = $1`, [UserDeleted.parse(env.payload).userId]);
+        await start.forget(q, UserDeleted.parse(env.payload).userId);
       } else if (env.topic === Topics.questionApproved || env.topic === Topics.questionWithdrawn) {
         await practiceMod.onBankEvent(q, env); after.push(() => papers.forgetPools());
       } else if (env.topic === Topics.examCancelled) {
@@ -139,7 +151,7 @@ export function createAssessment(deps: { db: Db; kv: KV; bus: Bus; verify: Verif
     for (const f of after) await f();
   }
   bus.subscribe('assessment', [Topics.examPublished, Topics.examCancelled, Topics.questionApproved, Topics.questionWithdrawn,
-    Topics.userRegistered, Topics.profileChanged, Topics.userDeleted], onEvent);
+    Topics.userRegistered, Topics.profileChanged, Topics.userDeleted, Topics.blueprintPublished, CONFIG_TOPIC], onEvent);
 
   // ---------- grading (worker + sync fallback share this) ----------
   async function gradeAttempt(attemptId: string, fallback?: { answers: number[]; answerMs: number[]; idem?: string; hash?: Buffer }) {
@@ -315,6 +327,8 @@ export function createAssessment(deps: { db: Db; kv: KV; bus: Bus; verify: Verif
       throw err;
     }
     if (out.replay) return reply.status(200).send(await loadPaper(out.attemptId, me.userId));
+    // Redis being down must not stop an exam: then the tutor simply stays available
+    if (out.ranked) await examStarted(kv, me.userId, out.attemptId, out.deadline!).catch(() => {});
     return reply.status(201).send({ attemptId: out.attemptId, examId: resolvedExamId, status: 'in_progress', isRanked: out.ranked, deadlineAt: out.deadline,
       items: learnerItems(items), saved: null });
   });
@@ -445,6 +459,7 @@ export function createAssessment(deps: { db: Db; kv: KV; bus: Bus; verify: Verif
         if (prev.hash !== hash.toString('base64')) throw conflict('payload_mismatch', 'this key was used with different answers');
       }
       await kv.durable();
+      await examHandedIn(kv, me.userId, id).catch(() => {});
       return reply.status(202).send({ attemptId: id, status: 'grading' });
     } catch (err) {
       if (err instanceof AppError) throw err;
@@ -694,6 +709,6 @@ export function createAssessment(deps: { db: Db; kv: KV; bus: Bus; verify: Verif
     return reply.status(204).send();
   });
 
-  return { app, papers, workOnce, sweepOnce, gradeAttempt, onEvent, recover: () => kv.recover(GRADE_QUEUE) };
+  return { app, papers, sendMaps: start.sendMaps, workOnce, sweepOnce, gradeAttempt, onEvent, recover: () => kv.recover(GRADE_QUEUE) };
 }
 

@@ -31,7 +31,8 @@ export const AttemptGraded = z.object({
   attemptId: z.string().uuid(), examId: z.string().uuid(), userId: z.string().uuid(), isRanked: z.boolean(),
   score: z.number(), correct: z.number().int(), wrong: z.number().int(), skipped: z.number().int(),
   gradedAt: z.string(), durationMs: z.number().int(),
-  items: z.array(z.object({ questionId: z.string().uuid(), version: z.number().int(), topicId: z.number().int(), chosen: z.number().int(), correctOption: z.number().int(), ms: z.number().int() })),
+  items: z.array(z.object({ questionId: z.string().uuid(), version: z.number().int(), topicId: z.number().int(), chosen: z.number().int(), correctOption: z.number().int(), ms: z.number().int(),
+    difficulty: z.enum(['easy', 'medium', 'hard']).optional() })),
 });
 
 /** content → assessment, battle: a new approved version becomes the current one. */
@@ -64,6 +65,19 @@ export const PracticeGraded = z.object({
   items: AttemptGraded.shape.items,
 });
 
+/** assessment → progress: a finished starting test. It builds the learner's plan for this exam. */
+export const StartTestGraded = z.object({
+  testId: z.string().uuid(), userId: z.string().uuid(), blueprintCode: z.string(),
+  correct: z.number().int(), wrong: z.number().int(), skipped: z.number().int(), gradedAt: z.string(), durationMs: z.number().int(),
+  items: AttemptGraded.shape.items,
+});
+/** assessment → progress: how the marks of an exam are spread over its topics. Sent when that changes; the highest revision counts. */
+export const ExamMapChanged = z.object({
+  blueprintCode: z.string(), revision: z.number().int(), name: z.string(), institutionCode: z.string().nullable(), isActive: z.boolean(),
+  sections: z.array(z.object({ subjectCode: z.string(), count: z.number().int() })),
+  topics: z.array(z.object({ topicId: z.number().int(), subjectCode: z.string(), marks: z.number(), from: z.enum(['past_papers', 'even']) })),
+});
+
 export const UserRegistered = z.object({ userId: z.string().uuid(), displayName: z.string(), isGuest: z.boolean().default(false) });
 export const UserDeleted = z.object({ userId: z.string().uuid() });
 
@@ -73,6 +87,7 @@ export const Topics = {
   questionApproved: 'question.approved', questionWithdrawn: 'question.withdrawn', practiceGraded: 'practice.graded',
   blueprintPublished: 'blueprint.published', profileChanged: 'user.profile_changed', cardChanged: 'user.card_changed', staffAudited: 'staff.audited',
   consentChanged: 'user.consent_changed', catalogChanged: 'catalog.changed',
+  startTestGraded: 'start_test.graded', examMapChanged: 'exam_map.changed',
 } as const;
 /** Any service → identity.audit_log: one place to see every staff action. */
 export const StaffAudited = z.object({ actorId: z.string().uuid(), action: z.string().max(80), targetType: z.string().max(40),

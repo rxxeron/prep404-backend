@@ -197,13 +197,13 @@ export function practice(app: FastifyInstance, deps: { db: Db; now: () => Date; 
       if (s.status === 'graded') return s;                                     // resubmit returns the stored result
       if (a.answers.length !== s.item_count || a.answerMs.length !== s.item_count)
         throw new AppError(400, 'invalid_answers', `expected ${s.item_count} answers`);
-      const { rows: its } = await q.query<any>(`SELECT v.question_id, v.version, v.topic_id, v.correct_option, i.chosen, i.answer_ms FROM practice_items i
+      const { rows: its } = await q.query<any>(`SELECT v.question_id, v.version, v.topic_id, v.correct_option, v.difficulty, i.chosen, i.answer_ms FROM practice_items i
         JOIN question_versions v ON v.question_id = i.question_id AND v.version = i.version WHERE i.session_id = $1 ORDER BY i.position`, [id]);
       // answers already checked one at a time are final: the learner saw the key, so they can't be changed now
       a.answers = a.answers.map((x, i) => its[i].chosen ?? x);
       a.answerMs = a.answerMs.map((x, i) => its[i].answer_ms ?? x);
       const key = { examId: id, version: 1, marksPerCorrect: 1, negativeMark: 0,
-        items: its.map((r) => ({ questionId: r.question_id, version: r.version, topicId: r.topic_id, correctOption: r.correct_option })) };
+        items: its.map((r) => ({ questionId: r.question_id, version: r.version, topicId: r.topic_id, correctOption: r.correct_option, difficulty: r.difficulty })) };
       const g = grade(key, a.answers, a.answerMs); const at = now();
       const { rows: [u] } = await q.query<any>(`UPDATE practice_sessions SET status = 'graded', answers = $2, answer_ms = $3, correct_count = $4,
         wrong_count = $5, skipped_count = $6, graded_at = $7 WHERE id = $1 RETURNING *`, [id, a.answers, a.answerMs, g.correct, g.wrong, g.skipped, at]);
