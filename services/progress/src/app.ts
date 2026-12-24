@@ -6,7 +6,7 @@ import { buildApp, user, requirePermission, notFound, AppError, type Verifier } 
 import { settingsStore, CONFIG_TOPIC } from '../../../packages/platform/src/settings.ts';
 import { newCard, review as fsrsReview, preview as fsrsPreview, Ratings, type Card } from './fsrs.ts';
 import { buildPlan, reasonFor, type ExamMap, type FirstAnswer, type Move } from './plan.ts';
-import { isRight } from '../../../packages/platform/src/mastery.ts';
+import { evidence, isRight, targetOf } from '../../../packages/platform/src/mastery.ts';
 import { AttemptGraded, PracticeGraded, StartTestGraded, ExamMapChanged, UserRegistered, UserDeleted, ConsentChanged, Topics, BattleFinished, BattleTopics } from '../../../packages/platform/src/contracts.ts';
 
 const DHAKA_OFFSET_MS = 6 * 3_600_000;                       // Asia/Dhaka has no DST
@@ -405,6 +405,21 @@ export function createProgress(deps: { db: Db; bus: Bus; verify: Verifier; now?:
     return { plan: { blueprintCode: map.blueprintCode, name: map.name, institutionCode: map.institutionCode, testId: p.test_id, target, subjects,
       milestones: milestones.slice(0, s.milestones).map(({ subjectShare, ...m }, i) => ({ place: i + 1, ...m, movedFrom: moves[m.topicId]?.from ?? null, reason: reasonFor({ subjectShare, ...m }, i + 1, target, s, moves[m.topicId]) })),
       later: Math.max(0, milestones.length - s.milestones), createdAt: p.created_at, updatedAt: p.updated_at } };
+  });
+
+  /** For staff only, before learners see any of it: what a learner has proven per topic, beside today's running average. Each look is
+   *  in the audit log. */
+  app.get('/api/v2/management/evidence/:userId', async (req) => {
+    const staff = requirePermission(req, ['learners', 'stats'], 'content_lead', 'admin', 'analyst'); const { userId } = z.object({ userId: z.string().uuid() }).parse(req.params);
+    const s = await cfg.get('learning.plan'); const at = now(); const answers = await answersOf(db, userId);
+    const { rows: [plan] } = await db.query<any>(`SELECT blueprint_code FROM plans WHERE user_id = $1`, [userId]); const target = plan ? targetOf(plan.blueprint_code, s) : s.target;
+    const { rows: old } = await db.query<any>(`SELECT topic_id, seen, correct, ewma FROM topic_mastery WHERE user_id = $1`, [userId]);
+    await db.tx((q) => audit(q, 'progress', staff.userId, 'learner.evidence_view', 'user', userId));
+    const topics = [...new Set([...answers.map((a) => a.topicId), ...old.map((o) => o.topic_id as number)])].sort((a, b) => a - b).map((topicId) => {
+      const e = evidence(answers.filter((a) => a.topicId === topicId), at, target, s); const o = old.find((x) => x.topic_id === topicId);
+      return { topicId, ...e, share: Math.round(e.share * 100) / 100, today: o ? { seen: o.seen, correct: o.correct, average: Math.round(o.ewma * 100) / 100 } : null };
+    });
+    return { userId, exam: plan?.blueprint_code ?? null, target, confidence: s.confidence, provenTopics: topics.filter((t) => t.proven).length, topics };
   });
 
   /** Everything the Today screen needs in one call: the goal so far, streak, reviews due, and one next step. */
