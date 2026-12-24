@@ -128,7 +128,7 @@ test('assessment: autosave → accept-then-grade submit → worker grades exactl
   const changed = await call(assessment.app, 'POST', `/api/v2/attempts/${aliceAttempt}/submit`, aliceTok, { ...set, answers: [1, 2, 3, 4] }, { 'idempotency-key': 'submit-alice' });
   assert.equal(changed.body.error, 'payload_mismatch');
   // the cached board shows the real score (the sort key's tie-break is not part of it)
-  const lb = await call(assessment.app, 'GET', `/api/v2/exams/${examId}/leaderboard`);
+  const lb = await call(assessment.app, 'GET', `/api/v2/exams/${examId}/leaderboard`, aliceTok);
   assert.deepEqual([lb.body.source, lb.body.entries[0].score], ['cache', 1.75]);
 });
 
@@ -154,7 +154,7 @@ test('redis down: autosave falls back to Postgres and submit grades synchronousl
     assert.equal((await call(assessment.app, 'PUT', `/api/v2/attempts/${a.body.attemptId}/answers`, bobTok, set)).status, 204);
     const s = await call(assessment.app, 'POST', `/api/v2/attempts/${a.body.attemptId}/submit`, bobTok, set, { 'idempotency-key': 'submit-bob' });
     assert.equal(s.status, 200); assert.equal(s.body.score, 4);
-    const lb = await call(assessment.app, 'GET', `/api/v2/exams/${examId}/leaderboard`);
+    const lb = await call(assessment.app, 'GET', `/api/v2/exams/${examId}/leaderboard`, aliceTok);
     assert.equal(lb.body.source, 'db'); assert.equal(lb.body.entries[0].userId, bob);
   } finally { kv.down = false; }
 });
