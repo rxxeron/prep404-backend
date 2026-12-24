@@ -39,8 +39,8 @@ jobs:
             --add-host ai:127.0.0.1 \
             --add-host billing:127.0.0.1 \
             --add-host community:127.0.0.1 \
-            -v "$PWD/deploy/gateway.nginx.conf:/etc/nginx/nginx.conf:ro" \
-            nginx:1.30-alpine nginx -t
+            -v "$PWD/deploy:/etc/prep404:ro" \
+            nginx:1.30-alpine nginx -c /etc/prep404/gateway.nginx.conf -t
 
   deploy-lightsail:
     name: Deploy core-v2 to AWS Lightsail
