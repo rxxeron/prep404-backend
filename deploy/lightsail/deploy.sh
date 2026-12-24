@@ -25,6 +25,10 @@ $C up -d --no-deps battle          # live duels are in its memory, so there is o
 $C up -d --remove-orphans          # whatever is new
 reload_gateway
 reload_caddy
+quiet_values
+restart_if_changed grafana deploy/observability/grafana
+restart_if_changed loki deploy/observability/loki.yml
+restart_if_changed logs deploy/observability/logs
 $C ps
 echo "== memory"; free -m; docker stats --no-stream --format '{{.Name}} {{.MemUsage}}' | sort
 # Nightly backup and the 5-minute server check. A backup line someone added to root's own crontab is left in charge.

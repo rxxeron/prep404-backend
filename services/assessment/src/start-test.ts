@@ -12,6 +12,8 @@ import type { settingsStore } from '../../../packages/platform/src/settings.ts';
 import { isRight, levelOf, subjectEstimate, targetOf, type Difficulty } from '../../../packages/platform/src/mastery.ts';
 import { LEVELS, nextAsk, settingsFor, shareOut, type Part, type StartSettings } from './start-rules.ts';
 import { NOT_RESERVED } from './practice.ts';
+import { NOT_HELD } from './pools.ts';
+import { familiesFor, seenFamilies } from './seen.ts';
 
 interface Pooled { id: string; version: number; topicId: number; level: number; trust: number; english: boolean }
 type Section = { subjectCode: string; count: number };
@@ -32,7 +34,7 @@ export function startTest(app: FastifyInstance, deps: { db: Db; now: () => Date;
     // no passage: the text it belongs to is not part of the question; topic_sure: a level per topic needs a topic somebody knows
     const items = q.query<any>(`SELECT v.question_id, v.version, v.topic_id, coalesce(l.level, v.difficulty::text) difficulty, v.trust, (v.stem || v.options::text) !~ '[ঀ-৿]' english
       FROM question_versions v LEFT JOIN question_levels l ON l.question_id = v.question_id
-      WHERE v.subject_code = $1 AND v.is_current AND v.topic_sure AND v.trust > 0 AND v.passage_id IS NULL`, [subjectCode])
+      WHERE v.subject_code = $1 AND v.is_current AND v.topic_sure AND v.trust > 0 AND v.passage_id IS NULL AND ${NOT_HELD.replaceAll('b.question_id', 'v.question_id')}`, [subjectCode])
       .then(({ rows }) => rows.map((r) => ({ id: r.question_id, version: r.version, topicId: r.topic_id, level: LEVELS.indexOf(r.difficulty), trust: r.trust, english: r.english })));
     pools.set(subjectCode, { at: now().getTime(), items }); items.catch(() => pools.delete(subjectCode));
     return items;
@@ -91,17 +93,16 @@ export function startTest(app: FastifyInstance, deps: { db: Db; now: () => Date;
     const perTopic = new Map<number, number>(); for (const p of all) perTopic.set(p.topicId, (perTopic.get(p.topicId) ?? 0) + 1);
     const luck = (p: Pooled) => -Math.log(1 - random()) / ((marks.get(p.topicId) ?? 0.1) / perTopic.get(p.topicId)!);
     const ordered = all.map((p) => ({ p, luck: luck(p) })).sort((x, y) => x.p.off - y.p.off || y.p.trust - x.p.trust || x.p.again - y.p.again || x.luck - y.luck);
+    const seen = await seenFamilies(q, userId);
     for (let i = 0; i < ordered.length; i += 40) {
       const some = ordered.slice(i, i + 40).map((o) => o.p);
       const { rows } = await q.query<{ question_id: string }>(`SELECT b.question_id FROM unnest($2::uuid[], $3::int[]) b(question_id, version)
         JOIN question_versions v ON v.question_id = b.question_id AND v.version = b.version AND v.is_current
         WHERE ${NOT_RESERVED}
-          AND NOT EXISTS (SELECT 1 FROM practice_items i JOIN practice_sessions s ON s.id = i.session_id WHERE s.user_id = $4 AND i.question_id = b.question_id)
-          AND NOT EXISTS (SELECT 1 FROM start_test_items i JOIN start_tests t ON t.id = i.test_id WHERE t.user_id = $4 AND i.question_id = b.question_id)
-          AND NOT EXISTS (SELECT 1 FROM attempt_papers ap JOIN attempts a ON a.id = ap.attempt_id AND a.started_at = ap.started_at WHERE a.user_id = $4 AND ap.question_id = b.question_id)
-          AND NOT EXISTS (SELECT 1 FROM attempts a JOIN exam_items ei ON ei.exam_id = a.exam_id AND ei.exam_version = a.exam_version WHERE a.user_id = $4 AND ei.question_id = b.question_id)`,
-        [now(), some.map((p) => p.id), some.map((p) => p.version), userId]);
-      const free = new Set(rows.map((r) => r.question_id)); const found = some.find((p) => free.has(p.id)); if (found) return found;
+`,
+        [now(), some.map((p) => p.id), some.map((p) => p.version)]);
+      const family = await familiesFor(q, some.map((p) => p.id));
+      const free = new Set(rows.map((r) => r.question_id)); const found = some.find((p) => free.has(p.id) && !seen.has(family.get(p.id)!)); if (found) return found;
     }
     return null;
   }
@@ -163,7 +164,7 @@ export function startTest(app: FastifyInstance, deps: { db: Db; now: () => Date;
     const wrong = answers.filter((a) => a.chosen !== 0 && a.chosen !== a.correct_option).length, skipped = answers.filter((a) => a.chosen === 0).length;
     await emit(q, Topics.startTestGraded, t.id, StartTestGraded.parse({ testId: t.id, userId: t.user_id, blueprintCode: t.blueprint_code, correct: answers.length - wrong - skipped, wrong, skipped,
       gradedAt: at.toISOString(), durationMs: answers.reduce((n, a) => n + a.answer_ms, 0),
-      items: answers.map((a) => ({ questionId: a.question_id, version: a.version, topicId: a.topic_id, chosen: a.chosen, correctOption: a.correct_option, ms: a.answer_ms, difficulty: a.difficulty })) }));
+      items: answers.map((a) => ({ questionId: a.question_id, version: a.version, topicId: a.topic_id, chosen: a.chosen, correctOption: a.correct_option, ms: a.answer_ms, difficulty: a.difficulty, fresh: true })) }));
     return done;
   }
 

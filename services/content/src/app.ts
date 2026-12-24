@@ -1,6 +1,7 @@
 // content service: catalog, question bank with immutable approved versions, blueprints and exam authoring (staff).
 // Approving a question writes question_versions (never changed again); publishing an exam pins each item's version.
 import { z } from 'zod';
+import { milestoneMaps } from './milestones.ts';
 import { createHash } from 'node:crypto';
 import type { Db, Queryable } from '../../../packages/platform/src/db.ts';
 import { emit, audit } from '../../../packages/platform/src/events.ts';
@@ -147,7 +148,9 @@ export function createContent(deps: { db: Db; verify: Verifier; now?: () => Date
     return reply.header('cache-control', 'public, max-age=300').send({ subject, chapters: rows });
   });
 
+  /** The source books behind the bank, with publishers and folders: for content staff only. */
   app.get('/api/v2/books', async (req, reply) => {
+    requirePermission(req, 'questions', ...CONTENT_ROLES);
     const q = z.object({
       subject: z.string().max(40).optional(),
       track: z.string().max(40).optional(),
@@ -162,7 +165,7 @@ export function createContent(deps: { db: Db; verify: Verifier; now?: () => Date
       WHERE ($1::text IS NULL OR s.code = $1) AND ($2::text IS NULL OR b.exam_track = $2)
       ORDER BY question_count DESC, b.title LIMIT $3 OFFSET $4`,
       [q.subject ?? null, q.track ?? null, q.limit, q.offset]);
-    return reply.header('cache-control', 'public, max-age=300').send({ books: rows });
+    return reply.header('cache-control', 'private, max-age=300').send({ books: rows });
   });
 
   // ---------- question review queue, detail and edit (staff) ----------
@@ -243,16 +246,17 @@ export function createContent(deps: { db: Db; verify: Verifier; now?: () => Date
       count: z.number().int().min(0).max(300).optional(),
       marks: z.number().min(0).max(500).optional(),
     })).max(12).default([]),
-    sections: z.array(z.object({ subjectCode: z.string().min(1).max(40), count: z.number().int().min(1).max(100) })).min(1).max(12)
+    sections: z.array(z.object({ subjectCode: z.string().min(1).max(40), count: z.number().int().min(1).max(100),
+      marks: z.number().positive().max(1_000).nullish() })).min(1).max(12)                      // marks: for the whole section
       .refine((xs) => new Set(xs.map((x) => x.subjectCode)).size === xs.length, 'each subject once')
       .refine((xs) => xs.reduce((n, x) => n + x.count, 0) <= MAX_PAPER, `a paper has at most ${MAX_PAPER} questions`),
     isActive: z.boolean().default(true),
   });
   const BLUEPRINT_SELECT = `SELECT b.code, b.name, b.description, b.semester, b.requirements, b.question_types, b.unit_id, b.is_active, b.version, b.updated_by, b.updated_at, i.code institution_code, u.code unit_code,
-      (SELECT json_agg(json_build_object('subjectCode', s.code, 'count', x.count) ORDER BY x.position) FROM blueprint_sections x JOIN subjects s ON s.id = x.subject_id
+      (SELECT json_agg(json_build_object('subjectCode', s.code, 'count', x.count, 'marks', x.marks) ORDER BY x.position) FROM blueprint_sections x JOIN subjects s ON s.id = x.subject_id
         WHERE x.blueprint_code = b.code) sections
     FROM blueprints b LEFT JOIN admission_units u ON u.id = b.unit_id LEFT JOIN institutions i ON i.id = u.institution_id`;
-  const parseSections = (v: any) => (typeof v === 'string' ? JSON.parse(v) : v ?? []) as { subjectCode: string; count: number }[];
+  const parseSections = (v: any) => (typeof v === 'string' ? JSON.parse(v) : v ?? []) as { subjectCode: string; count: number; marks: number | null }[];
 
   app.get('/api/v2/management/blueprints', async (req) => {
     requirePermission(req, ['blueprints', 'exams', 'stats'], ...CONTENT_ROLES, 'admin');
@@ -287,7 +291,8 @@ export function createContent(deps: { db: Db; verify: Verifier; now?: () => Date
         [code, b.name, b.description ?? null, b.semester ?? null, JSON.stringify(b.requirements), JSON.stringify(b.questionTypes), unitId, b.isActive, me.userId]);
       await t.query(`DELETE FROM blueprint_sections WHERE blueprint_code = $1`, [code]);
       for (const [i, x] of b.sections.entries())
-        await t.query(`INSERT INTO blueprint_sections VALUES ($1, $2, $3, $4)`, [code, i + 1, known.find((k) => k.code === x.subjectCode)!.id, x.count]);
+        await t.query(`INSERT INTO blueprint_sections (blueprint_code, position, subject_id, count, marks) VALUES ($1, $2, $3, $4, $5)`,
+          [code, i + 1, known.find((k) => k.code === x.subjectCode)!.id, x.count, x.marks ?? null]);
       const { rows: [bp] } = await t.query<any>(`${BLUEPRINT_SELECT} WHERE b.code = $1`, [code]);
       await emit(t, Topics.blueprintPublished, keyUuid(`blueprint:${code}`), BlueprintPublished.parse({ code, version: bp.version, name: bp.name, unitId: bp.unit_id,
         institutionCode: bp.institution_code, unitCode: bp.unit_code, sections: parseSections(bp.sections), isActive: bp.is_active }));
@@ -504,5 +509,6 @@ export function createContent(deps: { db: Db; verify: Verifier; now?: () => Date
   const nowFn = deps.now ?? (() => new Date());
   const sched = schedules(app, { db, publish: publishExam, now: nowFn });
   questionSets(app, { db, now: nowFn });
+  milestoneMaps(app, { db, uuid: keyUuid });
   return { app, generateSchedules: sched.generateAll };
 }

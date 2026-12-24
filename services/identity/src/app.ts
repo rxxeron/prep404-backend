@@ -11,6 +11,8 @@ import { SettingDefs, isSettingKey, ConfigChanged, CONFIG_TOPIC } from '../../..
 import { profileDetails, emitCard } from './details.ts';
 import type { KV } from '../../../packages/platform/src/kv.ts';
 import { piiFromEnv, type Pii } from '../../../packages/platform/src/pii.ts';
+import type { LogStore } from '../../../packages/platform/src/logs.ts';
+import { logsApi } from './logs-api.ts';
 
 const CurriculumEnum = z.enum(['nctb_bangla', 'nctb_english_version', 'cambridge', 'edexcel', 'ib', 'other']);
 const ProfileIn = z.object({
@@ -184,6 +186,16 @@ export const supabaseStaffClaim = (url: string, serviceKey: string, fetchImpl: t
     body: JSON.stringify({ app_metadata: { prep404_staff_role: role, prep404_staff_version: version } }), signal: AbortSignal.timeout(8000), redirect: 'error' });
   if (!r.ok) throw new Error(`supabase staff claim update failed: ${r.status}`);
 };
+/** Removes the sign-in itself. Already gone counts as done. When other rows still point at the user the provider refuses a
+ *  real delete, so it is asked for a soft one, which frees the email and the Google identity all the same. */
+export const supabaseDeleteUser = (url: string, serviceKey: string, fetchImpl: typeof fetch = fetch) => async (userId: string) => {
+  const remove = (soft: boolean) => fetchImpl(`${url.replace(/\/+$/, '')}/auth/v1/admin/users/${encodeURIComponent(userId)}`, {
+    method: 'DELETE', headers: supabaseAdminHeaders(serviceKey, true), body: JSON.stringify({ should_soft_delete: soft }),
+    signal: AbortSignal.timeout(8000), redirect: 'error' });
+  let r = await remove(false);
+  if (r.status >= 500) r = await remove(true);
+  if (!r.ok && r.status !== 404) throw new Error(`supabase user deletion failed: ${r.status}`);
+};
 export const supabaseVerifyEmail = (url: string, serviceKey: string, fetchImpl: typeof fetch = fetch) => async (userId: string, email: string): Promise<boolean> => {
   const r = await fetchImpl(`${url.replace(/\/+$/, '')}/auth/v1/admin/users/${encodeURIComponent(userId)}`, {
     headers: supabaseAdminHeaders(serviceKey), signal: AbortSignal.timeout(8000), redirect: 'error' });
@@ -233,6 +245,8 @@ export function createIdentity(deps: { db: Db; verify: Verifier; bus?: Bus; anon
   invite?: (email: string, redirectTo: string) => Promise<InviteResult>; serviceUrls?: Record<string, string>; fetchImpl?: typeof fetch; pii?: Pii;
   /** Writes the staff role into the user's Supabase app_metadata, so it is in their next token. */
   setStaffClaim?: (userId: string, role: string | null, version: number) => Promise<void>;
+  /** Removes a deleted learner's sign-in, so the same email or Google account can start again. */
+  deleteAuthUser?: (userId: string) => Promise<void>;
   /** Public address of the API, for picture links. */
   publicBase?: string;
   /** Confirms the user's auth-provider email is verified before granting a staff role by email. */
@@ -240,7 +254,9 @@ export function createIdentity(deps: { db: Db; verify: Verifier; bus?: Bus; anon
   /** Redis: `staff:<userId>` is what every service checks a staff token against (see staffChecked). */
   kv?: Pick<KV, 'set'> & Partial<Pick<KV, 'get'>>;
   /** Database portal (`db.prep404.app`) Google OAuth + Admin RBAC forward-auth gate. */
-  dbPortal?: { supabaseUrl: string; domain: string; viewerUser: string; viewerPass: string; cookieSecret: string } }) {
+  dbPortal?: { supabaseUrl: string; domain: string; viewerUser: string; viewerPass: string; cookieSecret: string };
+  /** Where the log of everything can be read. Without it the log page says it is not set up. */
+  logs?: LogStore }) {
   const { db } = deps;
   /** Publish the current staff state for revocation checks. Ignore older versions if a newer token_version is already in Redis. */
   const publishStaff = async (userId: string, v: number, active: boolean, permissions?: StaffPermission[] | null, access?: PortalAccess | null) => {
@@ -443,9 +459,24 @@ export function createIdentity(deps: { db: Db; verify: Verifier; bus?: Bus; anon
     });
   });
 
+  /** Removes the sign-ins of deleted accounts. Failed ones stay on the list for the next run. An active staff member's
+   *  sign-in also opens the portals, so it is left alone. */
+  let removing: Promise<void> | null = null;
+  const removeSignIns = () => removing ??= (async () => {
+    if (!deps.deleteAuthUser) return;
+    const { rows } = await db.query<{ id: string }>(`SELECT u.id FROM users u WHERE u.status = 'deleted' AND u.auth_removed_at IS NULL
+      AND NOT EXISTS (SELECT 1 FROM staff_members s WHERE s.user_id = u.id AND s.is_active) ORDER BY u.deleted_at LIMIT 100`);
+    for (const { id } of rows) {
+      try { await deps.deleteAuthUser(id); await db.query(`UPDATE users SET auth_removed_at = now() WHERE id = $1`, [id]); }
+      catch (err) { app.log.error({ err, userId: id }, 'sign-in of a deleted account not removed yet'); }
+    }
+  })().finally(() => { removing = null; });
+
   app.delete('/api/v2/me', async (req, reply) => {
     const me = user(req);
     await db.tx(async (q) => {
+      const { rows: [works] } = await q.query(`SELECT 1 FROM staff_members WHERE user_id = $1 AND is_active`, [me.userId]);
+      if (works) throw conflict('staff_account', 'this account also opens a staff portal; ask an admin to remove that access first');
       // The user row stays (consents, support history and the audit trail point at it); personal data goes.
       const { rows } = await q.query(`UPDATE users SET status = 'deleted', deleted_at = now(), email_enc = NULL, email_lookup = NULL, phone_enc = NULL, phone_lookup = NULL, phone_last4 = NULL WHERE id = $1 AND status <> 'deleted' RETURNING id`, [me.userId]);
       if (!rows.length) throw notFound('account');
@@ -456,6 +487,7 @@ export function createIdentity(deps: { db: Db; verify: Verifier; bus?: Bus; anon
       await q.query(`UPDATE support_notes n SET body = '[deleted]' FROM support_requests r WHERE r.id = n.request_id AND r.user_id = $1 AND NOT n.from_staff`, [me.userId]);
       await emit(q, Topics.userDeleted, me.userId, { userId: me.userId });
     });
+    void removeSignIns().catch((err) => app.log.error({ err }, 'sign-in removal failed'));
     return reply.status(202).send({ status: 'deletion_scheduled' });
   });
 
@@ -1353,5 +1385,6 @@ export function createIdentity(deps: { db: Db; verify: Verifier; bus?: Bus; anon
     return reply.status(401).send({ error: 'unauthenticated', message: 'Sign in at admin.prep404.app to view Grafana' });
   });
 
-  return { app, onEvent, syncStaffState };
+  logsApi(app, { db, now: () => new Date(), logs: deps.logs });
+  return { app, onEvent, syncStaffState, removeSignIns };
 }

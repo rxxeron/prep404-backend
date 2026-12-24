@@ -34,12 +34,14 @@ let modalMode: 'ok' | 'fail' | 'verify_fail' = 'ok';
 let fleetShouldFail = false;
 let lastSystem = '';
 let warmed = 0;
+let modalCalls = 0;
 let warmFails = false;
 
 const modalMock: Llm = async (_node, turns, _signal, ctx) => {
   if (modalMode === 'fail') throw new Error('modal 503');
   const lastUser = turns.at(-1)?.content ?? '';
   lastSystem = turns[0]!.content;
+  modalCalls += 1;
   return {
     text: `modal[${ctx?.persona}]: ${lastUser}`,
     model: 'prep404-gemma4-e4b',
@@ -271,4 +273,26 @@ test('mentor chat: the model sees only what the mentor shares; learners\' limits
   down = true;
   assert.equal((await post('/api/v2/ai/mentor-chat', tok, ask)).status, 503);
   assert.equal(await used(), 1, 'a failed answer is not charged');
+});
+
+test('ai hints: a good hint is given to the next learner without the model; anything else is asked again', async () => {
+  const ask = async (tok: string, body: string, persona = 'tutor') => {
+    const { conversationId: id } = (await call('POST', '/api/v2/ai/conversations', tok, { persona })).body;
+    const before = modalCalls; const r = await call('POST', `/api/v2/ai/conversations/${id}/messages`, tok, { body });
+    return { id, r, asked: modalCalls - before };
+  };
+  const button = (q: string) => `Give exactly 3 short, progressive Socratic hints for this HSC/admission question.\nHINT 1: (a)\nHINT 2: (b)\nHINT 3: (c)\n\nQuestion:\n${q}`;
+  const [a, b] = await Promise.all([token(randomUUID()), token(randomUUID())]);
+  modalMode = 'verify_fail';
+  assert.equal((await ask(a, button('Speed after 7 s?'))).asked, 1);
+  modalMode = 'ok';
+  const first = await ask(a, button('Speed after 7 s?')); assert.equal(first.asked, 1, 'a reply that failed its check is not kept');
+  const second = await ask(b, button('Speed after 7 s?')); assert.equal(second.asked, 0);
+  assert.equal(second.r.status, 200); assert.equal(second.r.body.reply, first.r.body.reply);
+  assert.equal(second.r.body.remainingToday, 9, 'it counts like any other hint');
+  const seen = await call('GET', `/api/v2/ai/conversations/${second.id}`, b);
+  assert.deepEqual(seen.body.messages.map((m: any) => m.role), ['user', 'assistant']);
+  assert.equal((await ask(b, button('Speed after 8 s?'))).asked, 1, 'another question');
+  assert.equal((await ask(b, button('Speed after 7 s?'), 'bhaiya_mentor')).asked, 1, 'another voice');
+  await ask(a, 'My name is Rahim, explain Newton'); assert.equal((await ask(b, 'My name is Rahim, explain Newton')).asked, 1, 'typed messages are never shared');
 });
