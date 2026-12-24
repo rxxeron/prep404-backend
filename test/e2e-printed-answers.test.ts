@@ -1,4 +1,4 @@
-// Migration 0057: the answer a book printed beside a question leaves the text, and one that contradicts the marked answer goes to a teacher.
+// Migration 0058: the answer a book printed beside a question leaves the text, and one that contradicts the marked answer goes to a teacher.
 import { test, before } from 'node:test';
 import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
@@ -33,7 +33,7 @@ const BANK: [stem: string, options: string[], key: number][] = [
 ];
 before(async () => {
   lite = new PGlite({ extensions: { btree_gist } });
-  for (const f of readdirSync(dir).sort()) if (f < '0057') await lite.exec(readFileSync(new URL(f, dir), 'utf8'));
+  for (const f of readdirSync(dir).sort()) if (f < '0058') await lite.exec(readFileSync(new URL(f, dir), 'utf8'));
   for (const s of ['content', 'assessment']) dbs[s] = pgliteDb(lite, s);
   createAssessment({ db: dbs.assessment, kv: memoryKv(), bus, verify: async () => { throw new Error('no requests in this test'); } });
   await lite.exec(`INSERT INTO content.subjects (code, name) VALUES ('biology', 'Biology'); INSERT INTO content.chapters (subject_id, code, name) VALUES (1, 'b', 'B'); INSERT INTO content.topics (chapter_id, code, name) VALUES (1, 'b1', 'B1');`);
@@ -48,7 +48,7 @@ before(async () => {
     INSERT INTO content.exam_sections (exam_id, position, title) VALUES ('${uid(50)}', 1, 'Biology');
     INSERT INTO content.exam_items (exam_id, position, section_pos, question_id, version) VALUES ('${uid(50)}', 1, 1, '${uid(4)}', 1);`);
   await pump();
-  await lite.exec(readFileSync(new URL('0057_printed_answers.sql', dir), 'utf8')); await pump();
+  await lite.exec(readFileSync(new URL('0058_printed_answers.sql', dir), 'utf8')); await pump();
 });
 
 test('where the book and the bank agree only the words go', async () => {
@@ -73,4 +73,13 @@ test('one line puts everything back', async () => {
   const back = Object.fromEntries((await rows(`SELECT * FROM content.question_cleanup_undo('printed-answers')`)).map((r) => [r.what, Number(r.n)])); await pump();
   assert.deepEqual([back['put back'], back['returned to learners']], [5, 5]);
   for (const n of [1, 2, 3, 8, 9]) { const q = await live(n); assert.deepEqual([q.status, q.stem, q.options], ['approved', BANK[n - 1]![0], BANK[n - 1]![1]]); assert.ok(await served(n)); }
+});
+
+test('a set of questions loaded later is cleaned the same way', async () => {
+  await lite.query(`INSERT INTO content.questions (id, stem, topic_id, content_hash, created_by, status) VALUES ($1, 'What is a cell? Ans: c', 1, decode($2, 'hex'), $1, 'in_review')`, [uid(20), print('What is a cell? Ans: c', ['w', 'x', 'y', 'z'])]);
+  for (const [k, body] of ['w', 'x', 'y', 'z'].entries()) await lite.query(`INSERT INTO content.question_options VALUES ($1, $2, $3, $4)`, [uid(20), k + 1, body, k === 2]);
+  await lite.exec(`UPDATE content.questions SET status = 'approved' WHERE id = '${uid(20)}'; SELECT content.question_cleanup_publish(ARRAY['${uid(20)}'::uuid])`);
+  const said = Object.fromEntries((await rows(`SELECT * FROM content.question_cleanup_printed('set-2-printed')`)).map((r) => [r.what, Number(r.n)])); await pump();
+  assert.deepEqual([said.clean, said.review, (await live(20)).stem, (await served(20)).stem], [3, 3, 'What is a cell?', 'What is a cell?'], 'and the ones put back by the undo above');
+  assert.deepEqual((await rows(`SELECT * FROM content.question_cleanup_printed('set-3-printed')`)).filter((r) => r.what === 'clean' || r.what === 'review'), [], 'nothing is left to do');
 });

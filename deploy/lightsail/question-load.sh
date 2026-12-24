@@ -32,6 +32,8 @@ SQL
   cat <<SQL
 \\.
 SELECT * FROM content.question_load_apply('$batch', $([[ "$keep" == yes ]] && echo true || echo false), $want);
+-- answers and explanations that the books printed inside the questions (migration 0058)
+SELECT * FROM content.question_cleanup_printed('$batch-printed');
 SET CONSTRAINTS ALL IMMEDIATE;
 SELECT status, count(*) FROM content.questions GROUP BY 1 ORDER BY 1;
 $end;
@@ -58,6 +60,6 @@ case "$mode" in
       load "$set" ROLLBACK NULL | sql
       echo "trial run of batch $batch: everything rolled back, nothing changed"
     fi ;;
-  undo) sql -1 -c "SELECT * FROM content.question_load_undo('$batch')" </dev/null ;;
+  undo) sql -1 -c "SELECT * FROM content.question_cleanup_undo('$batch-printed')" -c "SELECT * FROM content.question_load_undo('$batch')" </dev/null ;;
   *) echo "unknown mode $mode"; exit 1 ;;
 esac

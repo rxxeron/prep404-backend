@@ -1,10 +1,11 @@
--- The bank loaded on 21 December never went through the clean-up of migration 0027. About 3,000 of its questions print their own
--- answer ("7 [Ans: b]", "উত্তর: গ") or have the printed explanation behind an option, so a learner reads the answer before choosing.
--- And 268 of them print another answer than the one the bank marks as right.
+-- Many questions come from scanned books that print the answer beside the question: "7 [Ans: b]", "উত্তর: গ", or the explanation behind the
+-- last option. A learner reads it before choosing. Of the 168,622 questions of 21 December 2,725 are like this, and 299 of those print
+-- another answer than the one the bank marks as right.
 -- Where both agree the words go and the question stays with learners. Where they don't, a teacher decides: the question goes to the
 -- review list with a note that names both. Questions in an exam that is open or planned are skipped (0027), as is every question
--- that would become the copy of another. Nothing is deleted, and one line puts everything back:
+-- that would become the copy of another. Nothing is deleted, and one line puts a batch back:
 --   SELECT * FROM content.question_cleanup_undo('printed-answers');
+-- It is a function because every new set of questions needs it: deploy/lightsail/question-load.sh runs it after a load.
 SET search_path = content, public;
 SET LOCAL statement_timeout = '10min';
 
@@ -55,6 +56,9 @@ CREATE FUNCTION question_fingerprint(stem text, bodies text[]) RETURNS bytea LAN
   FROM unnest(stem || bodies) WITH ORDINALITY x(t, i)
 $$;
 
+CREATE FUNCTION question_cleanup_printed(b text) RETURNS TABLE (what text, n bigint) LANGUAGE plpgsql SET search_path = content, public AS $$
+#variable_conflict use_column
+BEGIN
 INSERT INTO question_cleanup (batch, question_id, action, reasons, note, base_version, content, content_hash)
 WITH suspect AS MATERIALIZED (
   SELECT q.id, q.version, q.stem, q.explanation, q.model_answer, array_agg(o.body ORDER BY o.position) bodies, array_agg(o.position ORDER BY o.position) places,
@@ -66,12 +70,12 @@ WITH suspect AS MATERIALIZED (
     OR q.stem ~* '(?<![A-Za-z])Ans(wers?)?[^A-Za-z]|উত্তর|###'
 ), read AS MATERIALIZED (
   SELECT s.*, without_printed_answer(s.stem, false) new_stem, printed_answers(s.stem || s.bodies) printed,
-    ARRAY(SELECT without_printed_answer(b.t, true) FROM unnest(s.bodies) WITH ORDINALITY b(t, i) ORDER BY b.i) new_bodies
+    ARRAY(SELECT without_printed_answer(y.t, true) FROM unnest(s.bodies) WITH ORDINALITY y(t, i) ORDER BY y.i) new_bodies
   FROM suspect s
 ), judged AS (
   SELECT r.*, question_fingerprint(r.new_stem, r.new_bodies) hash, r.new_stem <> r.stem OR r.new_bodies <> r.bodies changed,
     cardinality(r.printed) > 1 OR cardinality(r.printed) = 1 AND r.printed[1] <> r.marked AND r.printed[1] <= cardinality(r.bodies) other_answer,
-    (SELECT count(DISTINCT lower(btrim(b))) FROM unnest(r.new_bodies) b) < (SELECT count(DISTINCT lower(btrim(b))) FROM unnest(r.bodies) b) same_options,
+    (SELECT count(DISTINCT lower(btrim(y))) FROM unnest(r.new_bodies) y) < (SELECT count(DISTINCT lower(btrim(y))) FROM unnest(r.bodies) y) same_options,
     cardinality(printed_answers(r.new_stem || r.new_bodies)) > 0 still_told
   FROM read r
 ), planned AS (
@@ -80,7 +84,7 @@ WITH suspect AS MATERIALIZED (
     count(*) OVER (PARTITION BY j.hash) > 1 OR EXISTS (SELECT 1 FROM questions x WHERE x.content_hash = j.hash AND x.status <> 'retired' AND x.id <> j.id) taken
   FROM judged j WHERE j.changed OR j.other_answer
 )
-SELECT 'printed-answers', p.id, CASE WHEN p.doubtful THEN 'review' ELSE 'clean' END, ARRAY['answer_shown'],
+SELECT b, p.id, CASE WHEN p.doubtful THEN 'review' ELSE 'clean' END, ARRAY['answer_shown'],
   CASE WHEN p.other_answer THEN 'The book prints ' || (SELECT string_agg(substr('ABCDE', n, 1), ' and ' ORDER BY n) FROM unnest(p.printed) n) || ' as the answer, the bank marks '
       || coalesce(substr('ABCDEF', p.marked, 1), 'none') || '. Which one is right?'
     WHEN p.same_options THEN 'Without the printed explanation two options are the same.'
@@ -92,6 +96,9 @@ SELECT 'printed-answers', p.id, CASE WHEN p.doubtful THEN 'review' ELSE 'clean' 
   CASE WHEN p.changed AND NOT p.taken THEN p.hash END
 FROM planned p WHERE p.doubtful OR NOT p.taken;
 
-SELECT * FROM question_cleanup_apply('printed-answers');
+RETURN QUERY SELECT * FROM question_cleanup_apply(b);
+END $$;
 
-REVOKE ALL ON FUNCTION printed_answers(text[]), without_printed_answer(text, boolean), question_fingerprint(text, text[]) FROM PUBLIC;
+SELECT * FROM question_cleanup_printed('printed-answers');
+
+REVOKE ALL ON FUNCTION question_cleanup_printed(text), printed_answers(text[]), without_printed_answer(text, boolean), question_fingerprint(text, text[]) FROM PUBLIC;
