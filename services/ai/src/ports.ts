@@ -4,7 +4,7 @@ import type { HandoverDecision } from './telemetry.ts';
 
 export interface ChatTurn { role: 'system' | 'user' | 'assistant'; content: string }
 export interface LlmContext {
-  persona?: 'tutor' | 'bhaiya_mentor' | 'generate_variants';
+  persona?: 'tutor' | 'bhaiya_mentor' | 'generate_variants' | 'translate';
   socraticHintOnly?: boolean;
   turnCount?: number;
   subject?: string;
