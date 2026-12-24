@@ -13,8 +13,10 @@ STATE_FILE="${STATE_FILE:-/var/lib/prep404/watch-state}"
 mkdir -p "$(dirname "$STATE_FILE")"
 
 problems() {
-  local list
-  if list=$(docker compose -f docker-compose.yml -f docker-compose.prod.yml ps -a --format '{{.Service}} {{.State}} {{.Health}}' 2>/dev/null) && [[ -n "$list" ]]; then
+  local list files="-f docker-compose.yml -f docker-compose.prod.yml"
+  if [[ -f deploy/observability/docker-compose.observability.yml ]]; then files+=" -f deploy/observability/docker-compose.observability.yml"; fi   # the log store too
+  # shellcheck disable=SC2086
+  if list=$(docker compose $files ps -a --format '{{.Service}} {{.State}} {{.Health}}' 2>/dev/null) && [[ -n "$list" ]]; then
     # migrate runs once and stops, so it is meant to be "exited"
     awk '$1 != "migrate" && ($2 != "running" || $3 == "unhealthy") { print $1 " is " ($2 == "running" ? $3 : $2) }' <<<"$list"
   else

@@ -79,7 +79,8 @@ services:
     restart: unless-stopped
     ports: ["80:80", "443:443"]
     environment: { DOMAIN: "${DOMAIN}", DB_DOMAIN: "${DB_DOMAIN:?set DB_DOMAIN in .env, e.g. db.example.com}" }
-    volumes: ["./deploy/lightsail/Caddyfile:/etc/caddy/Caddyfile:ro", "caddydata:/data", "caddyconfig:/config"]
+    volumes: ["./deploy:/etc/prep404:ro", "caddydata:/data", "caddyconfig:/config"]
+    command: ["caddy", "run", "--config", "/etc/prep404/lightsail/Caddyfile", "--adapter", "caddyfile"]
     depends_on: [gateway, pgweb, identity]
     mem_limit: 64m
   identity:
@@ -94,6 +95,7 @@ services:
       DBVIEW_USER: ${DBVIEW_USER:-admin}
       DBVIEW_PASSWORD: ${DBVIEW_PASSWORD:-}
       DBVIEW_COOKIE_SECRET: ${DBVIEW_COOKIE_SECRET:-}
+      LOG_STORE_URL: http://loki:3100
   content:
     <<: *limits
     ports: !reset []

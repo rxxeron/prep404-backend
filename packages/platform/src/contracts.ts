@@ -62,7 +62,7 @@ export const CardChanged = z.object({ userId: z.string().uuid(), displayName: z.
 export const QuestionWithdrawn = z.object({ questionId: z.string().uuid(), version: z.number().int() });
 /** assessment → progress: an unranked practice session. Same item shape as attempt.graded. */
 export const PracticeGraded = z.object({
-  sessionId: z.string().uuid(), userId: z.string().uuid(), mode: z.enum(['topic', 'vault', 'mixed']),
+  sessionId: z.string().uuid(), userId: z.string().uuid(), mode: z.enum(['topic', 'vault', 'mixed', 'paper']),
   correct: z.number().int(), wrong: z.number().int(), skipped: z.number().int(), gradedAt: z.string(), durationMs: z.number().int(),
   items: AttemptGraded.shape.items,
 });
