@@ -51,7 +51,8 @@ reload_gateway() { $C exec -T gateway nginx -c /etc/prep404/gateway.nginx.conf -
 reload_caddy() { $C exec -T caddy caddy reload --config /etc/prep404/lightsail/Caddyfile --adapter caddyfile; }
 # Slow queries, waits for locks and errors of the database go to the log, without the values in them. No restart is needed for it.
 quiet_values() {
-  $C exec -T postgres psql -U postgres -q -v ON_ERROR_STOP=1 -c "ALTER SYSTEM SET log_min_duration_statement = 500" -c "ALTER SYSTEM SET log_parameter_max_length = 0" \
+  # the live database asks for its password also from inside its own container, where it is in the environment
+  $C exec -T postgres sh -c 'PGPASSWORD="$POSTGRES_PASSWORD" exec psql "$@"' sh -U postgres -q -v ON_ERROR_STOP=1 -c "ALTER SYSTEM SET log_min_duration_statement = 500" -c "ALTER SYSTEM SET log_parameter_max_length = 0" \
     -c "ALTER SYSTEM SET log_parameter_max_length_on_error = 0" -c "ALTER SYSTEM SET log_error_verbosity = terse" -c "ALTER SYSTEM SET log_lock_waits = on" -c "SELECT pg_reload_conf()" >/dev/null
 }
 # These read their settings only when they start, and `up` does not see that a mounted file has changed.
