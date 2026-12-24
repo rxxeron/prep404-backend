@@ -7,18 +7,12 @@ import { consumeOnce, audit, type Bus, type EventEnvelope } from '../../../packa
 import { buildApp, user, requirePermission, notFound, conflict, forbidden, AppError, type Verifier } from '../../../packages/platform/src/http.ts';
 import { AttemptGraded, PracticeGraded, UserRegistered, ProfileChanged, CardChanged, UserDeleted, BattleFinished, Topics, BattleTopics } from '../../../packages/platform/src/contracts.ts';
 import { settingsStore, CONFIG_TOPIC } from '../../../packages/platform/src/settings.ts';
+import { publicName } from '../../../packages/platform/src/names.ts';
 import { teaching, PortalsChanged } from './teaching.ts';
 
 export const MAX_CIRCLES = 3, PEER_WINDOW = 150, CHALLENGE_WINDOW_SEC = 85, MENTOR_OPEN_LIMIT = 3;
 export type LevelBand = 'foundation' | 'core' | 'advanced';
 export const levelBand = (rating: number): LevelBand => (rating < 1100 ? 'foundation' : rating < 1350 ? 'core' : 'advanced');
-/** "Nusrat Jahan" → "Nusrat J."; empty → "Learner". */
-export function publicName(full: string | null | undefined) {
-  const parts = (full ?? '').trim().split(/\s+/).filter(Boolean);
-  if (!parts.length) return 'Learner';
-  const first = parts[0].slice(0, 20);
-  return parts.length > 1 ? `${first} ${parts.at(-1)![0].toUpperCase()}.` : first;
-}
 /** Saturday 00:00 Asia/Dhaka of the week containing `d`, as a date string. */
 export function weekStartDhaka(d: Date) {
   const dhaka = new Date(d.getTime() + 6 * 3_600_000);

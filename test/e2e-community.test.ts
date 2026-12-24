@@ -10,7 +10,8 @@ import { SignJWT, jwtVerify } from 'jose';
 import { pgliteDb } from '../packages/platform/src/db.ts';
 import { memoryBus, relayOnce } from '../packages/platform/src/events.ts';
 import { toPrincipal, type Verifier } from '../packages/platform/src/http.ts';
-import { createCommunity, publicName, weekStartDhaka, levelBand } from '../services/community/src/app.ts';
+import { createCommunity, weekStartDhaka, levelBand } from '../services/community/src/app.ts';
+import { publicName } from '../packages/platform/src/names.ts';
 
 const secret = new TextEncoder().encode('test-secret-test-secret-test-secret!!');
 const verify: Verifier = async (t) => toPrincipal((await jwtVerify(t, secret, { audience: 'authenticated' })).payload);
