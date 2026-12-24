@@ -31,6 +31,10 @@ export const SettingDefs = {
   }).strict().refine((s) => s.minPerSubject <= s.maxPerSubject && s.easierTo < s.harderFrom, 'minPerSubject may not be above maxPerSubject, nor easierTo above harderFrom'),
   /** Questions held back for milestone checks: their share, the families a topic needs first, and how alike two copies are. */
   'learning.pools': z.object({ checkShare: Share, minFamilies: z.number().int().min(1).max(10_000), similarity: z.number().min(0.3).max(1) }).strict(),
+  /** Milestone checks and rechecks: sizes, pace, what passes, when a retake opens and when rechecks are due. */
+  'learning.checks': z.object({ perTopic: z.number().int().min(1).max(10), min: z.number().int().min(1).max(100), max: z.number().int().min(1).max(100), testOutPerTopic: z.number().int().min(1).max(10),
+    recheckMax: z.number().int().min(1).max(50), recoveryPerTopic: z.number().int().min(1).max(20), secondsPerQuestion: z.number().int().min(15).max(300), topicFloor: Share, slip: Share, tooFastShare: Share,
+    retakeHours: z.number().min(0).max(720), retakeAnswers: z.number().int().min(0).max(200), recheckDays: z.array(z.number().int().min(1).max(365)).max(10), minTrust: z.number().int().min(0).max(2), englishOnly: z.boolean() }).strict().refine((s) => s.min <= s.max, 'min may not be above max'),
   /** How answers become levels and the order of the plan. */
   'learning.plan': z.object({
     target: Share, targetPerBlueprint: z.record(Code, Share), close: Share, building: Share,

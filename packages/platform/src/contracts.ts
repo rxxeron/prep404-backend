@@ -80,6 +80,16 @@ export const ExamMapChanged = z.object({
   topics: z.array(z.object({ topicId: z.number().int(), subjectCode: z.string(), marks: z.number(), from: z.enum(['past_papers', 'even']) })),
 });
 
+/** The milestones of an exam: groups of topics, no topic twice. */
+export const Milestones = z.array(z.object({ id: z.string().regex(/^[a-z0-9-]{1,40}$/i), title: z.object({ en: z.string().trim().min(2).max(120), bn: z.string().trim().min(2).max(120) }), topicIds: z.array(z.number().int().positive()).min(1).max(25) })).min(1).max(12)
+  .refine((m) => new Set(m.map((x) => x.id)).size === m.length, 'two milestones have the same id').refine((m) => { const t = m.flatMap((x) => x.topicIds); return new Set(t).size === t.length; }, 'a topic stands in two milestones');
+/** content → assessment, progress: staff approved this map for learners. */
+export const MilestoneMapApproved = z.object({ blueprintCode: z.string(), version: z.number().int(), milestones: Milestones });
+/** progress → assessment: where a learner stands with a milestone, so that the right check is made. */
+export const MilestoneState = z.object({ userId: z.string().uuid(), blueprintCode: z.string(), milestoneId: z.string(), state: z.enum(['building', 'ready', 'done', 'needs_review']), weakTopics: z.array(z.number().int()), recheckAt: z.string().nullable(), at: z.string() });
+/** assessment → progress: a finished check. */
+export const MilestoneCheckGraded = z.object({ checkId: z.string().uuid(), userId: z.string().uuid(), blueprintCode: z.string(), milestoneId: z.string(), mode: z.enum(['check', 'test_out', 'recheck', 'recovery']), passed: z.boolean(), weakTopics: z.array(z.number().int()),
+  correct: z.number().int(), wrong: z.number().int(), skipped: z.number().int(), gradedAt: z.string(), durationMs: z.number().int(), items: AttemptGraded.shape.items });
 /** battle, ai → assessment: questions somebody was shown there. */
 export const QuestionsShown = z.object({ userIds: z.array(z.string().uuid()).min(1), questionIds: z.array(z.string().uuid()).min(1), place: z.enum(['battle', 'chat']), at: z.string() });
 /** assessment → battle: questions that only milestone checks may show, and ones that are free again. */
@@ -95,6 +105,7 @@ export const Topics = {
   blueprintPublished: 'blueprint.published', profileChanged: 'user.profile_changed', cardChanged: 'user.card_changed', staffAudited: 'staff.audited',
   consentChanged: 'user.consent_changed', catalogChanged: 'catalog.changed',
   startTestGraded: 'start_test.graded', examMapChanged: 'exam_map.changed', questionsHeld: 'questions.held', questionsShown: 'questions.shown',
+  milestoneMapApproved: 'milestone_map.approved', milestoneState: 'milestone.state', milestoneCheckGraded: 'milestone_check.graded',
 } as const;
 /** Any service → identity.audit_log: one place to see every staff action. */
 export const StaffAudited = z.object({ actorId: z.string().uuid(), action: z.string().max(80), targetType: z.string().max(40),
