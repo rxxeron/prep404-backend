@@ -1,4 +1,4 @@
--- 0047: the panda's events and gifts. The server counts the study and says who owns what; names and pictures of the things
+-- 0048: the panda's events and gifts. The server counts the study and says who owns what; names and pictures of the things
 -- themselves come from the panda's own content (panda.prep404.app).
 CREATE TABLE progress.panda_events (
   id          text PRIMARY KEY CHECK (id ~ '^[a-z0-9_]{2,40}$'),
