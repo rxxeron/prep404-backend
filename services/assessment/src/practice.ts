@@ -18,7 +18,9 @@ const StartIn = z.discriminatedUnion('mode', [
     difficulty: z.enum(['easy', 'medium', 'hard']).optional() }),
   z.object({ mode: z.literal('mixed'), topicIds: z.array(z.number().int()).min(1).max(20), size: z.number().int().min(1).max(50).default(20) }),
   // vault: the client sends question ids from GET /api/v2/me/vault (progress owns the vault; practice is unranked, so ownership is not a risk)
-  z.object({ mode: z.literal('vault'), questionIds: z.array(z.string().uuid()).min(1).max(50) }),
+  // The learner gets other questions on the same topics, so remembering one answer is not enough. A single id is given back as it is
+  // unless `newQuestions` asks otherwise: older apps grade a question that is already on the screen that way.
+  z.object({ mode: z.literal('vault'), questionIds: z.array(z.string().uuid()).min(1).max(50), newQuestions: z.boolean().optional() }),
   // paper: every question of a closed exam, in its order (exam id or slug)
   z.object({ mode: z.literal('paper'), examId: z.string().regex(/^[a-z0-9-]{3,80}$/) }),
 ]);
@@ -112,17 +114,16 @@ export function practice(app: FastifyInstance, deps: { db: Db; now: () => Date; 
         AND EXISTS (SELECT 1 FROM practice_items i WHERE i.session_id = s.id AND i.chosen IS NOT NULL) ORDER BY s.started_at DESC LIMIT 1`, [me.userId, examId]);
       if (left) return reply.status(200).send(await view(left));
     } else if (b.mode === 'vault') {
-      ({ rows } = await db.query(`SELECT b.question_id, b.version, b.topic_id FROM question_versions b
+      ({ rows } = await db.query(`SELECT b.question_id, b.version, b.topic_id, b.difficulty, coalesce(f.family_id, b.question_id) family FROM question_versions b
+          LEFT JOIN question_families f ON f.question_id = b.question_id
         WHERE b.question_id = ANY($2::uuid[]) AND b.is_current AND ${NOT_RESERVED}`, [t, b.questionIds]));
       const order = new Map(b.questionIds.map((id, i) => [id, i])); rows.sort((x, y) => order.get(x.question_id)! - order.get(y.question_id)!);
+      if (b.newQuestions ?? b.questionIds.length > 1) rows = await newOnesFor(rows, me.userId, t);
     } else {
       const topics = b.mode === 'topic' ? [b.topicId] : b.topicIds;
       // questions known to be about the topic; first ones never shown to this learner in any mode, trusted before others. When those run
       // out the ones seen longest ago come back, and the session says how many: those answers no longer count for the plan.
-      const { rows: all } = await db.query<any>(`SELECT b.question_id, b.version, b.topic_id, b.trust = 0 plain, coalesce(f.family_id, b.question_id) family FROM question_versions b
-          LEFT JOIN question_families f ON f.question_id = b.question_id
-        WHERE b.topic_id = ANY($2::int[]) AND b.is_current AND b.topic_sure AND ($3::text IS NULL OR b.difficulty = $3) AND ${NOT_RESERVED} AND ${NOT_HELD} ORDER BY random()`,
-        [t, topics, b.mode === 'topic' ? b.difficulty ?? null : null]);
+      const all = await bankOf(topics, t, b.mode === 'topic' ? b.difficulty ?? null : null);
       const seen = await seenFamilies(db, me.userId); const when = (r: any) => seen.get(r.family)?.last.getTime() ?? 0; const taken = new Set<string>();
       rows = all.sort((x, y) => when(x) - when(y) || Number(x.plain) - Number(y.plain)).filter((r) => !taken.has(r.family) && taken.add(r.family)).slice(0, b.size);
     }
@@ -133,8 +134,8 @@ export function practice(app: FastifyInstance, deps: { db: Db; now: () => Date; 
         VALUES ($1,$2,$3,$4,$5,$6,$7,$8) ON CONFLICT (user_id, idempotency_key) WHERE idempotency_key IS NOT NULL DO NOTHING RETURNING *`,
         [id, me.userId, b.mode, b.mode === 'topic' ? [b.topicId] : b.mode === 'mixed' ? b.topicIds : [...new Set(rows.map((r) => r.topic_id))],
          rows.length, idem ?? null, t, examId]);
-      if (s) await q.query(`INSERT INTO practice_items (session_id, position, question_id, version) SELECT $1, p, qid, v FROM unnest($2::int[], $3::uuid[], $4::int[]) AS x(p, qid, v)`,
-        [id, rows.map((_, i) => i + 1), rows.map((r) => r.question_id), rows.map((r) => r.version)]);
+      if (s) await q.query(`INSERT INTO practice_items (session_id, position, question_id, version, stands_for) SELECT $1, p, qid, v, sf FROM unnest($2::int[], $3::uuid[], $4::int[], $5::uuid[]) AS x(p, qid, v, sf)`,
+        [id, rows.map((_, i) => i + 1), rows.map((r) => r.question_id), rows.map((r) => r.version), rows.map((r) => r.stands_for ?? null)]);
       return s;
     });
     if (!s) {                                                                    // lost a race with the same idempotency key
@@ -143,6 +144,26 @@ export function practice(app: FastifyInstance, deps: { db: Db; now: () => Date; 
     }
     return reply.status(201).send(await view(s));
   });
+
+  /** Every question practice may give on these topics, in random order. */
+  const bankOf = async (topicIds: number[], t: Date, difficulty: string | null) => (await db.query<any>(`SELECT b.question_id, b.version, b.topic_id, b.difficulty,
+      b.trust = 0 plain, coalesce(f.family_id, b.question_id) family FROM question_versions b LEFT JOIN question_families f ON f.question_id = b.question_id
+    WHERE b.topic_id = ANY($2::int[]) AND b.is_current AND b.topic_sure AND ($3::text IS NULL OR b.difficulty = $3) AND ${NOT_RESERVED} AND ${NOT_HELD} ORDER BY random()`,
+    [t, topicIds, difficulty])).rows;
+
+  /** For each missed question another one on its topic, never a copy of one that was missed: first those this learner has not seen, then
+   *  the same difficulty, then trusted ones. A topic with nothing else to give keeps the missed question itself. */
+  async function newOnesFor(missed: any[], userId: string, t: Date) {
+    const bank = await bankOf([...new Set(missed.map((m) => m.topic_id as number))], t, null); const seen = await seenFamilies(db, userId);
+    const taken = new Set<string>(missed.map((m) => m.family)); const when = (r: any) => seen.get(r.family)?.last.getTime() ?? 0;
+    return missed.map((m) => {
+      const better = (x: any, y: any) => when(x) - when(y) || Number(y.difficulty === m.difficulty) - Number(x.difficulty === m.difficulty) || Number(x.plain) - Number(y.plain);
+      let best: any = null;
+      for (const r of bank) if (r.topic_id === m.topic_id && !taken.has(r.family) && (!best || better(r, best) < 0)) best = r;
+      if (!best) return m;
+      taken.add(best.family); return { ...best, stands_for: m.question_id };
+    });
+  }
 
   /** The paper of an exam that has closed, for practice. Questions come in their corrected version; one that was withdrawn, or
    *  sits in another exam that is still open, is left out. An exam that drew a paper per learner gives back the learner's own,
@@ -205,7 +226,7 @@ export function practice(app: FastifyInstance, deps: { db: Db; now: () => Date; 
       if (s.status === 'graded') return s;                                     // resubmit returns the stored result
       if (a.answers.length !== s.item_count || a.answerMs.length !== s.item_count)
         throw new AppError(400, 'invalid_answers', `expected ${s.item_count} answers`);
-      const { rows: its } = await q.query<any>(`SELECT v.question_id, v.version, v.topic_id, v.correct_option, v.difficulty, i.chosen, i.answer_ms, i.answered_at FROM practice_items i
+      const { rows: its } = await q.query<any>(`SELECT v.question_id, v.version, v.topic_id, v.correct_option, v.difficulty, i.chosen, i.answer_ms, i.answered_at, i.stands_for FROM practice_items i
         JOIN question_versions v ON v.question_id = i.question_id AND v.version = i.version WHERE i.session_id = $1 ORDER BY i.position`, [id]);
       // answers already checked one at a time are final: the learner saw the key, so they can't be changed now
       a.answers = a.answers.map((x, i) => its[i].chosen ?? x);
@@ -216,7 +237,8 @@ export function practice(app: FastifyInstance, deps: { db: Db; now: () => Date; 
       const { rows: [u] } = await q.query<any>(`UPDATE practice_sessions SET status = 'graded', answers = $2, answer_ms = $3, correct_count = $4,
         wrong_count = $5, skipped_count = $6, graded_at = $7 WHERE id = $1 RETURNING *`, [id, a.answers, a.answerMs, g.correct, g.wrong, g.skipped, at]);
       await emit(q, Topics.practiceGraded, id, PracticeGraded.parse({ sessionId: id, userId: me.userId, mode: s.mode, correct: g.correct,
-        wrong: g.wrong, skipped: g.skipped, gradedAt: at.toISOString(), durationMs: a.answerMs.reduce((x, y) => x + y, 0), items: await markFresh(q, me.userId, id, g.items, its.map((r) => r.answered_at)) }));
+        wrong: g.wrong, skipped: g.skipped, gradedAt: at.toISOString(), durationMs: a.answerMs.reduce((x, y) => x + y, 0), items: (await markFresh(q, me.userId, id, g.items, its.map((r) => r.answered_at)))
+          .map((x, i) => (its[i].stands_for ? { ...x, standsFor: its[i].stands_for } : x)) }));
       return u;
     });
     return view(s);
