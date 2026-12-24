@@ -85,6 +85,12 @@ test('topic links: every topic exists once in the curriculum and no link leads b
     SELECT a FROM w WHERE a = b`), []);
 });
 
+test('second pass on the draft links: vectors and optics build on basic trigonometry, not on radians', async () => {
+  const before = async (t: string) => (await sql(`SELECT first_topic FROM progress.topic_links WHERE topic = $1 AND strength = 'must' ORDER BY 1`, [t])).map((r) => r.first_topic);
+  for (const t of ['vectors', 'phys1_vectors_core', 'optics']) assert.deepEqual(await before(t), ['trigonometry']);
+  assert.deepEqual(await before('permutations_combinations'), []); assert.deepEqual(await before('hm1_vectors_cross'), ['vectors']);
+});
+
 test('by topic: the topic directly before, or deeper down one the learner was already weak in', async () => {
   const escape = await topic('phys1_satellites_escape'), gravity = await topic('phys1_gravitation_core'), laws = await topic('phys1_newtonian_core');
   await stock(gravity); await stock(laws);
