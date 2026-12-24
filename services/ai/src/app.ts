@@ -13,6 +13,7 @@ import { diagnoseMistakePrerequisites, expandGraphQuery } from './graph.ts';
 import { ModelError, SavedHints, introduction, tidyReply } from './harness.ts';
 import { asking, type Asked, type Progress } from './ask.ts';
 import { fleetInPostgres } from './adapters/fleet.ts';
+import { partsToTranslate, readTranslation, translationKey, translationTurns, type Lang, type QuestionText } from './translate.ts';
 import type { ChatTurn, Llm, LlmContext } from './ports.ts';
 import {
   NO_REPEAT_WINDOW_DAYS,
@@ -58,6 +59,8 @@ const NEARLY_TOLD = {
   en: 'I was about to give the answer away. Try the first step yourself, then tell me what you get.',
 };
 const LIMITS = { free: 10, ai_tutor: 200 };                 // requests per Asia/Dhaka day
+const NEW_TRANSLATIONS = { free: 40, ai_tutor: 300 };       // per day; one that somebody asked for before is free
+const TRANSLATE_LIMIT_MS = 90_000;                          // waking the model takes about a minute; Cloudflare gives up after 100 s
 const HISTORY = 12;                                         // turns sent to the model
 const STREAM_LIMIT_MS = 150_000;                            // waking takes about a minute, writing up to 40 s more
 const BEAT_MS = 10_000;                                     // Cloudflare drops a connection that is silent for 100 s
@@ -859,6 +862,47 @@ export function createAi(deps: { db: Db; bus: Bus; verify: Verifier; kv?: Pick<K
     await db.tx((q) => audit(q, 'ai', me.userId, 'ai.generate_variants', 'question', null, { after: { asked: b.count, valid: variants.length, node: out.nodeId } }));
     if (!variants.length) throw new AppError(503, 'bad_model_output', 'the model did not return usable questions; try again');
     return { variants, dropped: list.length - variants.length, model: out.model };
+  });
+
+  /** A question and its options in the other language. The first learner who asks waits for the model; everybody after them gets the
+   *  kept one at once. What fails a check is never shown (see translate.ts). */
+  const making = new Map<string, Promise<QuestionText>>();
+  async function makeTranslation(key: string, q: QuestionText, to: Lang, userId: string): Promise<QuestionText> {
+    const parts = partsToTranslate(q, to); const until = Date.now() + TRANSLATE_LIMIT_MS; let problem = '';
+    for (let i = 0; i < 2; i++) {
+      const left = until - Date.now(); if (i && left < 15_000) break;
+      const out = await complete(translationTurns(parts, to), { persona: 'translate', temperature: i ? 0.4 : 0.1, maxTokens: Math.min(1024, 120 + parts.reduce((n, p) => n + p.text.length, 0) * 2) },
+        { kind: 'translate', userId, limitMs: left });
+      const read = readTranslation(out.text, q, parts, to);
+      if (!('problem' in read)) {
+        await db.query(`INSERT INTO translations (key, lang, stem, options, model, created_at) VALUES ($1, $2, $3, $4, $5, $6) ON CONFLICT (key) DO NOTHING`,
+          [key, to, read.stem, JSON.stringify(read.options), out.adapter ?? out.model, now()]);
+        return read;
+      }
+      problem = read.problem; app.log.info({ event: 'ai.translation_refused', key, to, problem, adapter: out.adapter ?? out.model }, 'a translation failed its check');
+    }
+    throw new AppError(422, 'not_translated', `This question can’t be translated well enough: ${problem}.`);
+  }
+  app.post('/api/v2/ai/translations', async (req) => {
+    const me = user(req);
+    const b = z.object({ to: z.enum(['bn', 'en']), stem: z.string().trim().min(1).max(2_500), options: z.array(z.string().trim().max(600)).min(1).max(6) }).parse(req.body);
+    if (deps.kv && await examRunning(deps.kv, me.userId, now()).catch(() => false)) throw conflict('exam_running', 'Translation rests while your ranked exam is running.');
+    const q: QuestionText = { stem: b.stem, options: b.options };
+    if (!partsToTranslate(q, b.to).length) return { to: b.to, ...q };
+    const key = translationKey(q, b.to);
+    const { rows: [kept] } = await db.query<any>(`SELECT stem, options FROM translations WHERE key = $1`, [key]);
+    if (kept) return { to: b.to, stem: kept.stem, options: typeof kept.options === 'string' ? JSON.parse(kept.options) : kept.options };
+    const d = day(); const limit = await limitFor(me.userId) === LIMITS.ai_tutor ? NEW_TRANSLATIONS.ai_tutor : NEW_TRANSLATIONS.free;
+    const { rows: took } = await db.query(`INSERT INTO usage_daily (user_id, day, translations) VALUES ($1, $2, 1)
+      ON CONFLICT (user_id, day) DO UPDATE SET translations = usage_daily.translations + 1 WHERE usage_daily.translations < $3 RETURNING translations`, [me.userId, d, limit]);
+    if (!took.length) throw new AppError(429, 'quota_exceeded', `daily limit of ${limit} new translations reached`);
+    // two learners on the same question at the same moment share one answer
+    const made = making.get(key) ?? makeTranslation(key, q, b.to, me.userId).finally(() => making.delete(key)); making.set(key, made);
+    try { return { to: b.to, ...await made }; }
+    catch (e) {
+      await db.query(`UPDATE usage_daily SET translations = greatest(translations - 1, 0) WHERE user_id = $1 AND day = $2`, [me.userId, d]).catch((err) => app.log.error({ err }, 'translation refund failed'));
+      throw e;
+    }
   });
 
   async function onEvent(e: EventEnvelope) {
