@@ -83,6 +83,7 @@ test('learners only get a map staff approved', async () => {
   assert.equal((await call(content.app, 'PUT', url, lead, { version: 0, milestones })).body.version, 1); assert.equal((await call(content.app, 'PUT', url, lead, { version: 0, milestones })).status, 409, 'an older page never overwrites');
   await pump(); assert.equal((await begin('m1')).status, 404); assert.equal((await call(content.app, 'POST', `${url}/approve`, lead, { version: 1 })).status, 200); await pump();
   assert.deepEqual([(await stage('m1')).state, (await stage('m1')).check], ['building', 'test_out']);
+  assert.deepEqual((await stage('m1')).topics.map((t: any) => t.open), [true, true], 'nothing is proven before anything was answered');
 });
 
 test('proven topics make it ready, the check makes it done, and no question of it was seen or is given away', async () => {

@@ -425,8 +425,8 @@ export function createProgress(deps: { db: Db; bus: Bus; verify: Verifier; now?:
   });
 
   async function stagesOf(userId: string, code: string, places: ReturnType<typeof buildPlan>['milestones'], target: number) {
-    const groups = await groupsOf(db, code); if (!groups) return null; const saved = await savedOf(db, userId, code); const t = now(); const none: Saved = { state: 'building', weakTopics: [], doneAt: null, rechecks: 0, recheckAt: null };
-    return inOrder(groups.map((g) => ({ ...g, saved: saved.get(g.id) ?? none })), places, target, t).map(({ saved: v, ...g }, i) => { const mine = places.filter((p) => g.topicIds.includes(p.topicId)); const due = v.state === 'done' && !!v.recheckAt && v.recheckAt <= t;
+    const groups = await groupsOf(db, code); if (!groups) return null; const saved = await savedOf(db, userId, code); const t = now(); const answers = await answersOf(db, userId); const s = await cfg.get('learning.plan'), c = await cfg.get('learning.checks');
+    return inOrder(groups.map((g) => ({ ...g, saved: saved.get(g.id) ?? afterTest(null, g, answers, t, target, s, c) })), places, target, t).map(({ saved: v, ...g }, i) => { const mine = places.filter((p) => g.topicIds.includes(p.topicId)); const due = v.state === 'done' && !!v.recheckAt && v.recheckAt <= t;
       return { place: i + 1, id: g.id, title: g.title, state: v.state, doneAt: v.doneAt, recheckDue: due, marksShare: Math.round(mine.reduce((n, p) => n + p.marksShare, 0) * 100) / 100, topics: mine.map((p) => ({ topicId: p.topicId, share: p.share, asked: p.asked, right: p.right, open: v.weakTopics.includes(p.topicId) })),
         /** which check this milestone is at: null when there is nothing to check */
         check: v.state === 'ready' ? 'check' : v.state === 'needs_review' ? 'recovery' : due ? 'recheck' : v.state === 'building' ? 'test_out' : null }; });
