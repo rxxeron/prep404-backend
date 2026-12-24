@@ -231,7 +231,7 @@ export function createProgress(deps: { db: Db; bus: Bus; verify: Verifier; now?:
             revision = EXCLUDED.revision WHERE consent_state.revision < EXCLUDED.revision RETURNING 1`,
           [c.userId, c.policyVersion, c.granted, c.at, c.revision]);
         if (!rows.length) return;                                                    // older change arriving late
-        if (!c.granted) await q.query(`DELETE FROM learner_events WHERE user_id = $1`, [c.userId]);
+        if (!c.granted) for (const t of ['learner_events', 'learner_behavior_events']) await q.query(`DELETE FROM ${t} WHERE user_id = $1`, [c.userId]);
         else await q.query(`INSERT INTO learner_events (user_id, name, props) VALUES ($1, 'analytics_consent_granted', $2)`, [c.userId, JSON.stringify({ policyVersion: c.policyVersion })]);
         return;
       }
@@ -273,7 +273,7 @@ export function createProgress(deps: { db: Db; bus: Bus; verify: Verifier; now?:
         await q.query(`SELECT pg_advisory_xact_lock(hashtextextended('progress-user:' || $1, 0))`, [userId]);   // see PUT /me/goal
         await q.query(`INSERT INTO deleted_users (user_id) VALUES ($1) ON CONFLICT DO NOTHING`, [userId]);
         for (const t of ['learner_stats', 'learner_goals', 'daily_activity', 'xp_ledger', 'league_memberships', 'league_results', 'topic_mastery', 'fsrs_cards',
-                         'mistake_vault', 'device_tokens', 'notification_events', 'notifications', 'learner_events', 'consent_state', 'notification_settings', 'first_answers', 'plans'])
+                         'mistake_vault', 'device_tokens', 'notification_events', 'notifications', 'learner_events', 'learner_behavior_events', 'consent_state', 'notification_settings', 'first_answers', 'plans'])
           await q.query(`DELETE FROM ${t} WHERE user_id = $1`, [userId]);
       }
     });
@@ -714,13 +714,19 @@ export function createProgress(deps: { db: Db; bus: Bus; verify: Verifier; now?:
         ev.occurredAt ?? null,
       );
     }
-    await db.query(
-      `INSERT INTO learner_behavior_events
-        (user_id, session_id, event_name, screen_name, platform, duration_ms, question_id, subject_code, topic_id, properties, occurred_at)
-       VALUES ${tuples.join(', ')}`,
-      values,
-    );
-    return reply.status(202).send({ accepted: b.events.length });
+    // only with consent; the row is held so a withdrawal either runs first or deletes these too (as in app-open)
+    const allowed = await db.tx(async (q) => {
+      const { rows: [c] } = await q.query<any>(`SELECT analytics FROM consent_state WHERE user_id = $1 FOR SHARE`, [me.userId]);
+      if (!c?.analytics) return false;
+      await q.query(
+        `INSERT INTO learner_behavior_events
+          (user_id, session_id, event_name, screen_name, platform, duration_ms, question_id, subject_code, topic_id, properties, occurred_at)
+         VALUES ${tuples.join(', ')}`,
+        values,
+      );
+      return true;
+    });
+    return reply.status(202).send(allowed ? { accepted: b.events.length } : { accepted: 0, reason: 'no_consent' });
   });
 
   /** Staff per-learner behavior & answering-time summary + chronological interaction timeline. */
