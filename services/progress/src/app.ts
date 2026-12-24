@@ -358,7 +358,39 @@ export function createProgress(deps: { db: Db; bus: Bus; verify: Verifier; now?:
     return { days: rows };
   });
 
-  /** "Learn this first": chapters under the ones this learner keeps getting wrong. Only must-know links, only where the learner
+  /** "Learn this first", by topic: from each topic with 2 or more open wrong answers, walk down the must-know links. An earlier topic
+   *  the learner has also been weak in is the likely cause, so it wins, the most basic one first; otherwise the topic directly
+   *  before. The walk stops at topics the learner already knows. */
+  async function learnTopicFirst(userId: string, t: Date) {
+    const { rows } = await db.query<any>(`WITH RECURSIVE mastery AS (
+        SELECT c.topic, m.seen, m.correct::numeric / m.seen share FROM topic_mastery m JOIN topic_chapters c ON c.topic_id = m.topic_id
+        WHERE m.user_id = $1 AND m.seen > 0),
+      known AS (SELECT topic FROM mastery WHERE seen >= 5 AND share >= 0.7),
+      weak AS (
+        SELECT c.topic, c.topic_name, count(*)::int wrong FROM mistake_vault v JOIN topic_chapters c ON c.topic_id = v.topic_id
+        WHERE v.user_id = $1 AND v.resolved_at IS NULL AND v.kind = 'wrong' AND ${free('v.question_id', '$2')}
+        GROUP BY 1, 2 HAVING count(*) >= 2),
+      walk (origin, origin_name, wrong, topic, depth) AS (
+        SELECT w.topic, w.topic_name, w.wrong, l.first_topic, 1 FROM weak w JOIN topic_links l ON l.topic = w.topic AND l.strength = 'must'
+        WHERE l.first_topic NOT IN (SELECT topic FROM known)
+        UNION
+        SELECT k.origin, k.origin_name, k.wrong, l.first_topic, k.depth + 1 FROM walk k JOIN topic_links l ON l.topic = k.topic AND l.strength = 'must'
+        WHERE k.depth < 5 AND l.first_topic NOT IN (SELECT topic FROM known)),
+      near AS (SELECT origin, origin_name, wrong, topic, min(depth) depth FROM walk GROUP BY 1, 2, 3, 4)
+      SELECT c.topic_id, c.subject, c.topic_name, sum(n.wrong)::int wrong, array_agg(n.origin_name ORDER BY n.wrong DESC, n.origin_name) builds,
+        CASE WHEN m.seen >= 3 AND m.share < 0.6 THEN round(m.share * 100)::int END was
+      FROM near n JOIN topic_chapters c ON c.topic = n.topic LEFT JOIN mastery m ON m.topic = n.topic
+      WHERE c.questions > 0 AND (n.depth = 1 OR (m.seen >= 3 AND m.share < 0.6))
+      GROUP BY c.topic_id, c.subject, c.topic_name, m.seen, m.share
+      ORDER BY (m.seen >= 3 AND m.share < 0.6) IS TRUE DESC, sum(n.wrong) DESC, max(n.depth) DESC, c.topic_id LIMIT 2`, [userId, t]);
+    return rows.map((r) => {
+      const names = r.builds.slice(0, 2).join(' and '); const many = r.builds.length > 1;
+      return { topicId: r.topic_id as number, subjectCode: r.subject as string,
+        reason: `You have ${r.wrong} mistakes in ${names}. ${many ? 'They build' : 'It builds'} on ${r.topic_name}${r.was === null ? '' : `, where you got ${r.was}% right`}, so start here.` };
+    });
+  }
+
+  /** The same by chapter, for mistakes spread too thin over topics. "Learn this first": chapters under the ones this learner keeps getting wrong. Only must-know links, only where the learner
    *  has not already shown they know the earlier chapter, and only topics that have questions to practise. */
   async function learnFirst(userId: string, t: Date) {
     const { rows } = await db.query<any>(`WITH weak AS (
@@ -405,7 +437,7 @@ export function createProgress(deps: { db: Db; bus: Bus; verify: Verifier; now?:
       `SELECT topic_id, seen, correct, ewma FROM topic_mastery WHERE user_id = $1 ORDER BY ewma DESC LIMIT 5`,
       [me.userId],
     );
-    const first = await learnFirst(me.userId, now());
+    const byTopic = await learnTopicFirst(me.userId, now()); const first = byTopic.length ? byTopic : await learnFirst(me.userId, now());
     const drill = (topicId: number, reason: string, subjectCode: string | null = null) =>
       ({ kind: 'practice_topic', reason, topicId, subjectCode, practice: { mode: 'topic', topicId, size: 10 } });
     const recommendations = [

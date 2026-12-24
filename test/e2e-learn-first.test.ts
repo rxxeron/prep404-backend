@@ -73,3 +73,32 @@ test('the weakest topics still follow, each with a request that practice accepts
   await sql(`INSERT INTO progress.topic_mastery (user_id, topic_id, seen, correct, ewma) VALUES ($1, $2, 8, 2, 0.25)`, [a.id, t]);
   assert.deepEqual(await a.recs(), [{ kind: 'practice_topic', reason: 'You are at 25% here after 8 questions.', topicId: t, subjectCode: null, practice: { mode: 'topic', topicId: t, size: 10 } }]);
 });
+
+const mastery = (id: string, topicId: number, seen: number, correct: number) => sql(`INSERT INTO progress.topic_mastery (user_id, topic_id, seen, correct, ewma) VALUES ($1, $2, $3::int, $4::int, $4::numeric / $3)`, [id, topicId, seen, correct]);
+const builds = (recs: any[]) => recs.filter((r) => /build/.test(r.reason));
+
+test('topic links: every topic exists once in the curriculum and no link leads back to itself', async () => {
+  assert.equal((await sql(`SELECT count(*)::int n FROM progress.topic_links`))[0].n, 264);
+  assert.deepEqual(await sql(`SELECT topic FROM (SELECT topic FROM progress.topic_links UNION SELECT first_topic FROM progress.topic_links) l
+    WHERE (SELECT count(*) FROM content.topics t WHERE t.code = l.topic) <> 1`), []);
+  assert.deepEqual(await sql(`WITH RECURSIVE w (a, b) AS (SELECT topic, first_topic FROM progress.topic_links UNION SELECT w.a, l.first_topic FROM w JOIN progress.topic_links l ON l.topic = w.b)
+    SELECT a FROM w WHERE a = b`), []);
+});
+
+test('by topic: the topic directly before, or deeper down one the learner was already weak in', async () => {
+  const escape = await topic('phys1_satellites_escape'), gravity = await topic('phys1_gravitation_core'), laws = await topic('phys1_newtonian_core');
+  await stock(gravity); await stock(laws);
+  const a = await learner(); await miss(a.id, escape, 3);
+  assert.deepEqual((await a.recs()).map((r: any) => [r.topicId, r.reason]), [[gravity, 'You have 3 mistakes in Escape Velocity. It builds on Gravitation Law, so start here.']]);
+  await mastery(a.id, laws, 6, 2);
+  const deep = builds(await a.recs()); assert.deepEqual([deep[0].topicId, deep[1].topicId], [laws, gravity]);
+  assert.equal(deep[0].reason, 'You have 3 mistakes in Escape Velocity. It builds on Newton’s Laws, where you got 33% right, so start here.');
+  assert.equal((await a.recs()).filter((r: any) => r.topicId === laws).length, 1, 'not listed again as a weak topic');
+});
+
+test('by topic: a known topic ends the walk, so nothing below it is suggested', async () => {
+  const b = await learner(); await miss(b.id, await topic('phys2_kirchhoff_bridges'), 2); const ohm = await topic('electricity'); await stock(ohm);
+  await mastery(b.id, await topic('phys1_vectors_products'), 6, 1); await stock(await topic('phys1_vectors_products'));
+  assert.equal(builds(await b.recs())[0].topicId, await topic('phys1_vectors_products'));
+  await mastery(b.id, ohm, 10, 9); assert.deepEqual(builds(await b.recs()).filter((r) => /Kirchhoff/.test(r.reason)), []);
+});
