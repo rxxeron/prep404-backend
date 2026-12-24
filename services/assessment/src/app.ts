@@ -15,6 +15,7 @@ import { paperCache, publicItem, type Ref } from './papers.ts';
 import { startTest } from './start-test.ts';
 import { questionPools } from './pools.ts';
 import { markFresh } from './seen.ts';
+import { milestoneChecks } from './checks.ts';
 import { settingsStore, CONFIG_TOPIC } from '../../../packages/platform/src/settings.ts';
 
 export const GRADE_QUEUE = 'q:grade';
@@ -40,6 +41,7 @@ export function createAssessment(deps: { db: Db; kv: KV; bus: Bus; verify: Verif
   const cfg = settingsStore(db);
   const start = startTest(app, { db, now, cfg });
   const bank = questionPools(app, { db, cfg });
+  const checks = milestoneChecks(app, { db, now, cfg });
   omr(app, { db, now });          // examId@version → answer key
 
   /** The attempt's frozen paper with keys: attempt_papers rows → exact question versions. Fixed papers are shared, so
@@ -134,6 +136,10 @@ export function createAssessment(deps: { db: Db; kv: KV; bus: Bus; verify: Verif
         const p = QuestionsShown.parse(env.payload);
         await q.query(`INSERT INTO shown_elsewhere (user_id, question_id, place, at) SELECT u, x, $3, $4 FROM unnest($1::uuid[]) u CROSS JOIN unnest($2::uuid[]) x
           ON CONFLICT DO NOTHING`, [p.userIds, p.questionIds, p.place, p.at]);
+      } else if (env.topic === Topics.milestoneMapApproved) {
+        await checks.onMap(q, env.payload);
+      } else if (env.topic === Topics.milestoneState) {
+        await checks.onState(q, env.payload);
       } else if (env.topic === CONFIG_TOPIC) {
         await cfg.apply(q, env.payload);
       } else if (env.topic === Topics.userRegistered || env.topic === Topics.profileChanged) {
@@ -146,6 +152,7 @@ export function createAssessment(deps: { db: Db; kv: KV; bus: Bus; verify: Verif
         const { userId } = UserDeleted.parse(env.payload);
         for (const t of ['learner_names', 'practice_sessions', 'hint_reveals', 'omr_attempts', 'omr_packs', 'shown_elsewhere']) await q.query(`DELETE FROM ${t} WHERE user_id = $1`, [userId]);
         await start.forget(q, userId);
+        await checks.forget(q, userId);
       } else if (env.topic === Topics.questionApproved || env.topic === Topics.questionWithdrawn) {
         await practiceMod.onBankEvent(q, env); after.push(() => papers.forgetPools());
       } else if (env.topic === Topics.examCancelled) {
@@ -161,7 +168,7 @@ export function createAssessment(deps: { db: Db; kv: KV; bus: Bus; verify: Verif
     for (const f of after) await f();
   }
   bus.subscribe('assessment', [Topics.examPublished, Topics.examCancelled, Topics.questionApproved, Topics.questionWithdrawn,
-    Topics.userRegistered, Topics.profileChanged, Topics.userDeleted, Topics.blueprintPublished, Topics.questionsShown, CONFIG_TOPIC], onEvent);
+    Topics.userRegistered, Topics.profileChanged, Topics.userDeleted, Topics.blueprintPublished, Topics.questionsShown, Topics.milestoneMapApproved, Topics.milestoneState, CONFIG_TOPIC], onEvent);
 
   // ---------- grading (worker + sync fallback share this) ----------
   async function gradeAttempt(attemptId: string, fallback?: { answers: number[]; answerMs: number[]; idem?: string; hash?: Buffer }) {
