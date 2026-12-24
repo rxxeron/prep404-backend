@@ -10,6 +10,7 @@ import { user, notFound, conflict, AppError } from '../../../packages/platform/s
 import { QuestionApproved, QuestionWithdrawn, PracticeGraded, Topics } from '../../../packages/platform/src/contracts.ts';
 import { grade } from './grading.ts';
 import { NOT_HELD } from './pools.ts';
+import type { passageTexts } from './passages.ts';
 import { familiesFor, markFresh, seenFamilies } from './seen.ts';
 
 const StartIn = z.discriminatedUnion('mode', [
@@ -41,7 +42,7 @@ export async function upsertVersion(q: Queryable, v: { questionId: string; versi
      v.trust ?? old?.trust ?? 0, old?.topic_sure ?? true]);
 }
 
-export function practice(app: FastifyInstance, deps: { db: Db; now: () => Date }) {
+export function practice(app: FastifyInstance, deps: { db: Db; now: () => Date; texts: ReturnType<typeof passageTexts> }) {
   const { db, now } = deps;
 
   async function onBankEvent(q: Queryable, env: EventEnvelope) {
@@ -70,8 +71,8 @@ export function practice(app: FastifyInstance, deps: { db: Db; now: () => Date }
     WHERE i.session_id = $1 ORDER BY i.position`, [sessionId])).rows;
   async function view(s: any) {
     const rows = await itemsOf(s.id);
-    const items = rows.map((r) => ({ position: r.position, questionId: r.question_id, topicId: r.topic_id, passageId: r.passage_id, stem: r.stem,
-      options: typeof r.options === 'string' ? JSON.parse(r.options) : r.options }));
+    const items = await deps.texts.attach(rows.map((r) => ({ position: r.position, questionId: r.question_id, topicId: r.topic_id, passageId: r.passage_id as string | null, stem: r.stem,
+      options: typeof r.options === 'string' ? JSON.parse(r.options) : r.options })));
     const family = await familiesFor(db, rows.map((r) => r.question_id)); const seen = await seenFamilies(db, s.user_id, s.id);
     const base = { sessionId: s.id, mode: s.mode, status: s.status, startedAt: s.started_at, items,
       /** how many of these the learner has met before: they help to remember, but do not count for the plan */
@@ -228,14 +229,14 @@ export function practice(app: FastifyInstance, deps: { db: Db; now: () => Date }
       FROM unnest($3::uuid[]) x(qid)
       LEFT JOIN question_versions b ON b.question_id = x.qid AND b.is_current`, [now(), me.userId, uniq]);
     const by = new Map(rows.map((r) => [r.question_id, r]));
-    return { cards: uniq.map((id) => {
+    return { cards: await deps.texts.attach(uniq.map((id): { questionId: string; status: string; passageId?: string | null; [k: string]: unknown } => {
       const r = by.get(id);
       if (!r?.seen) return { questionId: id, status: 'not_seen' };
       if (r.version == null) return { questionId: id, status: 'gone' };
       if (r.reserved) return { questionId: id, status: 'reserved' };
       return { questionId: id, status: 'ok', version: r.version, topicId: r.topic_id, stem: r.stem, options: r.options,
         correctOption: r.correct_option, explanation: r.explanation, passageId: r.passage_id };
-    }) };
+    })) };
   });
 
   const SUBJECT_ID_TO_CODE: Record<string, string> = {
@@ -337,7 +338,7 @@ export function practice(app: FastifyInstance, deps: { db: Db; now: () => Date }
         AND ($7::text[] IS NULL OR subject_code = ANY($7))
       ORDER BY question_id LIMIT $6`, [deps.now(), topics, difficulty, like, after, limit + 1, subjectCodes]);
     const page = rows.slice(0, limit);
-    const items = page.map((r) => {
+    const items = await deps.texts.attach(page.map((r) => {
       const parsedOpts: any[] = typeof r.options === 'string' ? JSON.parse(r.options) : (Array.isArray(r.options) ? r.options : []);
       const enrichedOpts = parsedOpts.map((o: any, idx: number) => {
         const pos = Number(o?.position ?? idx + 1);
@@ -362,7 +363,7 @@ export function practice(app: FastifyInstance, deps: { db: Db; now: () => Date }
         options: enrichedOpts,
         hintLevels: r.hint_levels ?? 0,
       };
-    });
+    }));
     return { items, questions: items, next: rows.length > limit ? page.at(-1).question_id : null };
   });
 

@@ -92,7 +92,8 @@ export function createBattle(deps: { db: Db; bus: Bus; verify: Verifier; schedul
           [p.questionId, p.version, p.subjectCode, p.difficulty, p.stem, JSON.stringify(p.options), p.correctOption, p.trust ?? null]);
         const { rows: [gone] } = await q.query(`SELECT 1 FROM question_withdrawals WHERE question_id = $1 AND version >= $2`, [p.questionId, p.version]);
         const { rows: [newer] } = await q.query(`SELECT 1 FROM question_versions WHERE question_id = $1 AND version > $2 AND is_current`, [p.questionId, p.version]);
-        if (!newer && !gone) {
+        // a question about a text cannot be asked in a duel: the text is not shown there
+        if (!newer && !gone && !p.passageId) {
           await q.query(`UPDATE question_versions SET is_current = false WHERE question_id = $1 AND is_current AND version <> $2`, [p.questionId, p.version]);
           await q.query(`UPDATE question_versions SET is_current = true WHERE question_id = $1 AND version = $2`, [p.questionId, p.version]);
         }

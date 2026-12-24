@@ -2,7 +2,8 @@
 import { z } from 'zod';
 import type { FastifyInstance } from 'fastify';
 import type { Db } from '../../../packages/platform/src/db.ts';
-import { audit } from '../../../packages/platform/src/events.ts';
+import { audit, emit } from '../../../packages/platform/src/events.ts';
+import { PassageSaved, Topics } from '../../../packages/platform/src/contracts.ts';
 import { AppError, conflict, notFound, requirePermission } from '../../../packages/platform/src/http.ts';
 
 const SET_ROLES = ['question_setter', 'reviewer', 'content_lead', 'admin'] as const;
@@ -55,12 +56,16 @@ export function questionSets(app: FastifyInstance, deps: { db: Db; now: () => Da
   app.post('/api/v2/management/passages', async (req, reply) => {
     const me = requirePermission(req, 'questions', ...SET_ROLES);
     const b = PassageIn.parse(req.body);
-    const { rows: [p] } = await db.query<any>(
+    const p = await db.tx(async (t) => {
+      const { rows: [p] } = await t.query<any>(
       `INSERT INTO passages (kind, title, instructions, body, word_box, subject_code, created_by)
        VALUES ($1, $2, $3, $4, $5, $6, $7) RETURNING id`,
       [b.kind, b.title ?? null, b.instructions ?? null, b.body, b.wordBox ?? [], b.subjectCode ?? null, me.userId],
     );
-    await db.tx((t) => audit(t, 'content', me.userId, 'passage.create', 'passage', p.id, { after: { kind: b.kind, title: b.title ?? null } }));
+      await emit(t, Topics.passageSaved, p.id, PassageSaved.parse({ passageId: p.id, title: b.title ?? null, instructions: b.instructions ?? null, body: b.body, wordBox: b.wordBox ?? [] }));
+      await audit(t, 'content', me.userId, 'passage.create', 'passage', p.id, { after: { kind: b.kind, title: b.title ?? null } });
+      return p;
+    });
     return reply.status(201).send({ id: p.id });
   });
 
