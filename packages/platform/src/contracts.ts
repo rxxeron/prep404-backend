@@ -80,6 +80,8 @@ export const ExamMapChanged = z.object({
   topics: z.array(z.object({ topicId: z.number().int(), subjectCode: z.string(), marks: z.number(), from: z.enum(['past_papers', 'even']) })),
 });
 
+/** content → assessment: a reading or cloze text. It is never changed. */
+export const PassageSaved = z.object({ passageId: z.string().uuid(), title: z.string().nullable(), instructions: z.string().nullable(), body: z.string(), wordBox: z.array(z.string()) });
 /** The milestones of an exam: groups of topics, no topic twice. */
 export const Milestones = z.array(z.object({ id: z.string().regex(/^[a-z0-9-]{1,40}$/i), title: z.object({ en: z.string().trim().min(2).max(120), bn: z.string().trim().min(2).max(120) }), topicIds: z.array(z.number().int().positive()).min(1).max(25) })).min(1).max(12)
   .refine((m) => new Set(m.map((x) => x.id)).size === m.length, 'two milestones have the same id').refine((m) => { const t = m.flatMap((x) => x.topicIds); return new Set(t).size === t.length; }, 'a topic stands in two milestones');
@@ -104,7 +106,7 @@ export const Topics = {
   questionApproved: 'question.approved', questionWithdrawn: 'question.withdrawn', practiceGraded: 'practice.graded',
   blueprintPublished: 'blueprint.published', profileChanged: 'user.profile_changed', cardChanged: 'user.card_changed', staffAudited: 'staff.audited',
   consentChanged: 'user.consent_changed', catalogChanged: 'catalog.changed',
-  startTestGraded: 'start_test.graded', examMapChanged: 'exam_map.changed', questionsHeld: 'questions.held', questionsShown: 'questions.shown',
+  startTestGraded: 'start_test.graded', examMapChanged: 'exam_map.changed', questionsHeld: 'questions.held', questionsShown: 'questions.shown', passageSaved: 'passage.saved',
   milestoneMapApproved: 'milestone_map.approved', milestoneState: 'milestone.state', milestoneCheckGraded: 'milestone_check.graded',
 } as const;
 /** Any service → identity.audit_log: one place to see every staff action. */
