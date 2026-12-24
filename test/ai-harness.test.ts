@@ -11,7 +11,7 @@ import { pgliteDb, type Db } from '../packages/platform/src/db.ts';
 import { memoryBus } from '../packages/platform/src/events.ts';
 import { toPrincipal, type Verifier } from '../packages/platform/src/http.ts';
 import { createAi, type Llm } from '../services/ai/src/app.ts';
-import { Line, ModelError, canRetry, introduction, reasonOf, tidyReply } from '../services/ai/src/harness.ts';
+import { Line, ModelError, SavedHints, canRetry, introduction, reasonOf, tidyReply } from '../services/ai/src/harness.ts';
 
 test('whoever asks who they are talking to hears it is an AI, in their own language', () => {
   for (const q of ['Who are you', 'who r u?', 'what is your name', 'Are you a real person?', 'are you from BUET?', 'which university do you study at']) assert.match(introduction(q) ?? q, /AI study helper.*not a person/);
@@ -136,4 +136,12 @@ test('with the model busy, the next learner waits in line, sees their place, and
   const second = two.ask('second', live); await new Promise((r) => setTimeout(r, 60)); release[0]!();
   assert.equal((await first).events.at(-2).token, 're: first');
   assert.deepEqual((await second).events.map((e) => (e.ahead ? `${e.state} ${e.ahead}` : e.state ?? e.token ?? e.type)), ['waiting 1', 'thinking', 're: second', 'done']);
+});
+
+test('saved hints: a day at most, and only so many', () => {
+  let t = 0; const s = new SavedHints(() => t, 2, 1_000);
+  s.keep('a', '1'); s.keep('b', '2'); assert.equal(s.get('a'), '1');
+  s.keep('c', '3');
+  assert.equal(s.get('b'), undefined, 'the one used longest ago makes room'); assert.equal(s.get('a'), '1');
+  t = 1_000; assert.equal(s.get('a'), undefined); assert.equal(s.get('c'), undefined);
 });
