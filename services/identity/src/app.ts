@@ -8,6 +8,7 @@ import { buildApp, user, staff, requirePermission, STAFF_PERMISSIONS, normalizeP
 import { Topics, StaffAudited, CatalogChanged } from '../../../packages/platform/src/contracts.ts';
 import { PortalAccessIn, accessPermissions, accessRole, canMentor, canTeach, firstPortal, normalizeAccess, type Portal, type PortalAccess } from '../../../packages/platform/src/access.ts';
 import { SettingDefs, isSettingKey, ConfigChanged, CONFIG_TOPIC } from '../../../packages/platform/src/settings.ts';
+import { FeatureSwitches, OFF_KEY, isOff, offList } from '../../../packages/platform/src/switches.ts';
 import { profileDetails, emitCard } from './details.ts';
 import type { KV } from '../../../packages/platform/src/kv.ts';
 import { piiFromEnv, type Pii } from '../../../packages/platform/src/pii.ts';
@@ -349,6 +350,7 @@ export function createIdentity(deps: { db: Db; verify: Verifier; bus?: Bus; anon
       // registration is the first completed profile (a guest's users row already exists from guest signup)
       const { rows: [prev] } = await q.query<any>(`SELECT hsc_batch, district, onboarded_at, profile_data, target_selections FROM profiles WHERE user_id = $1 FOR UPDATE`, [me.userId]);
       const firstProfile = !prev?.onboarded_at;
+      if (firstProfile && !me.staffRole && await isOff('registration')) throw new AppError(403, 'feature_off', 'new accounts are not possible right now; please try again later');
       if (b.collegeId) {
         const { rows: [c] } = await q.query(`SELECT 1 FROM catalog_institutions WHERE institution_id = $1 AND institution_kind = 'college' AND is_active`, [b.collegeId]);
         if (!c) throw new AppError(400, 'unknown_college', 'collegeId is not a college in the catalog');
@@ -704,7 +706,8 @@ export function createIdentity(deps: { db: Db; verify: Verifier; bus?: Bus; anon
       const ok = SettingDefs[key].safeParse(b.value);
       if (!ok.success) throw new AppError(400, 'invalid_setting', `${key}: ${ok.error.issues.map((i) => i.message).join('; ')}`);
     }
-    return db.tx(async (q) => {
+    if (key === 'features' && !FeatureSwitches.safeParse(b.value).success) throw new AppError(400, 'invalid_setting', 'features: each switch is true or false, and only known ones are possible');
+    const saved = await db.tx(async (q) => {
       const { rows: [before] } = await q.query<any>(`SELECT value, is_public FROM app_config WHERE key = $1 FOR UPDATE`, [key]);
       const { rows: [after] } = await q.query<any>(`INSERT INTO app_config (key, value, is_public, updated_by) VALUES ($1, $2, coalesce($3, false), $4)
         ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value, is_public = coalesce($3, app_config.is_public), updated_by = EXCLUDED.updated_by,
@@ -715,6 +718,12 @@ export function createIdentity(deps: { db: Db; verify: Verifier; bus?: Bus; anon
         [actor.userId, key, before ? JSON.stringify(before) : null, JSON.stringify({ value: after.value, is_public: after.is_public })]);
       return after;
     });
+    // a switch that is saved but does not reach the services must not look like one that works
+    if (key === 'features' && deps.kv) {
+      try { await deps.kv.set(OFF_KEY, JSON.stringify(offList(saved.value))); }
+      catch { throw new AppError(503, 'switch_not_applied', 'the switch is saved but the services could not be told; save it again in a minute'); }
+    }
+    return saved;
   });
 
   // ---------- audit log: every service's staff actions land here ----------
@@ -1163,6 +1172,8 @@ export function createIdentity(deps: { db: Db; verify: Verifier; bus?: Bus; anon
     for (const r of rows) await publishStaff(r.user_id, r.token_version, r.is_active, normalizePermissions(r.permissions), normalizeAccess(r.access));
     const { rows: blocked } = await db.query<any>(`SELECT id FROM users WHERE status = 'suspended'`);
     for (const r of blocked) await deps.kv?.set(`blocked:${r.id}`, '1');
+    const { rows: [f] } = await db.query<any>(`SELECT value FROM app_config WHERE key = 'features'`);
+    await deps.kv?.set(OFF_KEY, JSON.stringify(offList(typeof f?.value === 'string' ? JSON.parse(f.value) : f?.value)));
     return rows.length;
   }
 

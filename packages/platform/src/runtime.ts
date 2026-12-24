@@ -5,6 +5,7 @@ import { redisKv, type KV } from './kv.ts';
 import { redisBus, startRelay, type Bus } from './events.ts';
 import { supabaseVerifier, staffChecked, blockChecked, type Verifier } from './http.ts';
 import { trimStreams } from './events.ts';
+import { switchesFrom, OFF_KEY } from './switches.ts';
 import { lineLog } from './logs.ts';
 import { logOutgoing } from './outgoing.ts';
 import { hostname } from 'node:os';
@@ -58,6 +59,7 @@ export function boot(service: string, defaults: { port: number; poolMax: number 
   const bus = redisBus(kv.client, `${service}-${hostname()}-${process.pid}`, log);
   const verify = blockChecked(staffChecked(supabaseVerifier({ jwksUrl: env.SUPABASE_JWKS_URL, secret: env.SUPABASE_JWT_SECRET, issuer: env.SUPABASE_ISSUER }),
     (k) => kv.get(k)), (k) => kv.get(k));
+  switchesFrom(() => kv.get(OFF_KEY));
   const stopRelay = startRelay(db, bus, log);
   const trim = setInterval(() => { trimStreams(kv.client).catch((err) => log.error({ err }, 'stream trim failed')); }, 10 * 60_000); trim.unref();
   return { env, db, kv, bus, verify, stop: async () => { log.info({ event: 'stop' }, `${service} is stopping`); stopRelay(); await bus.close(); await db.close(); kv.client.disconnect(); } };
