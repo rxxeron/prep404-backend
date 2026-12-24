@@ -108,7 +108,7 @@ assessment: exam_projection, question_versions (copy), exam_items (per exam vers
             attempt_papers (dynamic only), attempt_integrity_signals, question_reports, outbox, inbox
 battle:     question_versions (copy), formats, ratings per format, matches, match_rounds, round_answers, match_reports, outbox, inbox
 progress:   learner_stats, daily_activity, xp_ledger, leagues, league_memberships, league_results, topic_mastery,
-            fsrs_cards, mistake_vault, notifications, device_tokens, notification_events, panda_events, panda_things, outbox, inbox
+            fsrs_cards, mistake_vault, notifications, device_tokens, notification_events, panda_events, panda_things, panda_looks, outbox, inbox
 billing:    plans, subscriptions, payments, webhook_events, entitlements, outbox, inbox
 ai:         conversations, messages, usage_daily, fleet_nodes, response_reports, inbox
 platform:   (shared tooling only) schema_migrations per schema

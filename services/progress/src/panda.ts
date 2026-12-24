@@ -3,7 +3,7 @@ import type { FastifyInstance } from 'fastify';
 import { z } from 'zod';
 import type { Db, Queryable } from '../../../packages/platform/src/db.ts';
 import { audit } from '../../../packages/platform/src/events.ts';
-import { user, requirePermission } from '../../../packages/platform/src/http.ts';
+import { user, requirePermission, AppError } from '../../../packages/platform/src/http.ts';
 
 const COUNTS = ['questions', 'goalDays', 'reviews'] as const;
 type Task = { count: (typeof COUNTS)[number]; goal: number };
@@ -11,6 +11,8 @@ type Task = { count: (typeof COUNTS)[number]; goal: number };
 const LATE_DAYS = 60;
 const Id = z.string().regex(/^[a-z0-9_]{2,40}$/);
 const Day = z.string().regex(/^\d{4}-\d{2}-\d{2}$/).refine((d) => { const t = new Date(d + 'T00:00:00Z'); return !Number.isNaN(+t) && t.toISOString().startsWith(d); }, 'not a day');
+/** Only a picture: whether the learner has these things is for the app to show, and an unknown one is not drawn. */
+const LookIn = z.object({ items: z.record(z.string().regex(/^[a-z]{2,20}$/), Id).refine((i) => Object.keys(i).length <= 10, 'too many things'), room: Id }).strict();
 const EventIn = z.object({ nameEn: z.string().trim().min(1).max(60), nameBn: z.string().trim().min(1).max(60), startsOn: Day, endsOn: Day,
   tasks: z.array(z.object({ count: z.enum(COUNTS), goal: z.number().int().min(1).max(5000) }).strict()).min(1).max(3), prize: Id, active: z.boolean().default(true) }).strict()
   .superRefine((e, c) => {
@@ -41,6 +43,7 @@ export function pandaRoutes(app: FastifyInstance, deps: { db: Db; now: () => Dat
     const events = rows.map((e) => { const tasks = tasksOf(e.tasks).map((t) => ({ ...t, done: Math.min(t.goal, e[t.count] as number) })); return { ...eventOut(e), tasks, met: tasks.every((t) => t.done >= t.goal) }; });
     const ownedOf = async (q: Queryable) => (await q.query<any>(`SELECT thing_id, source, event_id, given_at FROM panda_things WHERE user_id = $1 ORDER BY given_at, thing_id`, [me.userId])).rows;
     let owned = await ownedOf(db);
+    const { rows: [look] } = await db.query<any>(`SELECT items, room FROM panda_looks WHERE user_id = $1`, [me.userId]);
     const won = events.filter((e) => e.met && !owned.some((o) => o.thing_id === e.prize));
     if (won.length) owned = await db.tx(async (q) => {
       await q.query(`SELECT pg_advisory_xact_lock(hashtextextended('progress-user:' || $1, 0))`, [me.userId]);   // see PUT /me/goal
@@ -48,9 +51,22 @@ export function pandaRoutes(app: FastifyInstance, deps: { db: Db; now: () => Dat
       if (!gone) for (const e of won) await q.query(`INSERT INTO panda_things (user_id, thing_id, source, event_id, given_at) VALUES ($1, $2, 'event', $3, $4) ON CONFLICT DO NOTHING`, [me.userId, e.prize, e.id, now()]);
       return ownedOf(q);
     });
-    return { day: today, owned: owned.map((o) => ({ id: o.thing_id as string, from: o.source as string, eventId: o.event_id as string | null, at: o.given_at })),
+    return { day: today, look: look ? { items: typeof look.items === 'string' ? JSON.parse(look.items) : look.items, room: look.room as string } : null, owned: owned.map((o) => ({ id: o.thing_id as string, from: o.source as string, eventId: o.event_id as string | null, at: o.given_at })),
       // a prize that was given stays given, also when staff ask for more later
       events: events.filter((e) => e.endsOn >= today).map(({ met, ...e }) => ({ ...e, done: met || owned.some((o) => o.event_id === e.id) })) };
+  });
+
+  /** What the learner chose for the panda; the last one saved counts. */
+  app.put('/api/v2/me/panda/look', async (req) => {
+    const me = user(req); const b = LookIn.parse(req.body);
+    await db.tx(async (q) => {
+      await q.query(`SELECT pg_advisory_xact_lock(hashtextextended('progress-user:' || $1, 0))`, [me.userId]);   // see PUT /me/goal
+      const { rows: [gone] } = await q.query(`SELECT 1 FROM deleted_users WHERE user_id = $1`, [me.userId]);
+      if (gone) throw new AppError(410, 'account_deleted', 'this account was deleted');
+      await q.query(`INSERT INTO panda_looks (user_id, items, room, updated_at) VALUES ($1, $2, $3, $4)
+        ON CONFLICT (user_id) DO UPDATE SET items = EXCLUDED.items, room = EXCLUDED.room, updated_at = EXCLUDED.updated_at`, [me.userId, JSON.stringify(b.items), b.room, now()]);
+    });
+    return { look: b };
   });
 
   // ---------- staff ----------
