@@ -1,0 +1,4 @@
+# The log store beside the real services, as on the server.
+services:
+  identity: { ports: !reset [], environment: { LOG_STORE_URL: "http://loki:3100" } }
+  ai: { ports: !reset [] }
