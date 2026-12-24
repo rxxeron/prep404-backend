@@ -90,6 +90,16 @@ test('my submission analytics: rank among ranked candidates, percent, percentile
   assert.equal((await call(assessment.app, 'GET', '/api/v2/me/analytics/submissions', b)).body.items[0].percentile, 100);
 });
 
+test('a notification can be marked read, and apps with the old event name are understood', async () => {
+  const add = async () => (await lite.query<any>(`INSERT INTO progress.notifications (user_id, kind, title, body) VALUES ($1, 'x', 't', 'b') RETURNING id`, [B])).rows[0].id;
+  const isRead = async (id: string) => (await lite.query<any>(`SELECT read_at FROM progress.notifications WHERE id = $1`, [id])).rows[0].read_at !== null;
+  const [one, two] = [await add(), await add()];
+  assert.equal((await call(progress.app, 'POST', `/api/v2/me/notifications/${one}/read`, a)).status, 404, 'somebody else\'s'); assert.equal(await isRead(one), false);
+  assert.equal((await call(progress.app, 'POST', `/api/v2/me/notifications/${one}/read`, b)).status, 204); assert.equal(await isRead(one), true);
+  assert.equal((await call(progress.app, 'POST', `/api/v2/me/notifications/${two}/events`, b, { event: 'tap' })).status, 202); assert.equal(await isRead(two), true);
+  assert.equal((await call(progress.app, 'POST', '/api/v2/me/notifications/12/read', b)).status, 400);
+});
+
 test('notification events: own only, v1 names, opened marks read, once per event', async () => {
   const { rows: [nf] } = await lite.query<any>(`INSERT INTO progress.notifications (user_id, kind, title, body) VALUES ($1, 'x', 't', 'b') RETURNING id`, [B]);
   assert.equal((await call(progress.app, 'POST', `/api/v2/me/notifications/${nf.id}/events`, a, { event: 'opened' })).status, 404);

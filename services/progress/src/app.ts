@@ -719,8 +719,8 @@ export function createProgress(deps: { db: Db; bus: Bus; verify: Verifier; now?:
   });
   app.post('/api/v2/me/notifications/:id/read', async (req, reply) => {
     const me = user(req);
-    const { id } = z.object({ id: z.coerce.bigint().positive() }).parse(req.params);
-    const { rows } = await db.query(`UPDATE notifications SET read_at = coalesce(read_at, now()) WHERE id = $1 AND user_id = $2 RETURNING id`, [id.toString(), me.userId]);
+    const { id } = z.object({ id: z.string().uuid() }).parse(req.params);
+    const { rows } = await db.query(`UPDATE notifications SET read_at = coalesce(read_at, now()) WHERE id = $1 AND user_id = $2 RETURNING id`, [id, me.userId]);
     if (!rows.length) throw notFound('notification');
     return reply.status(204).send();
   });
@@ -747,7 +747,8 @@ export function createProgress(deps: { db: Db; bus: Bus; verify: Verifier; now?:
   const EVENT_MAP = { delivered: 'delivered', displayed: 'impression', opened: 'tap', action_clicked: 'action', dismissed: 'dismiss' } as const;
   app.post('/api/v2/me/notifications/:id/events', async (req, reply) => {
     const me = user(req); const { id } = z.object({ id: z.string().uuid() }).parse(req.params);
-    const b = z.object({ event: z.enum(['delivered', 'displayed', 'opened', 'action_clicked', 'dismissed']), actionId: z.string().max(60).optional(),
+    const b = z.object({ event: z.preprocess((v) => (v === 'tap' ? 'opened' : v), // the name apps before 24 Dec send
+        z.enum(['delivered', 'displayed', 'opened', 'action_clicked', 'dismissed'])), actionId: z.string().max(60).optional(),
       appState: z.enum(['foreground', 'background', 'terminated']).optional() }).parse(req.body);
     await db.tx(async (q) => {
       const { rows: [n] } = await q.query(`SELECT 1 FROM notifications WHERE id = $1 AND user_id = $2`, [id, me.userId]);
