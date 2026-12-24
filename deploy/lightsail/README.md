@@ -116,3 +116,15 @@ cd ~/prep404-backend && git pull && sudo bash deploy/lightsail/deploy.sh
 They publish no ports and only talk to the services over Docker's private network on the same machine, so that
 traffic never leaves the server. `docker-compose.prod.yml` sets `TLS_REQUIRED=false` for that reason only; if the
 database ever moves to its own server or a managed service, set it back to `true` with `sslmode=verify-full`.
+
+## Replacing the questions of the bank
+
+The "Load question bank" workflow (Actions, by hand) puts a prepared set in place of the questions that are live.
+
+1. Make the file: `npx tsx db/load/prepare.ts <app_ready folder> question-load.ndjson.gz`. It prints how many questions are in it and its sha256.
+2. Attach it to a release of this private repository.
+3. Run the workflow with `trial`. It prints how many questions would be added, kept and hidden, and rolls everything back.
+4. Run it with `apply` and those three counts. It makes a checked backup first (`/var/backups/prep404-questions`).
+5. `undo` with the same batch name puts the old bank back.
+
+Nothing is deleted. A question that is already here with the same text, options and answer stays, with its level and history. Questions of an exam that is still open are never touched. With `keep_papers`, the questions of the ready papers and of the reading texts stay too. Trust: 2 the printed answer and an independent check agree, 1 a printed answer, 0 answered by an AI.
