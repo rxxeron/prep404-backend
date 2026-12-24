@@ -332,7 +332,7 @@ export function createProgress(deps: { db: Db; bus: Bus; verify: Verifier; now?:
         await q.query(`SELECT pg_advisory_xact_lock(hashtextextended('progress-user:' || $1, 0))`, [userId]);   // see PUT /me/goal
         await q.query(`INSERT INTO deleted_users (user_id) VALUES ($1) ON CONFLICT DO NOTHING`, [userId]);
         for (const t of ['learner_stats', 'learner_goals', 'daily_activity', 'xp_ledger', 'league_memberships', 'league_results', 'topic_mastery', 'fsrs_cards',
-                         'mistake_vault', 'device_tokens', 'notification_events', 'notifications', 'learner_events', 'learner_behavior_events', 'consent_state', 'notification_settings', 'first_answers', 'plans', 'milestone_states', 'panda_things'])
+                         'mistake_vault', 'device_tokens', 'notification_events', 'notifications', 'learner_events', 'learner_behavior_events', 'consent_state', 'notification_settings', 'first_answers', 'plans', 'milestone_states', 'panda_things', 'panda_looks'])
           await q.query(`DELETE FROM ${t} WHERE user_id = $1`, [userId]);
       }
     });

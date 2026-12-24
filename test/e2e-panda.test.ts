@@ -35,6 +35,19 @@ const panda = async (tok: string) => (await call('GET', '/api/v2/me/panda', tok)
 const event = async (tok: string, id: string) => (await panda(tok)).events.find((e: any) => e.id === id);
 const things = async (tok: string) => (await panda(tok)).owned.map((o: any) => o.id);
 
+test('the look follows the learner, the last one saved counts, and it goes with the account', async () => {
+  dhaka('2026-12-13'); const a = await newLearner(), b = await newLearner(); const url = '/api/v2/me/panda/look';
+  assert.equal((await panda(a.tok)).look, null);
+  const look = { items: { head: 'cap_graduate', face: 'glasses_round' }, room: 'room_night' };
+  assert.deepEqual((await call('PUT', url, a.tok, look)).body, { look }); assert.deepEqual((await panda(a.tok)).look, look); assert.equal((await panda(b.tok)).look, null);
+  const plain = { items: {}, room: 'room_study' }; await call('PUT', url, a.tok, plain); assert.deepEqual((await panda(a.tok)).look, plain);
+  for (const bad of [{}, { items: {} }, { ...look, items: { head: 'Bad Id' } }, { ...look, items: { 'he ad': 'x1' } }, { ...look, room: '' }, { ...look, extra: 1 },
+    { ...look, items: Object.fromEntries([...'abcdefghijk'].map((c) => [c + c, 'thing'])) }]) assert.equal((await call('PUT', url, a.tok, bad)).status, 400, JSON.stringify(bad));
+  assert.equal((await call('PUT', url, undefined, look)).status, 401);
+  await send(Topics.userDeleted, a.id, { userId: a.id });
+  assert.equal((await sql(`SELECT count(*)::int n FROM progress.panda_looks WHERE user_id = $1`, [a.id])).rows[0].n, 0); assert.equal((await call('PUT', url, a.tok, look)).status, 410);
+});
+
 test('an event counts the questions of its own days and gives its prize once', async () => {
   const { id, tok } = await newLearner();
   dhaka('2026-12-13', '23:59'); await practise(id, 50);
