@@ -11,7 +11,7 @@ export const modalLlm = (opts: { baseUrl: string; token?: string; model?: string
     signal,
     headers,
     body: JSON.stringify({
-      model: opts.model ?? 'prep404-auto',
+      model: ctx?.model ?? opts.model ?? 'prep404-auto',
       messages: turns,
       temperature: ctx?.temperature ?? 0.3,
       ...(ctx?.maxTokens ? { max_tokens: ctx.maxTokens } : {}),

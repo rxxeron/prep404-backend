@@ -15,7 +15,7 @@ const ID = '[^/]+';
 const RULES: ReadonlyArray<[Feature, 'GET' | 'POST', string]> = [
   ['exams', 'POST', `exams/${ID}/attempts`],
   ['questionBank', 'POST', 'practice/sessions'], ['questionBank', 'GET', 'questions'],
-  ['aiBhaiya', 'POST', 'ai/conversations'], ['aiBhaiya', 'POST', `ai/conversations/${ID}/messages`], ['aiBhaiya', 'POST', 'ai/personalized-exam'],
+  ['aiBhaiya', 'POST', 'ai/conversations'], ['aiBhaiya', 'POST', `ai/conversations/${ID}/messages`], ['aiBhaiya', 'POST', 'ai/personalized-exam'], ['aiBhaiya', 'POST', 'ai/translations'],
   ['leaderboard', 'GET', 'leaderboard/overall'], ['leaderboard', 'GET', `exams/${ID}/leaderboard`], ['leaderboard', 'GET', 'me/league'],
   ['mistakeVault', 'GET', 'me/vault'], ['mistakeVault', 'GET', 'me/vault/summary'], ['mistakeVault', 'GET', 'me/review/due'],
   ['studyPlan', 'GET', 'me/plan'], ['studyPlan', 'POST', 'start-test'], ['studyPlan', 'POST', 'milestone-checks'],
