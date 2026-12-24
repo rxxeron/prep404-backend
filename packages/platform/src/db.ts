@@ -9,7 +9,7 @@ export interface Db extends Queryable {
   close(): Promise<void>;
 }
 
-export function pgDb(opts: { url: string; schema: string; poolMax: number; statementTimeoutMs?: number; ca?: string }): Db {
+export function pgDb(opts: { url: string; schema: string; poolMax: number; statementTimeoutMs?: number; ca?: string; onLost?: (err: Error) => void }): Db {
   const pool = new pg.Pool({
     // with a pinned CA the certificate and host name are always checked; otherwise the URL's sslmode decides
     connectionString: opts.ca ? stripTlsParams(opts.url) : opts.url,
@@ -20,6 +20,8 @@ export function pgDb(opts: { url: string; schema: string; poolMax: number; state
     statement_timeout: opts.statementTimeoutMs ?? 10_000,
     options: `-c search_path=${opts.schema},public`,
   });
+  // A resting connection that breaks (Postgres restarts) is replaced at the next query. Without a listener Node ends the whole service.
+  pool.on('error', (err) => opts.onLost?.(err));
   return {
     query: (sql, params) => pool.query(sql, params as any[]) as any,
     async tx(fn) {
