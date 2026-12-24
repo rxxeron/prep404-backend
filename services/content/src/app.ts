@@ -1,5 +1,6 @@
 // content service: catalog, question bank with immutable approved versions, blueprints and exam authoring (staff).
 // Approving a question writes question_versions (never changed again); publishing an exam pins each item's version.
+import { kept } from '../../../packages/platform/src/kept.ts';
 import { z } from 'zod';
 import { milestoneMaps } from './milestones.ts';
 import { createHash } from 'node:crypto';
@@ -107,20 +108,18 @@ export function createContent(deps: { db: Db; verify: Verifier; now?: () => Date
   });
 
   // ---------- curriculum & books (public read) ----------
-  app.get('/api/v2/curriculum/subjects', async (_req, reply) => {
-    const { rows } = await db.query(`SELECT s.id, s.code, s.code AS slug, s.name,
+  // counting 170,000 questions takes a second; the lists change a few times a day
+  const subjectList = kept(async () => (await db.query(`SELECT s.id, s.code, s.code AS slug, s.name,
         (SELECT count(*)::int FROM chapters c WHERE c.subject_id = s.id) chapters,
         (SELECT count(*)::int FROM topics t JOIN chapters c ON c.id = t.chapter_id WHERE c.subject_id = s.id) topics,
         (SELECT count(*)::int FROM questions q JOIN topics t ON t.id = q.topic_id JOIN chapters c ON c.id = t.chapter_id
          WHERE c.subject_id = s.id AND q.status = 'approved' AND q.approved_version IS NOT NULL) approved_questions,
         (SELECT count(*)::int FROM questions q JOIN topics t ON t.id = q.topic_id JOIN chapters c ON c.id = t.chapter_id
          WHERE c.subject_id = s.id) total_questions
-      FROM subjects s ORDER BY s.name`);
-    return reply.header('cache-control', 'public, max-age=300').send({ subjects: rows });
-  });
+      FROM subjects s ORDER BY s.name`)).rows, 60_000);
+  app.get('/api/v2/curriculum/subjects', async (_req, reply) => reply.header('cache-control', 'public, max-age=300').send({ subjects: await subjectList() }));
 
-  app.get('/api/v2/curriculum/tree', async (_req, reply) => {
-    const { rows } = await db.query(`SELECT s.id, s.code, s.name,
+  const topicTree = kept(async () => (await db.query(`SELECT s.id, s.code, s.name,
         coalesce(json_agg(json_build_object(
           'id', c.id, 'code', c.code, 'name', c.name, 'nameBn', c.name_bn, 'paper', c.paper, 'chapterNumber', c.chapter_number,
           'topics', coalesce((SELECT json_agg(json_build_object(
@@ -130,9 +129,8 @@ export function createContent(deps: { db: Db; verify: Verifier; now?: () => Date
           ) ORDER BY t.sort_order, t.name) FROM topics t WHERE t.chapter_id = c.id), '[]')
         ) ORDER BY c.paper NULLS FIRST, c.sort_order, c.name) FILTER (WHERE c.id IS NOT NULL), '[]') chapters
       FROM subjects s LEFT JOIN chapters c ON c.subject_id = s.id
-      GROUP BY s.id ORDER BY s.name`);
-    return reply.header('cache-control', 'public, max-age=300').send({ tree: rows });
-  });
+      GROUP BY s.id ORDER BY s.name`)).rows, 60_000);
+  app.get('/api/v2/curriculum/tree', async (_req, reply) => reply.header('cache-control', 'public, max-age=300').send({ tree: await topicTree() }));
 
   app.get('/api/v2/curriculum/subjects/:id/chapters', async (req, reply) => {
     const { id } = z.object({ id: z.coerce.number().int().positive() }).parse(req.params);
