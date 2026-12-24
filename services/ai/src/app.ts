@@ -5,6 +5,8 @@ import type { Db } from '../../../packages/platform/src/db.ts';
 import { consumeOnce, audit, type Bus, type EventEnvelope } from '../../../packages/platform/src/events.ts';
 import { buildApp, user, requirePermission, notFound, conflict, AppError, type Verifier } from '../../../packages/platform/src/http.ts';
 import { Topics, UserDeleted, BattleTopics, EntitlementChanged } from '../../../packages/platform/src/contracts.ts';
+import { examRunning } from '../../../packages/platform/src/exam-running.ts';
+import type { KV } from '../../../packages/platform/src/kv.ts';
 import { AiMetricsTracker, evaluateHandover, toPrometheusText, type HandoverDecision } from './telemetry.ts';
 import { diagnoseMistakePrerequisites, expandGraphQuery } from './graph.ts';
 import {
@@ -68,6 +70,8 @@ export const modalLlm = (opts: { baseUrl: string; token?: string; model?: string
   const j: any = await r.json();
   const text = String(j.choices?.[0]?.message?.content ?? '');
   const meta = j.prep404_meta ?? {};
+  // these come with status 200 and an apology as the text; it is no answer, so the learner is not charged for it
+  if (['timeout', 'runtime_error', 'empty_output'].includes(meta.error_kind)) throw new Error(`modal failed: ${meta.error_kind}`);
   const rawHandover = meta.handover;
   const handover: Partial<HandoverDecision> | undefined = rawHandover
     ? {
@@ -84,8 +88,8 @@ export const modalLlm = (opts: { baseUrl: string; token?: string; model?: string
     inputTokens: j.usage?.prompt_tokens,
     outputTokens: j.usage?.completion_tokens,
     adapter: typeof meta.adapter === 'string' ? meta.adapter : undefined,
-    verificationPassed: typeof meta.verification_passed === 'boolean' ? meta.verification_passed : undefined,
-    leakDetected: typeof meta.leak_detected === 'boolean' ? meta.leak_detected : undefined,
+    verificationPassed: 'error_kind' in meta ? meta.error_kind !== 'verification_failed' : undefined,
+    leakDetected: typeof meta.leaked_answer === 'boolean' ? meta.leaked_answer : undefined,
     handover,
   };
 };
@@ -113,12 +117,17 @@ export function replyLanguage(text: string): string {
 }
 /** The app's hint button asks in the background with this instruction. Those are not chats the learner started, so the list leaves them out. */
 const HINT_REQUEST = 'Give exactly 3 short, progressive Socratic hints';
+/** Shown instead of a hint that gave the answer away. */
+const NEARLY_TOLD = {
+  bn: 'উত্তরটা প্রায় বলেই ফেলছিলাম। আগে প্রথম ধাপটা নিজে করে দেখো, তারপর কী পেলে বলো।',
+  en: 'I was about to give the answer away. Try the first step yourself, then tell me what you get.',
+};
 const WARM_EVERY_MS = 60_000;
 const AWAKE_FOR_MS = 110_000;                               // the model server sleeps after 120 idle seconds
 const LIMITS = { free: 10, ai_tutor: 200 };                 // requests per Asia/Dhaka day
 const HISTORY = 12;                                         // turns sent to the model
 
-export function createAi(deps: { db: Db; bus: Bus; verify: Verifier; llm: Llm; modal?: { baseUrl: string; llm: Llm; warm?: () => Promise<unknown> }; timeoutMs?: number; now?: () => Date }) {
+export function createAi(deps: { db: Db; bus: Bus; verify: Verifier; kv?: Pick<KV, 'hset' | 'hgetall'>; llm: Llm; modal?: { baseUrl: string; llm: Llm; warm?: () => Promise<unknown> }; timeoutMs?: number; now?: () => Date }) {
   const { db } = deps; const now = deps.now ?? (() => new Date()); const app = buildApp('ai', deps.verify);
   const metrics = new AiMetricsTracker(500);
   const day = () => new Date(now().getTime() + 6 * 3_600_000).toISOString().slice(0, 10);
@@ -184,6 +193,9 @@ export function createAi(deps: { db: Db; bus: Bus; verify: Verifier; llm: Llm; m
     const { body } = z.object({ body: z.string().trim().min(1).max(4_000) }).parse(req.body);
     const { rows: [c] } = await db.query<any>(`SELECT persona FROM conversations WHERE id = $1 AND user_id = $2 AND deleted_at IS NULL`, [id, me.userId]);
     if (!c) throw notFound('conversation');
+    if (deps.kv && await examRunning(deps.kv, me.userId, now()).catch(() => false)) {
+      throw conflict('exam_running', 'Bhaiya rests while your ranked exam is running. Hand it in first.');
+    }
     // the day is read once: a call that crosses midnight is charged, refunded and metered on the day it started
     const d = day();
     const limit = await limitFor(me.userId);
@@ -238,11 +250,12 @@ export function createAi(deps: { db: Db; bus: Bus; verify: Verifier; llm: Llm; m
         handoverRecommended: handover.recommended,
         handoverReason: handover.reason,
       }, 'ai chat completed');
+      const text = out.leakDetected ? NEARLY_TOLD[/[\u0980-\u09FF]/.test(body) ? 'bn' : 'en'] : out.text;
       const { rows: [m] } = await db.query<any>(`INSERT INTO messages (conversation_id, role, body, model, node_id, input_tokens, output_tokens, latency_ms)
-        VALUES ($1, 'assistant', $2, $3, $4, $5, $6, $7) RETURNING id`, [id, out.text, out.model, out.provider === 'fleet' ? out.nodeId : null, out.inputTokens ?? null, out.outputTokens ?? null, out.latencyMs]);
+        VALUES ($1, 'assistant', $2, $3, $4, $5, $6, $7) RETURNING id`, [id, text, out.model, out.provider === 'fleet' ? out.nodeId : null, out.inputTokens ?? null, out.outputTokens ?? null, out.latencyMs]);
       await db.query(`UPDATE usage_daily SET tokens = tokens + $3 WHERE user_id = $1 AND day = $2`, [me.userId, d, (out.inputTokens ?? 0) + (out.outputTokens ?? 0)])
         .catch((err) => app.log.warn({ err }, 'token count not recorded'));
-      return { messageId: m.id, reply: out.text, remainingToday: limit - pre.used, handover };
+      return { messageId: m.id, reply: text, remainingToday: limit - pre.used, handover };
     } catch (e: any) {
       const latencyMs = Date.now() - reqStarted;
       const handover = evaluateHandover({ userText: body, persona: c.persona, turnCount, runtimeError: true });
