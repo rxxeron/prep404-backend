@@ -7,6 +7,7 @@ import { settingsStore, CONFIG_TOPIC } from '../../../packages/platform/src/sett
 import { newCard, review as fsrsReview, preview as fsrsPreview, Ratings, type Card } from './fsrs.ts';
 import { afterCheck, afterTest, inOrder, type Group, type Saved } from './milestones.ts';
 import { MilestoneCheckGraded, MilestoneMapApproved, MilestoneState } from '../../../packages/platform/src/contracts.ts';
+import { pandaRoutes } from './panda.ts';
 import { buildPlan, reasonFor, type ExamMap, type FirstAnswer, type Move } from './plan.ts';
 import { evidence, isRight, targetOf } from '../../../packages/platform/src/mastery.ts';
 import { AttemptGraded, PracticeGraded, StartTestGraded, ExamMapChanged, UserRegistered, UserDeleted, ConsentChanged, Topics, BattleFinished, BattleTopics, ExamPublished, ExamCancelled } from '../../../packages/platform/src/contracts.ts';
@@ -112,6 +113,9 @@ export function createProgress(deps: { db: Db; bus: Bus; verify: Verifier; now?:
     await moveMilestones(q, p.userId, p.blueprintCode);
   }
 
+  /** The learner's daily goal in SQL ($1 = the learner), for writes inside a transaction. */
+  const GOAL_MIN = `coalesce((SELECT daily_minutes FROM learner_goals WHERE user_id = $1), (SELECT (value #>> '{}')::smallint FROM settings WHERE key = 'learning.daily_goal_default_min'))`;
+
   async function applyActivity(q: Queryable, p: Activity, source: 'start_test' | 'practice' | 'attempt' | 'check' = p.reason) {
     const day = dhakaDay(new Date(p.gradedAt));
     const answered = p.correct + p.wrong; const xp = p.xp;
@@ -130,9 +134,10 @@ export function createProgress(deps: { db: Db; bus: Bus; verify: Verifier; now?:
          questions_answered = questions_answered + $6, questions_correct = questions_correct + $7, updated_at = now()
        WHERE user_id = $1`, [p.userId, awarded, st.current, day, st.freezes, answered, p.correct, p.reason === 'attempt' ? 1 : 0]);
     await q.query(
-      `INSERT INTO daily_activity (user_id, day, questions, correct, seconds, xp) VALUES ($1, $2, $3, $4, $5, $6)
+      `INSERT INTO daily_activity (user_id, day, questions, correct, seconds, xp, goal_min) VALUES ($1, $2, $3, $4, $5, $6, ${GOAL_MIN})
        ON CONFLICT (user_id, day) DO UPDATE SET questions = daily_activity.questions + EXCLUDED.questions,
-         correct = daily_activity.correct + EXCLUDED.correct, seconds = daily_activity.seconds + EXCLUDED.seconds, xp = daily_activity.xp + EXCLUDED.xp`,
+         correct = daily_activity.correct + EXCLUDED.correct, seconds = daily_activity.seconds + EXCLUDED.seconds, xp = daily_activity.xp + EXCLUDED.xp,
+         goal_min = least(daily_activity.goal_min, EXCLUDED.goal_min)`,
       [p.userId, day, answered, p.correct, Math.round(p.durationMs / 1000), awarded]);
 
     // topic mastery (EWMA of per-attempt accuracy per topic)
@@ -323,7 +328,7 @@ export function createProgress(deps: { db: Db; bus: Bus; verify: Verifier; now?:
         await q.query(`SELECT pg_advisory_xact_lock(hashtextextended('progress-user:' || $1, 0))`, [userId]);   // see PUT /me/goal
         await q.query(`INSERT INTO deleted_users (user_id) VALUES ($1) ON CONFLICT DO NOTHING`, [userId]);
         for (const t of ['learner_stats', 'learner_goals', 'daily_activity', 'xp_ledger', 'league_memberships', 'league_results', 'topic_mastery', 'fsrs_cards',
-                         'mistake_vault', 'device_tokens', 'notification_events', 'notifications', 'learner_events', 'learner_behavior_events', 'consent_state', 'notification_settings', 'first_answers', 'plans', 'milestone_states'])
+                         'mistake_vault', 'device_tokens', 'notification_events', 'notifications', 'learner_events', 'learner_behavior_events', 'consent_state', 'notification_settings', 'first_answers', 'plans', 'milestone_states', 'panda_things'])
           await q.query(`DELETE FROM ${t} WHERE user_id = $1`, [userId]);
       }
     });
@@ -452,9 +457,12 @@ export function createProgress(deps: { db: Db; bus: Bus; verify: Verifier; now?:
       await q.query(`INSERT INTO learner_goals (user_id, daily_minutes, reminder_at, updated_at) VALUES ($1, $2, $3::time, $4)
         ON CONFLICT (user_id) DO UPDATE SET daily_minutes = EXCLUDED.daily_minutes, reminder_at = EXCLUDED.reminder_at, updated_at = EXCLUDED.updated_at`,
         [me.userId, b.dailyMinutes, b.reminderAt, now()]);
+      await q.query(`UPDATE daily_activity SET goal_min = least(goal_min, $3::smallint) WHERE user_id = $1 AND day = $2`, [me.userId, dhakaDay(now()), b.dailyMinutes]);
     });
     return { goal: await goalOf(db, me.userId) };
   });
+
+  pandaRoutes(app, { db, now, dhakaDay, dailyMinutes: async (userId) => (await goalOf(db, userId)).dailyMinutes });
 
   // ---------- notification switches (kept with the account, so they follow the learner to a new phone) ----------
   const SWITCHES = { practiceReminders: 'practice_reminders', streakAlerts: 'streak_alerts', circularAlerts: 'circular_alerts',
@@ -593,8 +601,9 @@ export function createProgress(deps: { db: Db; bus: Bus; verify: Verifier; now?:
       const n = fsrsReview(cardOf(c), rating, t);
       await q.query(`UPDATE fsrs_cards SET stability = $3, difficulty = $4, reps = $5, lapses = $6, last_review = $7, due_at = $8
         WHERE user_id = $1 AND question_id = $2`, [me.userId, questionId, n.stability, n.difficulty, n.reps, n.lapses, n.lastReview, n.dueAt]);
-      await q.query(`INSERT INTO daily_activity (user_id, day, seconds) VALUES ($1, $2, $3)
-        ON CONFLICT (user_id, day) DO UPDATE SET seconds = daily_activity.seconds + EXCLUDED.seconds`, [me.userId, dhakaDay(t), cardSec]);   // reviews count toward the goal
+      await q.query(`INSERT INTO daily_activity (user_id, day, seconds, reviews, goal_min) VALUES ($1, $2, $3, 1, ${GOAL_MIN})
+        ON CONFLICT (user_id, day) DO UPDATE SET seconds = daily_activity.seconds + EXCLUDED.seconds, reviews = daily_activity.reviews + 1,
+          goal_min = least(daily_activity.goal_min, EXCLUDED.goal_min)`, [me.userId, dhakaDay(t), cardSec]);   // reviews count toward the goal
       return { questionId, dueAt: n.dueAt.toISOString(), changed: true };
     });
     return out;
