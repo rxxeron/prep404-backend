@@ -40,3 +40,15 @@ test('practice, resuming, browsing and review cards bring the text along', async
 test('duels leave out questions that need a text', async () => {
   assert.deepEqual((await lite.query<any>(`SELECT question_id FROM battle.question_versions WHERE is_current`)).rows.map((r) => r.question_id), [alone]);
 });
+test('the texts of the old papers are linked to their questions, and to nothing else', async () => {
+  const sql = readFileSync(new URL('../db/migrations/0047_reading_texts.sql', import.meta.url), 'utf8'); const db = new PGlite({ extensions: { btree_gist } }); const dir = new URL('../db/migrations/', import.meta.url);
+  for (const f of readdirSync(dir).sort()) if (f < '0047') await db.exec(readFileSync(new URL(f, dir), 'utf8'));
+  const [first, second] = [...sql.matchAll(/unnest\('\{([^}]+)\}'/g)].map((m) => m[1]!.split(',')); const other = randomUUID();
+  for (const id of [first![0], second![0], other]) for (const s of ['assessment', 'battle']) await db.query(s === 'assessment'
+    ? `INSERT INTO assessment.question_versions (question_id, version, topic_id, subject_code, difficulty, stem, options, correct_option, is_current, trust, topic_sure) VALUES ($1, 1, 1, 'english', 'medium', 'Q', '[]', 1, true, 1, true)`
+    : `INSERT INTO battle.question_versions (question_id, version, subject_code, difficulty, stem, options, correct_option, is_current, trust) VALUES ($1, 1, 'english', 'medium', 'Q', '[]', 1, true, 1)`, [id]);
+  await db.exec(sql); const { rows } = await db.query<any>(`SELECT v.question_id, p.body, v.stem FROM assessment.question_versions v LEFT JOIN assessment.passages p ON p.id = v.passage_id`);
+  const got = new Map(rows.map((r) => [r.question_id, r])); assert.ok(got.get(first![0]).body.length > 1000); assert.notEqual(got.get(first![0]).body, got.get(second![0]).body); assert.equal(got.get(other).body, null); assert.ok(rows.every((r) => r.stem === 'Q'));
+  assert.equal((await db.query<any>(`SELECT count(*)::int n FROM assessment.passages`)).rows[0].n, 2, 'texts without a question here are not loaded');
+  assert.deepEqual((await db.query<any>(`SELECT question_id FROM battle.question_versions WHERE is_current`)).rows.map((r) => r.question_id), [other]);
+});
