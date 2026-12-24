@@ -58,7 +58,7 @@ test('mistakes in Dynamics: start with Vectors, not with the merely helpful Diff
   assert.equal(recs[0].reason, 'You have 3 mistakes in Dynamics. It builds on Vectors, so start here.');
 });
 
-test('not suggested when the earlier chapter is already known, or was only skipped, or has no questions', async () => {
+test('not suggested when the earlier chapter is already known, or too few were skipped, or has no questions', async () => {
   const projectiles = await topic('phys1_projectiles'), vectors = await topic('phys1_vectors_core');
   const known = await learner(); await miss(known.id, projectiles, 3);
   await sql(`INSERT INTO progress.topic_mastery (user_id, topic_id, seen, correct, ewma) VALUES ($1, $2, 10, 9, 0.9)`, [known.id, vectors]);
@@ -101,4 +101,14 @@ test('by topic: a known topic ends the walk, so nothing below it is suggested', 
   await mastery(b.id, await topic('phys1_vectors_products'), 6, 1); await stock(await topic('phys1_vectors_products'));
   assert.equal(builds(await b.recs())[0].topicId, await topic('phys1_vectors_products'));
   await mastery(b.id, ohm, 10, 9); assert.deepEqual(builds(await b.recs()).filter((r) => /Kirchhoff/.test(r.reason)), []);
+});
+
+test('skipped questions count half: four alone, or two with one mistake; the card says which', async () => {
+  const escape = await topic('phys1_satellites_escape'), projectiles = await topic('phys1_projectiles');
+  const four = await learner(); await miss(four.id, escape, 3, 'skipped'); assert.deepEqual(await four.recs(), []);
+  await miss(four.id, escape, 1, 'skipped'); assert.equal((await four.recs())[0].reason, 'You skipped 4 questions in Escape Velocity. It builds on Gravitation Law, so start here.');
+  const mix = await learner(); await miss(mix.id, escape, 1); await miss(mix.id, escape, 1, 'skipped'); assert.deepEqual(await mix.recs(), []);
+  await miss(mix.id, escape, 1, 'skipped'); assert.equal((await mix.recs())[0].reason, 'You have 1 mistake and 2 skipped questions in Escape Velocity. It builds on Gravitation Law, so start here.');
+  const chapter = await learner(); await miss(chapter.id, projectiles, 4, 'skipped');
+  assert.equal((await chapter.recs())[0].reason, 'You skipped 4 questions in Dynamics. It builds on Vectors, so start here.', 'the chapter suggestion counts them too');
 });

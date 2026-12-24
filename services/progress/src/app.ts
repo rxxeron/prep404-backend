@@ -358,7 +358,16 @@ export function createProgress(deps: { db: Db; bus: Bus; verify: Verifier; now?:
     return { days: rows };
   });
 
-  /** "Learn this first", by topic: from each topic with 2 or more open wrong answers, walk down the must-know links. An earlier topic
+  // A skipped question says less than a wrong one (time may have run out), so it counts half: 2 wrong, 4 skipped or a mix.
+  const TALLY = `count(*) FILTER (WHERE v.kind = 'wrong')::int wrong, count(*) FILTER (WHERE v.kind = 'skipped')::int skipped`;
+  const ENOUGH = `count(*) FILTER (WHERE v.kind = 'wrong') * 2 + count(*) FILTER (WHERE v.kind = 'skipped') >= 4`;
+  const troubleIn = (wrong: number, skipped: number, names: string) => {
+    const n = (k: number, one: string) => `${k} ${one}${k === 1 ? '' : 's'}`;
+    return wrong && skipped ? `You have ${n(wrong, 'mistake')} and ${n(skipped, 'skipped question')} in ${names}.`
+      : wrong ? `You have ${n(wrong, 'mistake')} in ${names}.` : `You skipped ${n(skipped, 'question')} in ${names}.`;
+  };
+
+  /** "Learn this first", by topic: from each topic with enough open wrong or skipped answers, walk down the must-know links. An earlier topic
    *  the learner has also been weak in is the likely cause, so it wins, the most basic one first; otherwise the topic directly
    *  before. The walk stops at topics the learner already knows. */
   async function learnTopicFirst(userId: string, t: Date) {
@@ -367,26 +376,26 @@ export function createProgress(deps: { db: Db; bus: Bus; verify: Verifier; now?:
         WHERE m.user_id = $1 AND m.seen > 0),
       known AS (SELECT topic FROM mastery WHERE seen >= 5 AND share >= 0.7),
       weak AS (
-        SELECT c.topic, c.topic_name, count(*)::int wrong FROM mistake_vault v JOIN topic_chapters c ON c.topic_id = v.topic_id
-        WHERE v.user_id = $1 AND v.resolved_at IS NULL AND v.kind = 'wrong' AND ${free('v.question_id', '$2')}
-        GROUP BY 1, 2 HAVING count(*) >= 2),
-      walk (origin, origin_name, wrong, topic, depth) AS (
-        SELECT w.topic, w.topic_name, w.wrong, l.first_topic, 1 FROM weak w JOIN topic_links l ON l.topic = w.topic AND l.strength = 'must'
+        SELECT c.topic, c.topic_name, ${TALLY} FROM mistake_vault v JOIN topic_chapters c ON c.topic_id = v.topic_id
+        WHERE v.user_id = $1 AND v.resolved_at IS NULL AND ${free('v.question_id', '$2')}
+        GROUP BY 1, 2 HAVING ${ENOUGH}),
+      walk (origin, origin_name, wrong, skipped, topic, depth) AS (
+        SELECT w.topic, w.topic_name, w.wrong, w.skipped, l.first_topic, 1 FROM weak w JOIN topic_links l ON l.topic = w.topic AND l.strength = 'must'
         WHERE l.first_topic NOT IN (SELECT topic FROM known)
         UNION
-        SELECT k.origin, k.origin_name, k.wrong, l.first_topic, k.depth + 1 FROM walk k JOIN topic_links l ON l.topic = k.topic AND l.strength = 'must'
+        SELECT k.origin, k.origin_name, k.wrong, k.skipped, l.first_topic, k.depth + 1 FROM walk k JOIN topic_links l ON l.topic = k.topic AND l.strength = 'must'
         WHERE k.depth < 5 AND l.first_topic NOT IN (SELECT topic FROM known)),
-      near AS (SELECT origin, origin_name, wrong, topic, min(depth) depth FROM walk GROUP BY 1, 2, 3, 4)
-      SELECT c.topic_id, c.subject, c.topic_name, sum(n.wrong)::int wrong, array_agg(n.origin_name ORDER BY n.wrong DESC, n.origin_name) builds,
+      near AS (SELECT origin, origin_name, wrong, skipped, topic, min(depth) depth FROM walk GROUP BY 1, 2, 3, 4, 5)
+      SELECT c.topic_id, c.subject, c.topic_name, sum(n.wrong)::int wrong, sum(n.skipped)::int skipped, array_agg(n.origin_name ORDER BY n.wrong * 2 + n.skipped DESC, n.origin_name) builds,
         CASE WHEN m.seen >= 3 AND m.share < 0.6 THEN round(m.share * 100)::int END was
       FROM near n JOIN topic_chapters c ON c.topic = n.topic LEFT JOIN mastery m ON m.topic = n.topic
       WHERE c.questions > 0 AND (n.depth = 1 OR (m.seen >= 3 AND m.share < 0.6))
       GROUP BY c.topic_id, c.subject, c.topic_name, m.seen, m.share
-      ORDER BY (m.seen >= 3 AND m.share < 0.6) IS TRUE DESC, sum(n.wrong) DESC, max(n.depth) DESC, c.topic_id LIMIT 2`, [userId, t]);
+      ORDER BY (m.seen >= 3 AND m.share < 0.6) IS TRUE DESC, sum(n.wrong * 2 + n.skipped) DESC, max(n.depth) DESC, c.topic_id LIMIT 2`, [userId, t]);
     return rows.map((r) => {
       const names = r.builds.slice(0, 2).join(' and '); const many = r.builds.length > 1;
       return { topicId: r.topic_id as number, subjectCode: r.subject as string,
-        reason: `You have ${r.wrong} mistakes in ${names}. ${many ? 'They build' : 'It builds'} on ${r.topic_name}${r.was === null ? '' : `, where you got ${r.was}% right`}, so start here.` };
+        reason: `${troubleIn(r.wrong, r.skipped, names)} ${many ? 'They build' : 'It builds'} on ${r.topic_name}${r.was === null ? '' : `, where you got ${r.was}% right`}, so start here.` };
     });
   }
 
@@ -394,16 +403,16 @@ export function createProgress(deps: { db: Db; bus: Bus; verify: Verifier; now?:
    *  has not already shown they know the earlier chapter, and only topics that have questions to practise. */
   async function learnFirst(userId: string, t: Date) {
     const { rows } = await db.query<any>(`WITH weak AS (
-        SELECT c.subject, c.paper, c.chapter, min(c.chapter_name) chapter_name, count(*)::int wrong
+        SELECT c.subject, c.paper, c.chapter, min(c.chapter_name) chapter_name, ${TALLY}
         FROM mistake_vault v JOIN topic_chapters c ON c.topic_id = v.topic_id
-        WHERE v.user_id = $1 AND v.resolved_at IS NULL AND v.kind = 'wrong' AND ${free('v.question_id', '$2')}
-        GROUP BY 1, 2, 3 HAVING count(*) >= 2),
+        WHERE v.user_id = $1 AND v.resolved_at IS NULL AND ${free('v.question_id', '$2')}
+        GROUP BY 1, 2, 3 HAVING ${ENOUGH}),
       firsts AS (
-        SELECT l.first_subject, l.first_paper, l.first_chapter, sum(w.wrong)::int wrong,
-          array_agg(w.chapter_name ORDER BY w.wrong DESC, w.chapter_name) builds
+        SELECT l.first_subject, l.first_paper, l.first_chapter, sum(w.wrong)::int wrong, sum(w.skipped)::int skipped,
+          array_agg(w.chapter_name ORDER BY w.wrong * 2 + w.skipped DESC, w.chapter_name) builds
         FROM weak w JOIN chapter_links l ON (l.subject, l.paper, l.chapter) = (w.subject, w.paper, w.chapter)
         WHERE l.strength = 'must' GROUP BY 1, 2, 3)
-      SELECT f.wrong, f.builds, c.topic_id, c.subject, c.chapter_name FROM firsts f
+      SELECT f.wrong, f.skipped, f.builds, c.topic_id, c.subject, c.chapter_name FROM firsts f
       CROSS JOIN LATERAL (SELECT c.topic_id, c.subject, c.chapter_name FROM topic_chapters c
         LEFT JOIN topic_mastery m ON m.user_id = $1 AND m.topic_id = c.topic_id
         WHERE (c.subject, c.paper, c.chapter) = (f.first_subject, f.first_paper, f.first_chapter) AND c.questions > 0
@@ -411,12 +420,12 @@ export function createProgress(deps: { db: Db; bus: Bus; verify: Verifier; now?:
       WHERE NOT EXISTS (SELECT 1 FROM topic_chapters k JOIN topic_mastery m ON m.user_id = $1 AND m.topic_id = k.topic_id
         WHERE (k.subject, k.paper, k.chapter) = (f.first_subject, f.first_paper, f.first_chapter)
         HAVING sum(m.seen) >= 5 AND sum(m.correct)::numeric / sum(m.seen) >= 0.7)
-      ORDER BY f.wrong DESC, c.topic_id LIMIT 2`, [userId, t]);
+      ORDER BY f.wrong * 2 + f.skipped DESC, c.topic_id LIMIT 2`, [userId, t]);
     const plain = (name: string) => name.replace(/^Ch \d+: /, '');
     return rows.map((r) => {
       const builds = r.builds.slice(0, 2).map(plain);
       return { topicId: r.topic_id as number, subjectCode: r.subject as string,
-        reason: `You have ${r.wrong} mistakes in ${builds.join(' and ')}. ${builds.length > 1 ? 'They build' : 'It builds'} on ${plain(r.chapter_name)}, so start here.` };
+        reason: `${troubleIn(r.wrong, r.skipped, builds.join(' and '))} ${builds.length > 1 ? 'They build' : 'It builds'} on ${plain(r.chapter_name)}, so start here.` };
     });
   }
 
@@ -443,7 +452,7 @@ export function createProgress(deps: { db: Db; bus: Bus; verify: Verifier; now?:
     const recommendations = [
       ...first.map((f) => drill(f.topicId, f.reason, f.subjectCode)),
       ...topics.filter((x) => !first.some((f) => f.topicId === x.topic_id)).slice(0, 3)
-        .map((x) => drill(x.topic_id, `You are at ${Math.round(x.ewma * 100)}% here after ${x.seen} questions.`)),
+        .map((x) => drill(x.topic_id, `You are at ${Math.round(x.ewma * 100)}% here after ${x.seen} question${x.seen === 1 ? '' : 's'}.`)),
     ];
     const answered = Number(s?.questions_answered ?? 0);
     const correct = Number(s?.questions_correct ?? 0);
