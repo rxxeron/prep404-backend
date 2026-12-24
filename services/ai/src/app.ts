@@ -10,7 +10,7 @@ import { examRunning } from '../../../packages/platform/src/exam-running.ts';
 import type { KV } from '../../../packages/platform/src/kv.ts';
 import { AiMetricsTracker, evaluateHandover, toPrometheusText, type HandoverDecision } from './telemetry.ts';
 import { diagnoseMistakePrerequisites, expandGraphQuery } from './graph.ts';
-import { ModelError, introduction, tidyReply } from './harness.ts';
+import { ModelError, SavedHints, introduction, tidyReply } from './harness.ts';
 import { asking, type Asked, type Progress } from './ask.ts';
 import { fleetInPostgres } from './adapters/fleet.ts';
 import type { ChatTurn, Llm, LlmContext } from './ports.ts';
@@ -65,6 +65,7 @@ const BEAT_MS = 10_000;                                     // Cloudflare drops 
 export function createAi(deps: { db: Db; bus: Bus; verify: Verifier; kv?: Pick<KV, 'hset' | 'hgetall'>; llm: Llm; modal?: { baseUrl: string; llm: Llm; warm?: () => Promise<unknown> }; timeoutMs?: number; retryAfterMs?: number; places?: number; now?: () => Date }) {
   const { db } = deps; const now = deps.now ?? (() => new Date()); const app = buildApp('ai', deps.verify);
   const metrics = new AiMetricsTracker(500);
+  const savedHints = new SavedHints(() => now().getTime());
   const day = () => new Date(now().getTime() + 6 * 3_600_000).toISOString().slice(0, 10);
 
   async function limitFor(userId: string) {
@@ -140,7 +141,15 @@ export function createAi(deps: { db: Db; bus: Bus; verify: Verifier; kv?: Pick<K
     // the model call runs outside any transaction; any failure after the reservation gives the request back
     const answer = async (onState?: (p: Progress) => void) => {
       const reqStarted = Date.now();
+      // the first message only: later ones depend on what was said before. Only the button: a typed message can hold something personal.
+      const hintKey = turnCount === 1 && body.startsWith(HINT_REQUEST) ? `${c.persona} ${body}` : null;
       try {
+        const saved = hintKey && savedHints.get(hintKey);
+        if (saved) {
+          const { rows: [m] } = await db.query<any>(`INSERT INTO messages (conversation_id, role, body, model) VALUES ($1, 'assistant', $2, 'saved') RETURNING id`, [id, saved]);
+          app.log.info({ event: 'ai.request', kind: 'hint', persona: c.persona, userId: me.userId, conversationId: id, outcome: 'ok', provider: 'saved', totalMs: Date.now() - reqStarted }, 'saved hint used');
+          return { messageId: m.id, reply: saved, remainingToday: limit - pre.used, handover: evaluateHandover({ userText: '', persona: c.persona }) };
+        }
         const out = await complete(
           [{ role: 'system', content: `${PROMPTS[c.persona as keyof typeof PROMPTS]} ${replyLanguage(body)}` }, ...pre.hist.map((h: any) => ({ role: h.role, content: h.body }))],
           { persona: c.persona, socraticHintOnly: c.persona === 'tutor', turnCount },
@@ -171,6 +180,10 @@ export function createAi(deps: { db: Db; bus: Bus; verify: Verifier; kv?: Pick<K
         const text = out.leakDetected ? NEARLY_TOLD[/[\u0980-\u09FF]/.test(body) ? 'bn' : 'en'] : tidy.text || introduction(/[\u0980-\u09FF]/.test(body) ? 'তুমি কে' : 'who are you')!;
         const { rows: [m] } = await db.query<any>(`INSERT INTO messages (conversation_id, role, body, model, node_id, input_tokens, output_tokens, latency_ms)
           VALUES ($1, 'assistant', $2, $3, $4, $5, $6, $7) RETURNING id`, [id, text, out.model, out.provider === 'fleet' ? out.nodeId : null, out.inputTokens ?? null, out.outputTokens ?? null, out.latencyMs]);
+        // only a checked reply that has all three hints is worth giving to somebody else
+        if (hintKey && out.provider === 'modal' && out.verificationPassed === true && !out.leakDetected && /HINT\s*1[\s\S]*HINT\s*2[\s\S]*HINT\s*3/i.test(text)) {
+          savedHints.keep(hintKey, text);
+        }
         await db.query(`UPDATE usage_daily SET tokens = tokens + $3 WHERE user_id = $1 AND day = $2`, [me.userId, d, (out.inputTokens ?? 0) + (out.outputTokens ?? 0)])
           .catch((err) => app.log.warn({ err }, 'token count not recorded'));
         return { messageId: m.id, reply: text, remainingToday: limit - pre.used, handover };
