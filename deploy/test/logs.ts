@@ -39,8 +39,8 @@ assert.equal((await ask('/api/v2/management/staff?token=geheim', token(learner))
 assert.equal((await ask('/api/v2/community/circles?token=geheim')).status, 503, 'nobody is there: the gateway answers');
 assert.equal((await ask('/api/v2/client-logs', token(learner), { app: 'app', version: '1.4.0', platform: 'android', entries: [{ level: 'error', event: 'request_failed', message: 'The tutor did not answer', page: '/chat', data: { status: 502 } }] })).status, 204);
 assert.ok((await ask('/api/v2/ai/fleet/status')).status < 500);
-run('exec', '-T', 'postgres', 'psql', '-U', 'postgres', '-c', 'SELECT 1 AS slow,\n  pg_sleep(0.7)\n    AS sleepy');
-try { run('exec', '-T', 'postgres', 'psql', '-U', 'postgres', '-c', 'SELECT 1/0'); } catch { /* that is the point */ }
+run('exec', '-T', '-e', 'PGPASSWORD=only-in-this-test', 'postgres', 'psql', '-U', 'postgres', '-c', 'SELECT 1 AS slow,\n  pg_sleep(0.7)\n    AS sleepy');
+try { run('exec', '-T', '-e', 'PGPASSWORD=only-in-this-test', 'postgres', 'psql', '-U', 'postgres', '-c', 'SELECT 1/0'); } catch { /* that is the point */ }
 
 // and an admin can read them
 const refused = await find('a refused request', 'sources=identity&levels=warn&events=request', (l) => l.data.route === '/api/v2/management/staff');
