@@ -108,28 +108,29 @@ export function createContent(deps: { db: Db; verify: Verifier; now?: () => Date
   });
 
   // ---------- curriculum & books (public read) ----------
-  // counting 170,000 questions takes a second; the lists change a few times a day
-  const subjectList = kept(async () => (await db.query(`SELECT s.id, s.code, s.code AS slug, s.name,
-        (SELECT count(*)::int FROM chapters c WHERE c.subject_id = s.id) chapters,
-        (SELECT count(*)::int FROM topics t JOIN chapters c ON c.id = t.chapter_id WHERE c.subject_id = s.id) topics,
-        (SELECT count(*)::int FROM questions q JOIN topics t ON t.id = q.topic_id JOIN chapters c ON c.id = t.chapter_id
-         WHERE c.subject_id = s.id AND q.status = 'approved' AND q.approved_version IS NOT NULL) approved_questions,
-        (SELECT count(*)::int FROM questions q JOIN topics t ON t.id = q.topic_id JOIN chapters c ON c.id = t.chapter_id
-         WHERE c.subject_id = s.id) total_questions
-      FROM subjects s ORDER BY s.name`)).rows, 60_000);
+  // The questions are counted in one pass, by topic, from an index alone (questions_counts). Counting topic by topic read almost every
+  // question from the disk, and on a busy server that took longer than the database allows (24 Dec: 10 s, and the list failed).
+  // The lists change a few times a day, and browsers keep them for 5 minutes as well.
+  const COUNTS = `counted AS MATERIALIZED (SELECT topic_id, count(*)::int total, count(*) FILTER (WHERE status = 'approved')::int approved,
+        count(*) FILTER (WHERE status = 'approved' AND approved_version IS NOT NULL)::int usable FROM questions GROUP BY topic_id)`;
+  const subjectList = kept(async () => (await db.query(`WITH ${COUNTS}
+      SELECT s.id, s.code, s.code AS slug, s.name, count(DISTINCT c.id)::int chapters, count(t.id)::int topics,
+        coalesce(sum(n.usable), 0)::int approved_questions, coalesce(sum(n.total), 0)::int total_questions
+      FROM subjects s LEFT JOIN chapters c ON c.subject_id = s.id LEFT JOIN topics t ON t.chapter_id = c.id LEFT JOIN counted n ON n.topic_id = t.id
+      GROUP BY s.id ORDER BY s.name`)).rows, 300_000);
   app.get('/api/v2/curriculum/subjects', async (_req, reply) => reply.header('cache-control', 'public, max-age=300').send({ subjects: await subjectList() }));
 
-  const topicTree = kept(async () => (await db.query(`SELECT s.id, s.code, s.name,
+  const topicTree = kept(async () => (await db.query(`WITH ${COUNTS}
+      SELECT s.id, s.code, s.name,
         coalesce(json_agg(json_build_object(
           'id', c.id, 'code', c.code, 'name', c.name, 'nameBn', c.name_bn, 'paper', c.paper, 'chapterNumber', c.chapter_number,
           'topics', coalesce((SELECT json_agg(json_build_object(
             'id', t.id, 'code', t.code, 'name', t.name, 'nameBn', t.name_bn,
-            'approvedQuestions', (SELECT count(*)::int FROM questions q WHERE q.topic_id = t.id AND q.status = 'approved'),
-            'totalQuestions', (SELECT count(*)::int FROM questions q WHERE q.topic_id = t.id)
-          ) ORDER BY t.sort_order, t.name) FROM topics t WHERE t.chapter_id = c.id), '[]')
+            'approvedQuestions', coalesce(n.approved, 0), 'totalQuestions', coalesce(n.total, 0)
+          ) ORDER BY t.sort_order, t.name) FROM topics t LEFT JOIN counted n ON n.topic_id = t.id WHERE t.chapter_id = c.id), '[]')
         ) ORDER BY c.paper NULLS FIRST, c.sort_order, c.name) FILTER (WHERE c.id IS NOT NULL), '[]') chapters
       FROM subjects s LEFT JOIN chapters c ON c.subject_id = s.id
-      GROUP BY s.id ORDER BY s.name`)).rows, 60_000);
+      GROUP BY s.id ORDER BY s.name`)).rows, 300_000);
   app.get('/api/v2/curriculum/tree', async (_req, reply) => reply.header('cache-control', 'public, max-age=300').send({ tree: await topicTree() }));
 
   app.get('/api/v2/curriculum/subjects/:id/chapters', async (req, reply) => {
