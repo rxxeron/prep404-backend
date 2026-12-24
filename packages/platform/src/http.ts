@@ -140,6 +140,8 @@ export function blockChecked(verify: Verifier, get: (key: string) => Promise<str
 }
 
 /** Query values that carry credentials; removed from logged URLs. */
+/** Asked every few seconds by machines: not worth a line. */
+const QUIET = new Set(['/health', '/metrics', '/_obs_auth/check', '/_db_auth/check']);
 const SECRET_QUERY = /([?&](?:token|access_token|refresh_token|apikey|key|code|signature|sig)=)[^&#]*/gi;
 export const redactUrl = (url: string) => url.replace(SECRET_QUERY, '$1[redacted]');
 
@@ -149,7 +151,8 @@ export function buildApp(service: string, verify: Verifier): FastifyInstance {
   initSentry(service);
   const app = Fastify({
     logger: { level: process.env.LOG_LEVEL ?? 'info', redact: ['req.headers.authorization'],
-      serializers: { req: (req: any) => ({ method: req.method, url: redactUrl(req.url ?? ''), hostname: req.hostname, remoteAddress: req.ip, remotePort: req.socket?.remotePort }) } },
+      base: { service } },
+    disableRequestLogging: true,                            // one line of our own per request, below
     genReqId: (req) => (req.headers['x-request-id'] as string) ?? randomUUID(),
     trustProxy: process.env.TRUST_PROXY === 'true',
     bodyLimit: 256 * 1024,
@@ -163,6 +166,14 @@ export function buildApp(service: string, verify: Verifier): FastifyInstance {
         throw new AppError(401, 'unauthenticated', 'invalid or expired token');
       }
     }
+  });
+  /** One line per request: what was asked, by whom, how it ended and how long it took. No bodies, no names, no internet addresses. */
+  app.addHook('onResponse', async (req, reply) => {
+    const route = req.routeOptions?.url ?? 'unknown address'; const status = reply.statusCode;
+    if (QUIET.has(route)) return;
+    let from: string | undefined; try { from = req.headers.origin ? new URL(req.headers.origin).hostname : undefined; } catch { from = undefined; }
+    req.log[status >= 500 ? 'error' : status >= 400 ? 'warn' : 'info']({ event: 'request', method: req.method, route, path: redactUrl(req.url ?? ''), status, ms: Math.round(reply.elapsedTime),
+      userId: req.principal?.userId, role: req.principal?.staffRole ?? undefined, from }, `${req.method} ${route} ${status}`);
   });
   app.setErrorHandler((err: any, req, reply) => {
     const safePath = redactUrl(req.url ?? '');

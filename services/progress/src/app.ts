@@ -7,7 +7,7 @@ import { settingsStore, CONFIG_TOPIC } from '../../../packages/platform/src/sett
 import { newCard, review as fsrsReview, preview as fsrsPreview, Ratings, type Card } from './fsrs.ts';
 import { buildPlan, reasonFor, type ExamMap, type FirstAnswer, type Move } from './plan.ts';
 import { isRight } from '../../../packages/platform/src/mastery.ts';
-import { AttemptGraded, PracticeGraded, StartTestGraded, ExamMapChanged, UserRegistered, UserDeleted, ConsentChanged, Topics, BattleFinished, BattleTopics } from '../../../packages/platform/src/contracts.ts';
+import { AttemptGraded, PracticeGraded, StartTestGraded, ExamMapChanged, ExamPublished, ExamCancelled, UserRegistered, UserDeleted, ConsentChanged, Topics, BattleFinished, BattleTopics } from '../../../packages/platform/src/contracts.ts';
 
 const DHAKA_OFFSET_MS = 6 * 3_600_000;                       // Asia/Dhaka has no DST
 export const dhakaDay = (d: Date) => new Date(d.getTime() + DHAKA_OFFSET_MS).toISOString().slice(0, 10);
@@ -235,7 +235,28 @@ export function createProgress(deps: { db: Db; bus: Bus; verify: Verifier; now?:
         else await q.query(`INSERT INTO learner_events (user_id, name, props) VALUES ($1, 'analytics_consent_granted', $2)`, [c.userId, JSON.stringify({ policyVersion: c.policyVersion })]);
         return;
       }
-      if (env.topic === Topics.attemptGraded) return applyGraded(q, env);
+      if (env.topic === Topics.attemptGraded) {
+        // a paper drawn for one learner is locked for everyone until that exam closes
+        const a = AttemptGraded.parse(env.payload);
+        await q.query(`INSERT INTO question_locks (question_id, exam_id, until) SELECT x, e.exam_id, e.closes_at FROM unnest($2::uuid[]) x, exam_ends e
+          WHERE e.exam_id = $1 AND e.closes_at > $3 ON CONFLICT DO NOTHING`, [a.examId, a.items.map((i) => i.questionId), now()]);
+        return applyGraded(q, env);
+      }
+      if (env.topic === Topics.examPublished) {
+        const p = ExamPublished.parse(env.payload); const ids = p.items.map((i) => i.questionId);
+        const { rows: newer } = await q.query(`INSERT INTO exam_ends VALUES ($1, $2, $3) ON CONFLICT (exam_id) DO UPDATE SET version = EXCLUDED.version, closes_at = EXCLUDED.closes_at
+          WHERE exam_ends.version <= EXCLUDED.version RETURNING 1`, [p.examId, p.version, p.closesAt]);
+        if (!newer.length) return;
+        if (ids.length) await q.query(`DELETE FROM question_locks WHERE exam_id = $1 AND NOT (question_id = ANY($2::uuid[]))`, [p.examId, ids]);
+        await q.query(`UPDATE question_locks SET until = $2 WHERE exam_id = $1`, [p.examId, p.closesAt]);
+        await q.query(`INSERT INTO question_locks (question_id, exam_id, until) SELECT x, $1, $3 FROM unnest($2::uuid[]) x ON CONFLICT DO NOTHING`, [p.examId, ids, p.closesAt]);
+        await q.query(`DELETE FROM exam_ends WHERE closes_at < $1`, [now()]);                      // closed: its locks go with it
+        return;
+      }
+      if (env.topic === Topics.examCancelled) {
+        await q.query(`DELETE FROM exam_ends WHERE exam_id = $1`, [ExamCancelled.parse(env.payload).examId]);
+        return;
+      }
       if (env.topic === Topics.practiceGraded) return applyPractice(q, env);
       if (env.topic === Topics.startTestGraded) return applyStartTest(q, env);
       if (env.topic === Topics.examMapChanged) {
@@ -279,7 +300,7 @@ export function createProgress(deps: { db: Db; bus: Bus; verify: Verifier; now?:
     });
   }
   deps.bus.subscribe('progress', [Topics.attemptGraded, Topics.practiceGraded, Topics.startTestGraded, Topics.examMapChanged, BattleTopics.battleFinished, Topics.userRegistered, Topics.userDeleted,
-    Topics.consentChanged, CONFIG_TOPIC], onEvent);
+    Topics.consentChanged, Topics.examPublished, Topics.examCancelled, CONFIG_TOPIC], onEvent);
 
   // ---------- learner API ----------
   app.get('/api/v2/me/progress', async (req) => {
@@ -395,6 +416,16 @@ export function createProgress(deps: { db: Db; bus: Bus; verify: Verifier; now?:
     });
   });
 
+  /** Assessment hides the questions of an exam that is still open, so they are neither offered nor counted here.
+   *  `id`: the question's column, `at`: the parameter with the time. */
+  const free = (id: string, at: string) => `NOT EXISTS (SELECT 1 FROM question_locks l WHERE l.question_id = ${id} AND l.until > ${at})`;
+  /** How many of a learner's open mistakes wait for an exam to close, and when the first ones open. */
+  const lockedOf = async (userId: string, t: Date) => {
+    const { rows: [r] } = await db.query<any>(`SELECT count(DISTINCT v.question_id)::int n, min(l.until) until FROM mistake_vault v JOIN question_locks l ON l.question_id = v.question_id AND l.until > $2
+      WHERE v.user_id = $1 AND v.resolved_at IS NULL`, [userId, t]);
+    return { questions: r.n as number, until: r.until as Date | null };
+  };
+
   /** The learner's plan: what to work on, most to win first, each with one line that says why. `plan` is null until a starting test
    *  is done. Names of topics and subjects come from GET /api/v2/curriculum/tree. */
   app.get('/api/v2/me/plan', async (req, reply) => {
@@ -410,13 +441,14 @@ export function createProgress(deps: { db: Db; bus: Bus; verify: Verifier; now?:
   /** Everything the Today screen needs in one call: the goal so far, streak, reviews due, and one next step. */
   app.get('/api/v2/me/today', async (req) => {
     const me = user(req); const t = now(); const day = dhakaDay(t);
-    const [goal, act, stats, due, vault, weak] = await Promise.all([
+    const [goal, act, stats, due, vault, weak, locked] = await Promise.all([
       goalOf(db, me.userId),
       db.query<any>(`SELECT seconds, questions FROM daily_activity WHERE user_id = $1 AND day = $2`, [me.userId, day]),
       db.query<any>(`SELECT current_streak, last_active_day::text last_active_day FROM learner_stats WHERE user_id = $1`, [me.userId]),
-      db.query<any>(`SELECT count(*)::int n FROM fsrs_cards WHERE user_id = $1 AND due_at <= $2`, [me.userId, t]),
-      db.query<any>(`SELECT topic_id, count(*)::int n FROM mistake_vault WHERE user_id = $1 AND resolved_at IS NULL GROUP BY topic_id ORDER BY n DESC, topic_id LIMIT 1`, [me.userId]),
+      db.query<any>(`SELECT count(*)::int n FROM fsrs_cards c WHERE user_id = $1 AND due_at <= $2 AND ${free('c.question_id', '$2')}`, [me.userId, t]),
+      db.query<any>(`SELECT topic_id, count(*)::int n FROM mistake_vault v WHERE user_id = $1 AND resolved_at IS NULL AND ${free('v.question_id', '$2')} GROUP BY topic_id ORDER BY n DESC, topic_id LIMIT 1`, [me.userId, t]),
       db.query<any>(`SELECT topic_id FROM topic_mastery WHERE user_id = $1 AND seen >= 3 ORDER BY ewma, topic_id LIMIT 1`, [me.userId]),
+      lockedOf(me.userId, t),
     ]);
     const doneMinutes = Math.floor(Number(act.rows[0]?.seconds ?? 0) / 60);
     const s = stats.rows[0];
@@ -435,6 +467,7 @@ export function createProgress(deps: { db: Db; bus: Bus; verify: Verifier; now?:
       goal: { ...goal, doneMinutes, met: doneMinutes >= goal.dailyMinutes },
       streak: { current: alive ? s.current_streak : 0, activeToday: s?.last_active_day === day },
       review: { due: reviewDue, minutes: Math.ceil((reviewDue * cardSec) / 60) },
+      locked,
       nextStep: { ...nextStep, minutes: Math.max(1, Math.round((nextStep.questions * qSec) / 60)) } };
   });
 
@@ -447,9 +480,11 @@ export function createProgress(deps: { db: Db; bus: Bus; verify: Verifier; now?:
   app.get('/api/v2/me/review/due', async (req) => {
     const me = user(req); const t = now();
     const { limit } = z.object({ limit: z.coerce.number().int().min(1).max(50).default(20) }).parse(req.query);
-    const { rows } = await db.query<any>(`SELECT * FROM fsrs_cards WHERE user_id = $1 AND due_at <= $2 ORDER BY due_at, question_id LIMIT $3`, [me.userId, t, limit]);
-    const { rows: [n] } = await db.query<any>(`SELECT count(*)::int total FROM fsrs_cards WHERE user_id = $1 AND due_at <= $2`, [me.userId, t]);
-    return { total: n.total, cards: rows.map((c) => ({ questionId: c.question_id, version: c.version, source: c.source, firstMissedAt: c.created_at,
+    const { rows } = await db.query<any>(`SELECT * FROM fsrs_cards c WHERE user_id = $1 AND due_at <= $2 AND ${free('c.question_id', '$2')} ORDER BY due_at, question_id LIMIT $3`, [me.userId, t, limit]);
+    const { rows: [n] } = await db.query<any>(`SELECT count(*) FILTER (WHERE ${free('c.question_id', '$2')})::int total, count(*)::int every,
+        (SELECT min(l.until) FROM question_locks l JOIN fsrs_cards d ON d.question_id = l.question_id WHERE d.user_id = $1 AND d.due_at <= $2 AND l.until > $2) until
+      FROM fsrs_cards c WHERE user_id = $1 AND due_at <= $2`, [me.userId, t]);
+    return { total: n.total, locked: { cards: n.every - n.total, until: n.until }, cards: rows.map((c) => ({ questionId: c.question_id, version: c.version, source: c.source, firstMissedAt: c.created_at,
       reps: c.reps, lapses: c.lapses, nextInDays: fsrsPreview(cardOf(c), t) })) };
   });
 
@@ -505,28 +540,30 @@ export function createProgress(deps: { db: Db; bus: Bus; verify: Verifier; now?:
   app.get('/api/v2/me/vault', async (req) => {
     const me = user(req);
     const f = z.object({ kind: z.enum(['wrong', 'skipped']).optional(), topicId: z.coerce.number().int().optional() }).parse(req.query);
-    const { rows } = await db.query(`SELECT question_id, topic_id, kind, times, last_at FROM mistake_vault
-      WHERE user_id = $1 AND resolved_at IS NULL AND ($2::text IS NULL OR kind = $2) AND ($3::int IS NULL OR topic_id = $3)
-      ORDER BY times DESC, last_at DESC LIMIT 100`, [me.userId, f.kind ?? null, f.topicId ?? null]);
-    return { items: rows };
+    const t = now();
+    const { rows } = await db.query(`SELECT question_id, topic_id, kind, times, last_at FROM mistake_vault v
+      WHERE user_id = $1 AND resolved_at IS NULL AND ($2::text IS NULL OR kind = $2) AND ($3::int IS NULL OR topic_id = $3) AND ${free('v.question_id', '$4')}
+      ORDER BY times DESC, last_at DESC LIMIT 100`, [me.userId, f.kind ?? null, f.topicId ?? null, t]);
+    return { items: rows, locked: await lockedOf(me.userId, t) };
   });
 
-  /** Open mistakes per topic, most first; resolved counts show progress made. */
+  /** Open mistakes per topic, most first; resolved counts show progress made. Locked ones are counted apart. */
   app.get('/api/v2/me/vault/summary', async (req) => {
-    const me = user(req);
-    const { rows } = await db.query<any>(`SELECT topic_id, count(*) FILTER (WHERE resolved_at IS NULL)::int open,
-        count(*) FILTER (WHERE resolved_at IS NULL AND kind = 'wrong')::int wrong, count(*) FILTER (WHERE resolved_at IS NULL AND kind = 'skipped')::int skipped,
+    const me = user(req); const t = now();
+    const { rows } = await db.query<any>(`SELECT topic_id, count(*) FILTER (WHERE resolved_at IS NULL AND ok)::int open,
+        count(*) FILTER (WHERE resolved_at IS NULL AND ok AND kind = 'wrong')::int wrong, count(*) FILTER (WHERE resolved_at IS NULL AND ok AND kind = 'skipped')::int skipped,
         count(*) FILTER (WHERE resolved_at IS NOT NULL)::int resolved
-      FROM mistake_vault WHERE user_id = $1 GROUP BY topic_id ORDER BY open DESC, topic_id`, [me.userId]);
-    return { totals: { open: rows.reduce((a, r) => a + r.open, 0), resolved: rows.reduce((a, r) => a + r.resolved, 0) }, topics: rows };
+      FROM (SELECT v.*, ${free('v.question_id', '$2')} ok FROM mistake_vault v WHERE user_id = $1) v GROUP BY topic_id ORDER BY open DESC, topic_id`, [me.userId, t]);
+    return { totals: { open: rows.reduce((a, r) => a + r.open, 0), resolved: rows.reduce((a, r) => a + r.resolved, 0) }, locked: await lockedOf(me.userId, t),
+      topics: rows.filter((r) => r.open || r.resolved) };
   });
 
   /** Mastery per topic the learner has touched. Names come from GET /api/v2/curriculum (the app joins by topicId). */
   app.get('/api/v2/me/practice-map', async (req) => {
     const me = user(req);
     const { rows } = await db.query<any>(`SELECT m.topic_id, m.seen, m.correct, m.ewma, m.updated_at,
-        (SELECT count(*)::int FROM mistake_vault v WHERE v.user_id = m.user_id AND v.topic_id = m.topic_id AND v.resolved_at IS NULL) open_mistakes
-      FROM topic_mastery m WHERE m.user_id = $1 ORDER BY m.topic_id`, [me.userId]);
+        (SELECT count(*)::int FROM mistake_vault v WHERE v.user_id = m.user_id AND v.topic_id = m.topic_id AND v.resolved_at IS NULL AND ${free('v.question_id', '$2')}) open_mistakes
+      FROM topic_mastery m WHERE m.user_id = $1 ORDER BY m.topic_id`, [me.userId, now()]);
     const level = (r: any) => r.seen < 5 ? 'new' : r.ewma >= 0.85 ? 'mastered' : r.ewma >= 0.6 ? 'strong' : r.ewma >= 0.35 ? 'learning' : 'weak';
     return { nodes: rows.map((r) => ({ topicId: r.topic_id, seen: r.seen, correct: r.correct, mastery: Math.round(r.ewma * 100) / 100,
       level: level(r), openMistakes: r.open_mistakes, lastPractisedAt: r.updated_at })) };
@@ -890,7 +927,7 @@ export function createProgress(deps: { db: Db; bus: Bus; verify: Verifier; now?:
       queryProm('sum(prep404_ai_requests_total)'),
       queryProm('sum(prep404_ai_errors_total)'),
       queryProm('sum(prep404_ai_handovers_total)'),
-      queryProm('histogram_quantile(0.95, sum(rate(prep404_ai_latency_ms_bucket[15m])) by (le))'),
+      queryProm('max(prep404_ai_latency_p95_ms)'),
     ]);
     const scalar = (res: any[] | null) => (res && res[0]?.value?.[1] != null ? Number(res[0].value[1]) : null);
     reply.header('cache-control', 'no-store');
