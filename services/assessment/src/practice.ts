@@ -10,6 +10,7 @@ import { user, notFound, conflict, AppError } from '../../../packages/platform/s
 import { QuestionApproved, QuestionWithdrawn, PracticeGraded, Topics } from '../../../packages/platform/src/contracts.ts';
 import { grade } from './grading.ts';
 import { NOT_HELD } from './pools.ts';
+import { familiesFor, markFresh, seenFamilies } from './seen.ts';
 
 const StartIn = z.discriminatedUnion('mode', [
   z.object({ mode: z.literal('topic'), topicId: z.number().int(), size: z.number().int().min(1).max(50).default(10),
@@ -74,7 +75,10 @@ export function practice(app: FastifyInstance, deps: { db: Db; now: () => Date; 
     const rows = await itemsOf(s.id);
     const items = rows.map((r) => ({ position: r.position, questionId: r.question_id, topicId: r.topic_id, passageId: r.passage_id, stem: r.stem,
       options: typeof r.options === 'string' ? JSON.parse(r.options) : r.options }));
-    const base = { sessionId: s.id, mode: s.mode, status: s.status, startedAt: s.started_at, items };
+    const family = await familiesFor(db, rows.map((r) => r.question_id)); const seen = await seenFamilies(db, s.user_id, s.id);
+    const base = { sessionId: s.id, mode: s.mode, status: s.status, startedAt: s.started_at, items,
+      /** how many of these the learner has met before: they help to remember, but do not count for the plan */
+      seenBefore: rows.filter((r) => seen.has(family.get(r.question_id)!)).length };
     if (s.status !== 'graded') {
       // resuming: answers already checked one at a time come back with their feedback (keys of reserved questions stay hidden)
       const done = rows.filter((r) => r.chosen != null);
@@ -112,12 +116,14 @@ export function practice(app: FastifyInstance, deps: { db: Db; now: () => Date; 
       const order = new Map(b.questionIds.map((id, i) => [id, i])); rows.sort((x, y) => order.get(x.question_id)! - order.get(y.question_id)!);
     } else {
       const topics = b.mode === 'topic' ? [b.topicId] : b.topicIds;
-      // questions known to be about the topic; first the ones this learner has not practised in their last 20 sessions, then trusted ones
-      ({ rows } = await db.query(`SELECT b.question_id, b.version, b.topic_id FROM question_versions b
-        WHERE b.topic_id = ANY($2::int[]) AND b.is_current AND b.topic_sure AND ($3::text IS NULL OR b.difficulty = $3) AND ${NOT_RESERVED} AND ${NOT_HELD}
-        ORDER BY EXISTS (SELECT 1 FROM practice_items pi WHERE pi.question_id = b.question_id AND pi.session_id IN
-          (SELECT id FROM practice_sessions WHERE user_id = $4 ORDER BY started_at DESC LIMIT 20)), b.trust = 0, random()
-        LIMIT $5`, [t, topics, b.mode === 'topic' ? b.difficulty ?? null : null, me.userId, b.size]));
+      // questions known to be about the topic; first ones never shown to this learner in any mode, trusted before others. When those run
+      // out the ones seen longest ago come back, and the session says how many: those answers no longer count for the plan.
+      const { rows: all } = await db.query<any>(`SELECT b.question_id, b.version, b.topic_id, b.trust = 0 plain, coalesce(f.family_id, b.question_id) family FROM question_versions b
+          LEFT JOIN question_families f ON f.question_id = b.question_id
+        WHERE b.topic_id = ANY($2::int[]) AND b.is_current AND b.topic_sure AND ($3::text IS NULL OR b.difficulty = $3) AND ${NOT_RESERVED} AND ${NOT_HELD} ORDER BY random()`,
+        [t, topics, b.mode === 'topic' ? b.difficulty ?? null : null]);
+      const seen = await seenFamilies(db, me.userId); const when = (r: any) => seen.get(r.family)?.last.getTime() ?? 0; const taken = new Set<string>();
+      rows = all.sort((x, y) => when(x) - when(y) || Number(x.plain) - Number(y.plain)).filter((r) => !taken.has(r.family) && taken.add(r.family)).slice(0, b.size);
     }
     if (!rows.length) throw new AppError(409, 'no_questions', 'no practice questions are available for this selection yet');
     const id = randomUUID();
@@ -184,7 +190,7 @@ export function practice(app: FastifyInstance, deps: { db: Db; now: () => Date; 
       if (!r) throw notFound('question in this session');
       if (b.chosen > r.n_options) throw new AppError(400, 'invalid_option', `this question has ${r.n_options} options`);
       if (r.chosen != null && r.chosen !== b.chosen) throw conflict('already_answered', 'this question was already answered');
-      if (r.chosen == null) await q.query(`UPDATE practice_items SET chosen = $3, answer_ms = $4 WHERE session_id = $1 AND position = $2`, [id, position, b.chosen, b.ms]);
+      if (r.chosen == null) await q.query(`UPDATE practice_items SET chosen = $3, answer_ms = $4, answered_at = $5 WHERE session_id = $1 AND position = $2`, [id, position, b.chosen, b.ms, now()]);
       return feedback(r, b.chosen, (await reservedOf(q, [r.question_id])).has(r.question_id));
     });
   });
@@ -198,7 +204,7 @@ export function practice(app: FastifyInstance, deps: { db: Db; now: () => Date; 
       if (s.status === 'graded') return s;                                     // resubmit returns the stored result
       if (a.answers.length !== s.item_count || a.answerMs.length !== s.item_count)
         throw new AppError(400, 'invalid_answers', `expected ${s.item_count} answers`);
-      const { rows: its } = await q.query<any>(`SELECT v.question_id, v.version, v.topic_id, v.correct_option, v.difficulty, i.chosen, i.answer_ms FROM practice_items i
+      const { rows: its } = await q.query<any>(`SELECT v.question_id, v.version, v.topic_id, v.correct_option, v.difficulty, i.chosen, i.answer_ms, i.answered_at FROM practice_items i
         JOIN question_versions v ON v.question_id = i.question_id AND v.version = i.version WHERE i.session_id = $1 ORDER BY i.position`, [id]);
       // answers already checked one at a time are final: the learner saw the key, so they can't be changed now
       a.answers = a.answers.map((x, i) => its[i].chosen ?? x);
@@ -209,7 +215,7 @@ export function practice(app: FastifyInstance, deps: { db: Db; now: () => Date; 
       const { rows: [u] } = await q.query<any>(`UPDATE practice_sessions SET status = 'graded', answers = $2, answer_ms = $3, correct_count = $4,
         wrong_count = $5, skipped_count = $6, graded_at = $7 WHERE id = $1 RETURNING *`, [id, a.answers, a.answerMs, g.correct, g.wrong, g.skipped, at]);
       await emit(q, Topics.practiceGraded, id, PracticeGraded.parse({ sessionId: id, userId: me.userId, mode: s.mode, correct: g.correct,
-        wrong: g.wrong, skipped: g.skipped, gradedAt: at.toISOString(), durationMs: a.answerMs.reduce((x, y) => x + y, 0), items: g.items }));
+        wrong: g.wrong, skipped: g.skipped, gradedAt: at.toISOString(), durationMs: a.answerMs.reduce((x, y) => x + y, 0), items: await markFresh(q, me.userId, id, g.items, its.map((r) => r.answered_at)) }));
       return u;
     });
     return view(s);

@@ -5,7 +5,7 @@ import type { Db, Queryable } from '../../../packages/platform/src/db.ts';
 import type { KV } from '../../../packages/platform/src/kv.ts';
 import { emit, audit, consumeOnce, type Bus, type EventEnvelope } from '../../../packages/platform/src/events.ts';
 import { buildApp, user, requirePermission, notFound, conflict, AppError, type Verifier } from '../../../packages/platform/src/http.ts';
-import { ExamPublished, ExamCancelled, AttemptGraded, UserRegistered, ProfileChanged, UserDeleted, Topics } from '../../../packages/platform/src/contracts.ts';
+import { ExamPublished, ExamCancelled, AttemptGraded, UserRegistered, ProfileChanged, UserDeleted, QuestionsShown, Topics } from '../../../packages/platform/src/contracts.ts';
 import { publicName } from '../../../packages/platform/src/names.ts';
 import { examHandedIn, examStarted } from '../../../packages/platform/src/exam-running.ts';
 import { grade, type PaperKey } from './grading.ts';
@@ -14,6 +14,7 @@ import { practice, upsertVersion } from './practice.ts';
 import { paperCache, publicItem, type Ref } from './papers.ts';
 import { startTest } from './start-test.ts';
 import { questionPools } from './pools.ts';
+import { markFresh } from './seen.ts';
 import { settingsStore, CONFIG_TOPIC } from '../../../packages/platform/src/settings.ts';
 
 export const GRADE_QUEUE = 'q:grade';
@@ -129,6 +130,10 @@ export function createAssessment(deps: { db: Db; kv: KV; bus: Bus; verify: Verif
         if (p.institutionCode && !p.dynamic) after.push(async () => { start.forgetPools(); await start.sendMaps({ institution: p.institutionCode }); });
       } else if (env.topic === Topics.blueprintPublished) {
         await start.onBlueprint(q, env.payload); after.push(async () => { start.forgetPools(); await start.sendMaps({ code: (env.payload as any).code }); });
+      } else if (env.topic === Topics.questionsShown) {
+        const p = QuestionsShown.parse(env.payload);
+        await q.query(`INSERT INTO shown_elsewhere (user_id, question_id, place, at) SELECT u, x, $3, $4 FROM unnest($1::uuid[]) u CROSS JOIN unnest($2::uuid[]) x
+          ON CONFLICT DO NOTHING`, [p.userIds, p.questionIds, p.place, p.at]);
       } else if (env.topic === CONFIG_TOPIC) {
         await cfg.apply(q, env.payload);
       } else if (env.topic === Topics.userRegistered || env.topic === Topics.profileChanged) {
@@ -139,7 +144,7 @@ export function createAssessment(deps: { db: Db; kv: KV; bus: Bus; verify: Verif
         // exam results stay (removing them would shift everyone else's rank); the name goes, so boards show "Deleted learner".
         // What only this learner ever saw goes too: practice, hints they opened and their printed sheets.
         const { userId } = UserDeleted.parse(env.payload);
-        for (const t of ['learner_names', 'practice_sessions', 'hint_reveals', 'omr_attempts', 'omr_packs']) await q.query(`DELETE FROM ${t} WHERE user_id = $1`, [userId]);
+        for (const t of ['learner_names', 'practice_sessions', 'hint_reveals', 'omr_attempts', 'omr_packs', 'shown_elsewhere']) await q.query(`DELETE FROM ${t} WHERE user_id = $1`, [userId]);
         await start.forget(q, userId);
       } else if (env.topic === Topics.questionApproved || env.topic === Topics.questionWithdrawn) {
         await practiceMod.onBankEvent(q, env); after.push(() => papers.forgetPools());
@@ -156,7 +161,7 @@ export function createAssessment(deps: { db: Db; kv: KV; bus: Bus; verify: Verif
     for (const f of after) await f();
   }
   bus.subscribe('assessment', [Topics.examPublished, Topics.examCancelled, Topics.questionApproved, Topics.questionWithdrawn,
-    Topics.userRegistered, Topics.profileChanged, Topics.userDeleted, Topics.blueprintPublished, CONFIG_TOPIC], onEvent);
+    Topics.userRegistered, Topics.profileChanged, Topics.userDeleted, Topics.blueprintPublished, Topics.questionsShown, CONFIG_TOPIC], onEvent);
 
   // ---------- grading (worker + sync fallback share this) ----------
   async function gradeAttempt(attemptId: string, fallback?: { answers: number[]; answerMs: number[]; idem?: string; hash?: Buffer }) {
@@ -191,7 +196,7 @@ export function createAssessment(deps: { db: Db; kv: KV; bus: Bus; verify: Verif
         [attemptId, answers, answerMs, g.correct, g.wrong, g.skipped, g.score, gradedAt, set!.idem ?? null, set!.hash ?? null, a.started_at]);
       const evt = AttemptGraded.parse({ attemptId, examId: a.exam_id, userId: a.user_id, isRanked: a.is_ranked, score: g.score,
         correct: g.correct, wrong: g.wrong, skipped: g.skipped, gradedAt: gradedAt.toISOString(),
-        durationMs: gradedAt.getTime() - new Date(a.started_at).getTime(), items: g.items });
+        durationMs: gradedAt.getTime() - new Date(a.started_at).getTime(), items: await markFresh(q, a.user_id, attemptId, g.items) });
       await emit(q, Topics.attemptGraded, attemptId, evt);
       return { ...evt, items: undefined };
     });

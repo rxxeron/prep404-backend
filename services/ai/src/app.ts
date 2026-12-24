@@ -3,9 +3,9 @@
 import { z } from 'zod';
 import type { FastifyReply } from 'fastify';
 import type { Db, Queryable } from '../../../packages/platform/src/db.ts';
-import { consumeOnce, audit, type Bus, type EventEnvelope } from '../../../packages/platform/src/events.ts';
+import { consumeOnce, audit, emit, type Bus, type EventEnvelope } from '../../../packages/platform/src/events.ts';
 import { buildApp, user, requirePermission, notFound, conflict, AppError, type Verifier } from '../../../packages/platform/src/http.ts';
-import { Topics, UserDeleted, BattleTopics, EntitlementChanged } from '../../../packages/platform/src/contracts.ts';
+import { Topics, UserDeleted, QuestionsShown, BattleTopics, EntitlementChanged } from '../../../packages/platform/src/contracts.ts';
 import { examRunning } from '../../../packages/platform/src/exam-running.ts';
 import type { KV } from '../../../packages/platform/src/kv.ts';
 import { AiMetricsTracker, evaluateHandover, toPrometheusText, type HandoverDecision } from './telemetry.ts';
@@ -94,8 +94,13 @@ export function createAi(deps: { db: Db; bus: Bus; verify: Verifier; kv?: Pick<K
     const me = user(req);
     const b = z.object({ persona: z.enum(['tutor', 'bhaiya_mentor']), questionId: z.string().uuid().optional(),
       questionVersion: z.number().int().min(1).optional() }).parse(req.body);   // the version the learner is looking at, when known
-    const { rows: [c] } = await db.query<any>(`INSERT INTO conversations (user_id, persona, question_id, question_version) VALUES ($1, $2, $3, $4) RETURNING id`,
-      [me.userId, b.persona, b.questionId ?? null, b.questionId ? b.questionVersion ?? null : null]);
+    const c = await db.tx(async (q) => {
+      const { rows: [c] } = await q.query<any>(`INSERT INTO conversations (user_id, persona, question_id, question_version) VALUES ($1, $2, $3, $4) RETURNING id`,
+        [me.userId, b.persona, b.questionId ?? null, b.questionId ? b.questionVersion ?? null : null]);
+      // talked over with the tutor: a later answer to it no longer shows what the learner knows alone
+      if (b.questionId) await emit(q, Topics.questionsShown, c.id, QuestionsShown.parse({ userIds: [me.userId], questionIds: [b.questionId], place: 'chat', at: new Date().toISOString() }));
+      return c;
+    });
     return reply.status(201).send({ conversationId: c.id });
   });
 

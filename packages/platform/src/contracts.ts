@@ -32,7 +32,9 @@ export const AttemptGraded = z.object({
   score: z.number(), correct: z.number().int(), wrong: z.number().int(), skipped: z.number().int(),
   gradedAt: z.string(), durationMs: z.number().int(),
   items: z.array(z.object({ questionId: z.string().uuid(), version: z.number().int(), topicId: z.number().int(), chosen: z.number().int(), correctOption: z.number().int(), ms: z.number().int(),
-    difficulty: z.enum(['easy', 'medium', 'hard']).optional() })),
+    difficulty: z.enum(['easy', 'medium', 'hard']).optional(),
+    /** false: this learner had seen the question (or a copy of it) before, or had help with it */
+    fresh: z.boolean().optional() })),
 });
 
 /** content → assessment, battle: a new approved version becomes the current one. */
@@ -78,6 +80,8 @@ export const ExamMapChanged = z.object({
   topics: z.array(z.object({ topicId: z.number().int(), subjectCode: z.string(), marks: z.number(), from: z.enum(['past_papers', 'even']) })),
 });
 
+/** battle, ai → assessment: questions somebody was shown there. */
+export const QuestionsShown = z.object({ userIds: z.array(z.string().uuid()).min(1), questionIds: z.array(z.string().uuid()).min(1), place: z.enum(['battle', 'chat']), at: z.string() });
 /** assessment → battle: questions that only milestone checks may show, and ones that are free again. */
 export const QuestionsHeld = z.object({ hold: z.array(z.string().uuid()), free: z.array(z.string().uuid()) });
 
@@ -90,7 +94,7 @@ export const Topics = {
   questionApproved: 'question.approved', questionWithdrawn: 'question.withdrawn', practiceGraded: 'practice.graded',
   blueprintPublished: 'blueprint.published', profileChanged: 'user.profile_changed', cardChanged: 'user.card_changed', staffAudited: 'staff.audited',
   consentChanged: 'user.consent_changed', catalogChanged: 'catalog.changed',
-  startTestGraded: 'start_test.graded', examMapChanged: 'exam_map.changed', questionsHeld: 'questions.held',
+  startTestGraded: 'start_test.graded', examMapChanged: 'exam_map.changed', questionsHeld: 'questions.held', questionsShown: 'questions.shown',
 } as const;
 /** Any service → identity.audit_log: one place to see every staff action. */
 export const StaffAudited = z.object({ actorId: z.string().uuid(), action: z.string().max(80), targetType: z.string().max(40),

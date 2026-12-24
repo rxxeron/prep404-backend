@@ -8,7 +8,7 @@ const WS_PROTOCOL = 'prep404.bearer';
 import type { Db } from '../../../packages/platform/src/db.ts';
 import { emit, consumeOnce, type Bus, type EventEnvelope } from '../../../packages/platform/src/events.ts';
 import { buildApp, user, requirePermission, notFound, AppError, type Verifier } from '../../../packages/platform/src/http.ts';
-import { ExamPublished, ExamCancelled, QuestionApproved, QuestionWithdrawn, QuestionsHeld, BlueprintPublished, UserDeleted, Topics, BattleFinished, BattleTopics } from '../../../packages/platform/src/contracts.ts';
+import { ExamPublished, ExamCancelled, QuestionApproved, QuestionWithdrawn, QuestionsHeld, QuestionsShown, BlueprintPublished, UserDeleted, Topics, BattleFinished, BattleTopics } from '../../../packages/platform/src/contracts.ts';
 import { BattleEngine, elo, type FinishedMatch, type Schedule } from './engine.ts';
 
 const ClientMsg = z.discriminatedUnion('type', [
@@ -44,6 +44,7 @@ export function createBattle(deps: { db: Db; bus: Bus; verify: Verifier; schedul
         await q.query(`UPDATE ratings SET rating = $3, matches = matches + 1, wins = wins + $4, updated_at = now() WHERE user_id = $1 AND format_code = $2`,
           [p.userId, format, after.get(p.userId), placement(p.userId) === 1 ? 1 : 0]);
       }
+      if (m.questions.length) await emit(q, Topics.questionsShown, m.matchId, QuestionsShown.parse({ userIds: ids, questionIds: m.questions.map((x) => x.questionId), place: 'battle', at: m.finishedAt.toISOString() }));
       await emit(q, BattleTopics.battleFinished, m.matchId, BattleFinished.parse({ matchId: m.matchId, formatCode: format, finishedAt: m.finishedAt.toISOString(),
         players: m.players.map((p) => ({ userId: p.userId, placement: placement(p.userId), score: p.score, correct: p.correct, ratingAfter: after.get(p.userId)! })) }));
     });
