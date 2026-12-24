@@ -5,6 +5,7 @@ import { ZodError, type ZodTypeAny, type z } from 'zod';
 import { randomUUID } from 'node:crypto';
 import { initSentry, captureUnhandled } from './sentry.ts';
 import { normalizeAccess, type PortalAccess } from './access.ts';
+import { featureOf, isOff, OFF_MESSAGE } from './switches.ts';
 
 export class AppError extends Error {
   constructor(public status: number, public code: string, message: string, public headers: Record<string, string> = {}) { super(message); }
@@ -166,6 +167,11 @@ export function buildApp(service: string, verify: Verifier): FastifyInstance {
         throw new AppError(401, 'unauthenticated', 'invalid or expired token');
       }
     }
+  });
+  // 403, not 503: apps show the reason of a refusal, and take a server error for a lost connection
+  app.addHook('onRequest', async (req) => {
+    const feature = featureOf(req.method, req.url ?? '');
+    if (feature && await isOff(feature)) throw new AppError(403, 'feature_off', OFF_MESSAGE);
   });
   /** One line per request: what was asked, by whom, how it ended and how long it took. No bodies, no names, no internet addresses. */
   app.addHook('onResponse', async (req, reply) => {

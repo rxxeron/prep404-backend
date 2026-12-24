@@ -9,6 +9,7 @@ import type { Db } from '../../../packages/platform/src/db.ts';
 import { emit, consumeOnce, type Bus, type EventEnvelope } from '../../../packages/platform/src/events.ts';
 import { buildApp, user, requirePermission, notFound, AppError, type Verifier } from '../../../packages/platform/src/http.ts';
 import { ExamPublished, ExamCancelled, QuestionApproved, QuestionWithdrawn, QuestionsHeld, QuestionsShown, BlueprintPublished, UserDeleted, Topics, BattleFinished, BattleTopics } from '../../../packages/platform/src/contracts.ts';
+import { isOff } from '../../../packages/platform/src/switches.ts';
 import { BattleEngine, elo, type FinishedMatch, type Schedule } from './engine.ts';
 
 const ClientMsg = z.discriminatedUnion('type', [
@@ -140,6 +141,8 @@ export function createBattle(deps: { db: Db; bus: Bus; verify: Verifier; schedul
   async function handle(userId: string, send: (m: object) => void, raw: unknown, open: () => boolean = () => true) {
     const parsed = ClientMsg.safeParse(raw); if (!parsed.success) return send({ type: 'ERROR', code: 'bad_message' });
     const m = parsed.data;
+    // a duel that runs goes on; no new one begins while duels are switched off
+    if ((m.type === 'QUEUE' || m.type === 'CREATE_ROOM' || m.type === 'JOIN_ROOM') && await isOff('battles')) return send({ type: 'ERROR', code: 'feature_off' });
     if ((m.type === 'QUEUE' || m.type === 'CREATE_ROOM') && m.format &&
         !(await db.query(`SELECT 1 FROM formats WHERE code = $1 AND is_active`, [m.format])).rows.length) return send({ type: 'ERROR', code: 'unknown_format' });
     if (!open()) return;
