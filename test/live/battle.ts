@@ -158,7 +158,7 @@ async function practiceSmoke() {
   const banked = await until(async () => (await sql.query(`SELECT count(*)::int n FROM (SELECT DISTINCT question_id FROM assessment.question_versions WHERE is_current AND question_id = ANY($1::uuid[])) x`, [ids])).rows[0].n === 3);
   check(banked, 'question.approved crossed content -> assessment practice bank');
   const me = randomUUID(), tok = await token(me);
-  const s = await call(GW, 'POST', '/api/v2/practice/sessions', tok, { mode: 'vault', questionIds: ids });
+  const s = await call(GW, 'POST', '/api/v2/practice/sessions', tok, { mode: 'vault', questionIds: ids, newQuestions: false });
   check(s.status === 201 && s.body.items.length === 3, `practice session via gateway (${s.status})`);
   const r = await call(GW, 'POST', `/api/v2/practice/sessions/${s.body.sessionId}/submit`, tok, { answers: [2, 1, 0], answerMs: [1000, 1000, 0] });
   check(r.status === 200 && r.body.correct === 1 && r.body.review.length === 3, 'instant grade with review');

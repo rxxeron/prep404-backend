@@ -33,7 +33,7 @@ export function createProgress(deps: { db: Db; bus: Bus; verify: Verifier; now?:
   const cfg = settingsStore(db);
 
   type Activity = { userId: string; sourceId: string; gradedAt: string; correct: number; wrong: number; durationMs: number;
-    items: { questionId: string; version: number; topicId: number; chosen: number; correctOption: number; ms: number; difficulty?: 'easy' | 'medium' | 'hard'; fresh?: boolean }[];
+    items: { questionId: string; version: number; topicId: number; chosen: number; correctOption: number; ms: number; difficulty?: 'easy' | 'medium' | 'hard'; fresh?: boolean; standsFor?: string }[];
     xp: number; reason: 'attempt' | 'practice'; ranked: boolean };
 
   async function applyGraded(q: Queryable, e: EventEnvelope) {
@@ -151,7 +151,11 @@ export function createProgress(deps: { db: Db; bus: Bus; verify: Verifier; now?:
       [p.userId, [...byTopic.keys()], [...byTopic.values()].map((v) => v.seen), [...byTopic.values()].map((v) => v.correct)]);
 
     // mistake vault: wrong/skipped enter (or re-open); correct answers resolve
-    const missed = p.items.filter((i) => i.chosen !== i.correctOption);
+    // a new question given for a mistake speaks for that mistake: right clears it, wrong keeps it open and adds no second entry
+    const stood = p.items.filter((i) => i.standsFor && i.chosen !== i.correctOption).map((i) => i.standsFor!);
+    const kept = new Set((stood.length ? (await q.query<any>(`UPDATE mistake_vault SET resolved_at = NULL, times = times + 1, last_at = now(), graded_at = $3
+      WHERE user_id = $1 AND question_id = ANY($2::uuid[]) AND coalesce(graded_at, '-infinity') <= $3 RETURNING question_id`, [p.userId, stood, p.gradedAt])).rows : []).map((r) => r.question_id));
+    const missed = p.items.filter((i) => i.chosen !== i.correctOption && !(i.standsFor && kept.has(i.standsFor)));
     // results apply in grading order: an older miss delivered late still counts, but never reopens a newer resolution
     if (missed.length) await q.query(
       `INSERT INTO mistake_vault (user_id, question_id, version, topic_id, kind, graded_at) SELECT $1, qid, v, tid, k, $6 FROM unnest($2::uuid[], $3::int[], $4::int[], $5::text[]) AS x(qid, v, tid, k)
@@ -162,7 +166,7 @@ export function createProgress(deps: { db: Db; bus: Bus; verify: Verifier; now?:
          resolved_at = CASE WHEN newer THEN NULL ELSE mistake_vault.resolved_at END,
          graded_at = greatest(mistake_vault.graded_at, EXCLUDED.graded_at)`.replaceAll('newer', `coalesce(mistake_vault.graded_at, '-infinity') <= EXCLUDED.graded_at`),
       [p.userId, missed.map((i) => i.questionId), missed.map((i) => i.version), missed.map((i) => i.topicId), missed.map((i) => (i.chosen === 0 ? 'skipped' : 'wrong')), p.gradedAt]);
-    const right = p.items.filter((i) => i.chosen === i.correctOption).map((i) => i.questionId);
+    const right = p.items.filter((i) => i.chosen === i.correctOption).flatMap((i) => (i.standsFor ? [i.questionId, i.standsFor] : [i.questionId]));
     if (right.length) await q.query(`UPDATE mistake_vault SET resolved_at = coalesce(resolved_at, now()), graded_at = $3
       WHERE user_id = $1 AND question_id = ANY($2::uuid[]) AND coalesce(graded_at, '-infinity') <= $3`, [p.userId, right, p.gradedAt]);
 

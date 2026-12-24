@@ -64,7 +64,8 @@ export const QuestionWithdrawn = z.object({ questionId: z.string().uuid(), versi
 export const PracticeGraded = z.object({
   sessionId: z.string().uuid(), userId: z.string().uuid(), mode: z.enum(['topic', 'vault', 'mixed', 'paper']),
   correct: z.number().int(), wrong: z.number().int(), skipped: z.number().int(), gradedAt: z.string(), durationMs: z.number().int(),
-  items: AttemptGraded.shape.items,
+  /** `standsFor`: the missed question this new one was given for (practising mistakes) */
+  items: z.array(AttemptGraded.shape.items.element.extend({ standsFor: z.string().uuid().optional() })),
 });
 
 /** assessment → progress: a finished starting test. It builds the learner's plan for this exam. */

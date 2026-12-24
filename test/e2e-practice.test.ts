@@ -104,16 +104,33 @@ test('progress: practice moves streak, mastery and vault; small XP; no exam coun
   assert.equal((await call(progress.app, 'GET', '/api/v2/me/progress', alice)).body.xp, 2, 'redelivery adds nothing');
 });
 
-test('vault practice: drill my mistakes for one topic, answering right resolves them', async () => {
+test('vault practice: other questions on the same topic, and answering those right clears the mistakes', async () => {
   const v = await call(progress.app, 'GET', '/api/v2/me/vault?topicId=1', alice);
   const ids = v.body.items.map((i: any) => i.question_id); assert.equal(ids.length, 2);
   const s = await call(assessment.app, 'POST', '/api/v2/practice/sessions', alice, { mode: 'vault', questionIds: ids });
-  assert.equal(s.status, 201); assert.deepEqual(s.body.items.map((i: any) => i.questionId), ids, 'keeps the requested order');
-  await call(assessment.app, 'POST', `/api/v2/practice/sessions/${s.body.sessionId}/submit`, alice, { answers: ids.map(keyOf), answerMs: [3000, 3000] });
+  assert.equal(s.status, 201); const given = s.body.items.map((i: any) => i.questionId);
+  assert.equal(given.length, 2); assert.ok(given.every((g: string) => !ids.includes(g)), 'never the missed questions themselves'); assert.ok(s.body.items.every((i: any) => i.topicId === 1));
+  assert.ok(!s1.items.some((i: any) => i.questionId === given[0]), 'one the learner has not seen comes first');
+  await call(assessment.app, 'POST', `/api/v2/practice/sessions/${s.body.sessionId}/submit`, alice, { answers: given.map(keyOf), answerMs: [3000, 3000] });
   await pump();
   const sum = await call(progress.app, 'GET', '/api/v2/me/vault/summary', alice);
   assert.deepEqual(sum.body.totals, { open: 0, resolved: 2 });
   assert.equal((await call(progress.app, 'GET', '/api/v2/me/progress', alice)).body.xp, 6);
+});
+
+test('vault practice: a wrong answer on the new question keeps the one mistake open; a topic with nothing else gives the question itself', async () => {
+  const carol = await token(randomUUID()); const start = (body: any) => call(assessment.app, 'POST', '/api/v2/practice/sessions', carol, { mode: 'vault', ...body });
+  const submit = async (s: any, right: boolean) => { const answers = s.body.items.map((i: any) => (right ? keyOf(i.questionId) : (keyOf(i.questionId) % 4) + 1));
+    await call(assessment.app, 'POST', `/api/v2/practice/sessions/${s.body.sessionId}/submit`, carol, { answers, answerMs: answers.map(() => 1000) }); await pump(); };
+  const open = async () => (await call(progress.app, 'GET', '/api/v2/me/vault', carol)).body.items.map((i: any) => [i.question_id, i.times]);
+
+  const one = await start({ questionIds: [dot[0].id] }); assert.deepEqual(one.body.items.map((i: any) => i.questionId), [dot[0].id], 'a single id stays as it is: older apps grade the question on screen this way');
+  await submit(one, false); assert.deepEqual(await open(), [[dot[0].id, 1]]);
+  const fresh = await start({ questionIds: [dot[0].id], newQuestions: true }); assert.notEqual(fresh.body.items[0].questionId, dot[0].id);
+  await submit(fresh, false); assert.deepEqual(await open(), [[dot[0].id, 2]], 'still one mistake, missed twice; the new question is not added');
+  await submit(await start({ questionIds: [dot[0].id], newQuestions: true }), true); assert.deepEqual(await open(), []);
+
+  const both = await start({ questionIds: cross.map((q) => q.id) }); assert.deepEqual(both.body.items.map((i: any) => i.questionId), cross.map((q) => q.id), 'nothing else on this topic');
 });
 
 test('questions in an exam that has not closed are withheld from practice', async () => {
@@ -126,7 +143,7 @@ test('questions in an exam that has not closed are withheld from practice', asyn
   const mixed = await call(assessment.app, 'POST', '/api/v2/practice/sessions', alice, { mode: 'mixed', topicIds: [1, 2], size: 20 });
   assert.equal(mixed.body.items.length, 4); assert.ok(mixed.body.items.every((i: any) => i.topicId === 1));
   const vault = await call(assessment.app, 'POST', '/api/v2/practice/sessions', alice, { mode: 'vault', questionIds: [cross[0].id, dot[0].id] });
-  assert.deepEqual(vault.body.items.map((i: any) => i.questionId), [dot[0].id], 'reserved vault item skipped');
+  assert.deepEqual(vault.body.items.map((i: any) => i.topicId), [1], 'reserved vault item skipped'); assert.notEqual(vault.body.items[0].questionId, dot[0].id);
 });
 
 test('editing an approved question withdraws it; an open session keeps the key it started with', async () => {
