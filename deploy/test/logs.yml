@@ -2,3 +2,5 @@
 services:
   identity: { ports: !reset [], environment: { LOG_STORE_URL: "http://loki:3100" } }
   ai: { ports: !reset [] }
+  # asks for a password inside its container too, like the live one: a deploy once failed because only that one did
+  postgres: { environment: { POSTGRES_PASSWORD: only-in-this-test, POSTGRES_INITDB_ARGS: "--auth-local=scram-sha-256 --auth-host=trust" } }

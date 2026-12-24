@@ -8,7 +8,7 @@ const WS_PROTOCOL = 'prep404.bearer';
 import type { Db } from '../../../packages/platform/src/db.ts';
 import { emit, consumeOnce, type Bus, type EventEnvelope } from '../../../packages/platform/src/events.ts';
 import { buildApp, user, requirePermission, notFound, AppError, type Verifier } from '../../../packages/platform/src/http.ts';
-import { ExamPublished, ExamCancelled, QuestionApproved, QuestionWithdrawn, BlueprintPublished, UserDeleted, Topics, BattleFinished, BattleTopics } from '../../../packages/platform/src/contracts.ts';
+import { ExamPublished, ExamCancelled, QuestionApproved, QuestionWithdrawn, QuestionsHeld, QuestionsShown, BlueprintPublished, UserDeleted, Topics, BattleFinished, BattleTopics } from '../../../packages/platform/src/contracts.ts';
 import { BattleEngine, elo, type FinishedMatch, type Schedule } from './engine.ts';
 
 const ClientMsg = z.discriminatedUnion('type', [
@@ -44,6 +44,7 @@ export function createBattle(deps: { db: Db; bus: Bus; verify: Verifier; schedul
         await q.query(`UPDATE ratings SET rating = $3, matches = matches + 1, wins = wins + $4, updated_at = now() WHERE user_id = $1 AND format_code = $2`,
           [p.userId, format, after.get(p.userId), placement(p.userId) === 1 ? 1 : 0]);
       }
+      if (m.questions.length) await emit(q, Topics.questionsShown, m.matchId, QuestionsShown.parse({ userIds: ids, questionIds: m.questions.map((x) => x.questionId), place: 'battle', at: m.finishedAt.toISOString() }));
       await emit(q, BattleTopics.battleFinished, m.matchId, BattleFinished.parse({ matchId: m.matchId, formatCode: format, finishedAt: m.finishedAt.toISOString(),
         players: m.players.map((p) => ({ userId: p.userId, placement: placement(p.userId), score: p.score, correct: p.correct, ratingAfter: after.get(p.userId)! })) }));
     });
@@ -55,7 +56,7 @@ export function createBattle(deps: { db: Db; bus: Bus; verify: Verifier; schedul
    *  then topped up from the format's other subjects if one runs short. */
   async function pickQuestions(n: number, format: string | null) {
     const pick = async (subjects: string[] | null, k: number, not: string[]) => k <= 0 ? [] : (await db.query<any>(
-      `SELECT question_id, version, stem, options, correct_option FROM question_versions q WHERE is_current AND ${NOT_RESERVED}
+      `SELECT question_id, version, stem, options, correct_option FROM question_versions q WHERE is_current AND ${NOT_RESERVED} AND NOT EXISTS (SELECT 1 FROM held_questions h WHERE h.question_id = q.question_id)
          AND ($1::text[] IS NULL OR subject_code = ANY($1)) AND NOT (question_id = ANY($2::uuid[])) ORDER BY trust = 0, random() LIMIT $3`, [subjects, not, k])).rows;
     if (!format) return (await pick(null, n, [])).map(toQ);
     const { rows: [f] } = await db.query<any>(`SELECT sections FROM formats WHERE code = $1 AND is_active`, [format]);
@@ -91,10 +92,15 @@ export function createBattle(deps: { db: Db; bus: Bus; verify: Verifier; schedul
           [p.questionId, p.version, p.subjectCode, p.difficulty, p.stem, JSON.stringify(p.options), p.correctOption, p.trust ?? null]);
         const { rows: [gone] } = await q.query(`SELECT 1 FROM question_withdrawals WHERE question_id = $1 AND version >= $2`, [p.questionId, p.version]);
         const { rows: [newer] } = await q.query(`SELECT 1 FROM question_versions WHERE question_id = $1 AND version > $2 AND is_current`, [p.questionId, p.version]);
-        if (!newer && !gone) {
+        // a question about a text cannot be asked in a duel: the text is not shown there
+        if (!newer && !gone && !p.passageId) {
           await q.query(`UPDATE question_versions SET is_current = false WHERE question_id = $1 AND is_current AND version <> $2`, [p.questionId, p.version]);
           await q.query(`UPDATE question_versions SET is_current = true WHERE question_id = $1 AND version = $2`, [p.questionId, p.version]);
         }
+      } else if (env.topic === Topics.questionsHeld) {
+        const p = QuestionsHeld.parse(env.payload);
+        await q.query(`INSERT INTO held_questions SELECT unnest($1::uuid[]) ON CONFLICT DO NOTHING`, [p.hold]);
+        await q.query(`DELETE FROM held_questions WHERE question_id = ANY($1::uuid[])`, [p.free]);
       } else if (env.topic === Topics.questionWithdrawn) {
         const p = QuestionWithdrawn.parse(env.payload);
         await q.query(`INSERT INTO question_withdrawals VALUES ($1, $2) ON CONFLICT (question_id) DO UPDATE SET version = greatest(question_withdrawals.version, EXCLUDED.version)`,
@@ -126,7 +132,7 @@ export function createBattle(deps: { db: Db; bus: Bus; verify: Verifier; schedul
       }
     });
   }
-  deps.bus.subscribe('battle', [Topics.questionApproved, Topics.questionWithdrawn, Topics.examPublished, Topics.examCancelled,
+  deps.bus.subscribe('battle', [Topics.questionApproved, Topics.questionWithdrawn, Topics.questionsHeld, Topics.examPublished, Topics.examCancelled,
     Topics.blueprintPublished, Topics.userDeleted], onEvent);
 
   /** Socket-independent message handler (used by the WS route and by tests). `open` says whether the socket is still

@@ -5,7 +5,7 @@ import type { Db, Queryable } from '../../../packages/platform/src/db.ts';
 import type { KV } from '../../../packages/platform/src/kv.ts';
 import { emit, audit, consumeOnce, type Bus, type EventEnvelope } from '../../../packages/platform/src/events.ts';
 import { buildApp, user, requirePermission, notFound, conflict, AppError, type Verifier } from '../../../packages/platform/src/http.ts';
-import { ExamPublished, ExamCancelled, AttemptGraded, UserRegistered, ProfileChanged, UserDeleted, Topics } from '../../../packages/platform/src/contracts.ts';
+import { ExamPublished, ExamCancelled, AttemptGraded, UserRegistered, ProfileChanged, UserDeleted, QuestionsShown, Topics } from '../../../packages/platform/src/contracts.ts';
 import { publicName } from '../../../packages/platform/src/names.ts';
 import { examHandedIn, examStarted } from '../../../packages/platform/src/exam-running.ts';
 import { grade, type PaperKey } from './grading.ts';
@@ -13,6 +13,10 @@ import { omr } from './omr.ts';
 import { practice, upsertVersion } from './practice.ts';
 import { paperCache, publicItem, type Ref } from './papers.ts';
 import { startTest } from './start-test.ts';
+import { questionPools } from './pools.ts';
+import { markFresh } from './seen.ts';
+import { milestoneChecks } from './checks.ts';
+import { passageTexts } from './passages.ts';
 import { settingsStore, CONFIG_TOPIC } from '../../../packages/platform/src/settings.ts';
 
 export const GRADE_QUEUE = 'q:grade';
@@ -34,9 +38,12 @@ export function createAssessment(deps: { db: Db; kv: KV; bus: Bus; verify: Verif
     const { rows } = await db.query<any>(`SELECT user_id, score, graded_at FROM attempts WHERE exam_id = $1 AND is_ranked AND status = 'graded'`, [examId]);
     for (const r of rows) await kv.zaddNxRank(`lb:exam:${examId}`, lbScore(Number(r.score), r.graded_at), r.user_id);
   }
-  const practiceMod = practice(app, { db, now, draw: drawPaper });
+  const texts = passageTexts(db);
+  const practiceMod = practice(app, { db, now, draw: drawPaper, texts });
   const cfg = settingsStore(db);
   const start = startTest(app, { db, now, cfg });
+  const bank = questionPools(app, { db, cfg });
+  const checks = milestoneChecks(app, { db, now, cfg });
   omr(app, { db, now });          // examId@version → answer key
 
   /** The attempt's frozen paper with keys: attempt_papers rows → exact question versions. Fixed papers are shared, so
@@ -63,7 +70,7 @@ export function createAssessment(deps: { db: Db; kv: KV; bus: Bus; verify: Verif
     return papers.versionsOf(rows.map((r) => ({ questionId: r.question_id, version: r.version })), q);
   }
   const learnerItems = (vs: ReturnType<typeof publicItem>[]) =>
-    vs.map((i) => ({
+    texts.attach(vs.map((i) => ({
       position: i.position,
       questionId: i.questionId,
       id: i.questionId,
@@ -78,7 +85,7 @@ export function createAssessment(deps: { db: Db; kv: KV; bus: Bus; verify: Verif
         body: o.body,
         text: o.body,
       })),
-    }));
+    })));
 
   /** An attempt's paper: its own drawn rows (dynamic), or the fixed exam's items for the version it started on. */
   const PAPER_OF = `SELECT position, question_id, version FROM attempt_papers WHERE attempt_id = $1
@@ -127,6 +134,16 @@ export function createAssessment(deps: { db: Db; kv: KV; bus: Bus; verify: Verif
         if (p.institutionCode && !p.dynamic) after.push(async () => { start.forgetPools(); await start.sendMaps({ institution: p.institutionCode }); });
       } else if (env.topic === Topics.blueprintPublished) {
         await start.onBlueprint(q, env.payload); after.push(async () => { start.forgetPools(); await start.sendMaps({ code: (env.payload as any).code }); });
+      } else if (env.topic === Topics.questionsShown) {
+        const p = QuestionsShown.parse(env.payload);
+        await q.query(`INSERT INTO shown_elsewhere (user_id, question_id, place, at) SELECT u, x, $3, $4 FROM unnest($1::uuid[]) u CROSS JOIN unnest($2::uuid[]) x
+          ON CONFLICT DO NOTHING`, [p.userIds, p.questionIds, p.place, p.at]);
+      } else if (env.topic === Topics.passageSaved) {
+        await texts.onSaved(q, env.payload);
+      } else if (env.topic === Topics.milestoneMapApproved) {
+        await checks.onMap(q, env.payload);
+      } else if (env.topic === Topics.milestoneState) {
+        await checks.onState(q, env.payload);
       } else if (env.topic === CONFIG_TOPIC) {
         await cfg.apply(q, env.payload);
       } else if (env.topic === Topics.userRegistered || env.topic === Topics.profileChanged) {
@@ -137,8 +154,9 @@ export function createAssessment(deps: { db: Db; kv: KV; bus: Bus; verify: Verif
         // exam results stay (removing them would shift everyone else's rank); the name goes, so boards show "Deleted learner".
         // What only this learner ever saw goes too: practice, hints they opened and their printed sheets.
         const { userId } = UserDeleted.parse(env.payload);
-        for (const t of ['learner_names', 'practice_sessions', 'hint_reveals', 'omr_attempts', 'omr_packs']) await q.query(`DELETE FROM ${t} WHERE user_id = $1`, [userId]);
+        for (const t of ['learner_names', 'practice_sessions', 'hint_reveals', 'omr_attempts', 'omr_packs', 'shown_elsewhere']) await q.query(`DELETE FROM ${t} WHERE user_id = $1`, [userId]);
         await start.forget(q, userId);
+        await checks.forget(q, userId);
       } else if (env.topic === Topics.questionApproved || env.topic === Topics.questionWithdrawn) {
         await practiceMod.onBankEvent(q, env); after.push(() => papers.forgetPools());
       } else if (env.topic === Topics.examCancelled) {
@@ -154,7 +172,7 @@ export function createAssessment(deps: { db: Db; kv: KV; bus: Bus; verify: Verif
     for (const f of after) await f();
   }
   bus.subscribe('assessment', [Topics.examPublished, Topics.examCancelled, Topics.questionApproved, Topics.questionWithdrawn,
-    Topics.userRegistered, Topics.profileChanged, Topics.userDeleted, Topics.blueprintPublished, CONFIG_TOPIC], onEvent);
+    Topics.userRegistered, Topics.profileChanged, Topics.userDeleted, Topics.blueprintPublished, Topics.questionsShown, Topics.passageSaved, Topics.milestoneMapApproved, Topics.milestoneState, CONFIG_TOPIC], onEvent);
 
   // ---------- grading (worker + sync fallback share this) ----------
   async function gradeAttempt(attemptId: string, fallback?: { answers: number[]; answerMs: number[]; idem?: string; hash?: Buffer }) {
@@ -189,7 +207,7 @@ export function createAssessment(deps: { db: Db; kv: KV; bus: Bus; verify: Verif
         [attemptId, answers, answerMs, g.correct, g.wrong, g.skipped, g.score, gradedAt, set!.idem ?? null, set!.hash ?? null, a.started_at]);
       const evt = AttemptGraded.parse({ attemptId, examId: a.exam_id, userId: a.user_id, isRanked: a.is_ranked, score: g.score,
         correct: g.correct, wrong: g.wrong, skipped: g.skipped, gradedAt: gradedAt.toISOString(),
-        durationMs: gradedAt.getTime() - new Date(a.started_at).getTime(), items: g.items });
+        durationMs: gradedAt.getTime() - new Date(a.started_at).getTime(), items: await markFresh(q, a.user_id, attemptId, g.items) });
       await emit(q, Topics.attemptGraded, attemptId, evt);
       return { ...evt, items: undefined };
     });
@@ -333,7 +351,7 @@ export function createAssessment(deps: { db: Db; kv: KV; bus: Bus; verify: Verif
     // Redis being down must not stop an exam: then the tutor simply stays available
     if (out.ranked) await examStarted(kv, me.userId, out.attemptId, out.deadline!).catch(() => {});
     return reply.status(201).send({ attemptId: out.attemptId, examId: resolvedExamId, status: 'in_progress', isRanked: out.ranked, deadlineAt: out.deadline,
-      items: learnerItems(items), saved: null });
+      items: await learnerItems(items), saved: null });
   });
 
   /** What a learner already has for an exam: the running attempt, or a refusal when it is closed or used up. */
@@ -376,7 +394,7 @@ export function createAssessment(deps: { db: Db; kv: KV; bus: Bus; verify: Verif
     const items = (await paperVersions(db, attemptId, a.exam_id, a.exam_version, a.dynamic)).map((v, i) => publicItem(v, i + 1));
     const saved = await kv.hgetall(`attempt:${attemptId}:answers`).catch(() => ({} as Record<string, string>));
     return { attemptId: a.id, examId: a.exam_id, status: a.status, isRanked: a.is_ranked, deadlineAt: a.deadline_at,
-      items: learnerItems(items),
+      items: await learnerItems(items),
       saved: saved.answers ? { answers: JSON.parse(saved.answers), answerMs: JSON.parse(saved.answerMs) } : a.answers ? { answers: a.answers, answerMs: a.answer_ms } : null };
   }
 
@@ -484,8 +502,8 @@ export function createAssessment(deps: { db: Db; kv: KV; bus: Bus; verify: Verif
     // keys and explanations are revealed only after the exam window closes (protects the live exam)
     if (now() >= new Date(a.closes_at)) {
       const rows = await paperItems(attemptId, true);
-      out.review = rows.map((r: any, i: number) => ({ position: r.position, questionId: r.question_id, version: r.version, stem: r.stem, options: typeof r.options === 'string' ? JSON.parse(r.options) : r.options,
-        chosen: a.answers[i], correctOption: r.correct_option, explanation: r.explanation }));
+      out.review = await texts.attach(rows.map((r: any, i: number) => ({ position: r.position, questionId: r.question_id, version: r.version, passageId: r.passage_id as string | null, stem: r.stem, options: typeof r.options === 'string' ? JSON.parse(r.options) : r.options,
+        chosen: a.answers[i], correctOption: r.correct_option, explanation: r.explanation })));
     } else out.reviewAvailableAt = a.closes_at;
     return out;
   }
@@ -715,6 +733,6 @@ export function createAssessment(deps: { db: Db; kv: KV; bus: Bus; verify: Verif
     return reply.status(204).send();
   });
 
-  return { app, papers, sendMaps: start.sendMaps, workOnce, sweepOnce, gradeAttempt, onEvent, recover: () => kv.recover(GRADE_QUEUE) };
+  return { app, papers, sendMaps: start.sendMaps, refreshPools: async () => { const out = await bank.refresh(); papers.forgetPools(); start.forgetPools(); return out; }, workOnce, sweepOnce, gradeAttempt, onEvent, recover: () => kv.recover(GRADE_QUEUE) };
 }
 

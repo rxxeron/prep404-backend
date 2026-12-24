@@ -18,5 +18,8 @@ for (let w = 0; w < rt.env.DATABASE_POOL_MAX; w++) void (async () => {
     catch (err) { svc.app.log.error({ err }, 'grader failed'); await new Promise((r) => setTimeout(r, 500)); }
   }
 })();
+// near-copies and held-back questions follow the bank: soon after a deploy, then once a day
+const refreshPools = () => svc.refreshPools().then((pools) => svc.app.log.info({ pools }, 'question pools refreshed')).catch((err) => svc.app.log.error({ err }, 'question pools could not be refreshed'));
+const firstPools = setTimeout(refreshPools, 60_000); const dailyPools = setInterval(refreshPools, 24 * 3_600_000);
 const sweep = setInterval(() => svc.sweepOnce().catch((err) => svc.app.log.error({ err }, 'sweep failed')), 15_000);
-onShutdown(async () => { running = false; clearInterval(sweep); await svc.app.close(); await rt.stop(); });
+onShutdown(async () => { running = false; clearInterval(sweep); clearTimeout(firstPools); clearInterval(dailyPools); await svc.app.close(); await rt.stop(); });

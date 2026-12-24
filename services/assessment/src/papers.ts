@@ -10,6 +10,7 @@
 //   exam settings      exam_id          → window, limits, version          memory, 2 s (cancel / reschedule show up fast)
 //   draw pool          subject          → ids of current, unreserved ones, the most trusted first   memory, 15 s (dynamic papers)
 import type { Queryable } from '../../../packages/platform/src/db.ts';
+import { NOT_HELD } from './pools.ts';
 import type { KV } from '../../../packages/platform/src/kv.ts';
 
 export interface Version { questionId: string; version: number; topicId: number; subjectCode: string; passageId: string | null;
@@ -46,7 +47,7 @@ export function paperCache(deps: { db: Queryable; kv: KV; now: () => Date; maxVe
     const k = `${v.questionId}@${v.version}`; versions.delete(k); versions.set(k, v);
     if (versions.size > maxVersions) versions.delete(versions.keys().next().value!);
   };
-  const redisKey = (examId: string, version: number) => `paper:${examId}:${version}`;
+  const redisKey = (examId: string, version: number) => `paper2:${examId}:${version}`;     // 2: copies made before the reading texts were linked are not used
 
   /** Called from exam.published with the paper the event carries: warm before anyone can start. */
   async function put(examId: string, version: number, vs: (Version & { position: number })[]) {
@@ -140,7 +141,7 @@ export function paperCache(deps: { db: Queryable; kv: KV; now: () => Date; maxVe
     return once(`pool:${subjectCode}:${gen}`, async () => {
       stats.dbPoolLoads++;
       // ids only: a subject holds tens of thousands of questions, and reading their text here stalled the whole service
-      const { rows } = await db.query<any>(`SELECT b.question_id, b.version, b.trust FROM question_versions b WHERE b.is_current AND b.subject_code = $2
+      const { rows } = await db.query<any>(`SELECT b.question_id, b.version, b.trust FROM question_versions b WHERE b.is_current AND b.subject_code = $2 AND ${NOT_HELD}
         AND NOT EXISTS (SELECT 1 FROM exam_items ei JOIN exam_projection p ON p.exam_id = ei.exam_id
           WHERE ei.question_id = b.question_id AND ei.exam_version = p.version AND p.status IN ('scheduled', 'live') AND p.closes_at > $1)`, [now(), subjectCode]);
       const levels = [2, 1, 0].map((least) => rows.filter((r) => r.trust >= least).map((r) => ({ questionId: r.question_id, version: r.version })));

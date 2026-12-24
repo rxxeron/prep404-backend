@@ -2,6 +2,7 @@
 // Approving a question writes question_versions (never changed again); publishing an exam pins each item's version.
 import { kept } from '../../../packages/platform/src/kept.ts';
 import { z } from 'zod';
+import { milestoneMaps } from './milestones.ts';
 import { createHash } from 'node:crypto';
 import type { Db, Queryable } from '../../../packages/platform/src/db.ts';
 import { emit, audit } from '../../../packages/platform/src/events.ts';
@@ -506,5 +507,6 @@ export function createContent(deps: { db: Db; verify: Verifier; now?: () => Date
   const nowFn = deps.now ?? (() => new Date());
   const sched = schedules(app, { db, publish: publishExam, now: nowFn });
   questionSets(app, { db, now: nowFn });
+  milestoneMaps(app, { db, uuid: keyUuid });
   return { app, generateSchedules: sched.generateAll };
 }

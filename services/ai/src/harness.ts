@@ -35,6 +35,27 @@ export class Line {
   }
 }
 
+/** The hint button sends the same text for the same question, so a good reply is kept and the next learner gets it at once.
+ *  In this process and with a fixed size on purpose: Redis holds the exam answers and never evicts, so hints must not fill it.
+ *  A new release starts empty, which also drops hints from older prompts. */
+export class SavedHints {
+  private kept = new Map<string, { text: string; until: number }>();
+  constructor(private readonly now: () => number, private readonly max = 2_000, private readonly forMs = 24 * 3_600_000) {}
+  get(key: string): string | undefined {
+    const hit = this.kept.get(key);
+    if (!hit) return undefined;
+    this.kept.delete(key);
+    if (hit.until <= this.now()) return undefined;
+    this.kept.set(key, hit);                                 // last in the map = used last
+    return hit.text;
+  }
+  keep(key: string, text: string) {
+    this.kept.delete(key);
+    this.kept.set(key, { text, until: this.now() + this.forMs });
+    if (this.kept.size > this.max) this.kept.delete(this.kept.keys().next().value!);
+  }
+}
+
 const NOT_BN = '(?![\\u0980-\\u09FF])';
 const ASKS_WHO = [
   /\b(who|what)\s+(are|r)\s+(you|u)\b/i,
