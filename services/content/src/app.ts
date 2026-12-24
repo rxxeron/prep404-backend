@@ -74,11 +74,16 @@ const toVersion = (v: any) => ({ questionId: v.question_id, version: v.version, 
   passageId: v.passage_id, stem: v.stem, options: typeof v.options === 'string' ? JSON.parse(v.options) : v.options, correctOption: v.correct_option,
   explanation: v.explanation, hints: v.hints ?? [] });
 
+/** The import and the bulk clean-ups act under this id: nobody read the question. */
+const SYSTEM_ACTOR = '00000000-0000-0000-0000-000000000001';
 /** Announces a question's live version (assessment's bank, battle's pool). Reads inside the caller's transaction. */
 async function emitApproved(t: Queryable, id: string) {
   const { rows: [v] } = await t.query<any>(`${VERSION_JSON} WHERE (question_id, version) = (SELECT id, approved_version FROM questions WHERE id = $1 AND status = 'approved')`, [id]);
   if (!v) return false;
-  await emit(t, Topics.questionApproved, id, QuestionApproved.parse(toVersion(v)));
+  const { rows: [who] } = await t.query<any>(`SELECT v.approved_by, q.created_by FROM question_versions v JOIN questions q ON q.id = v.question_id WHERE v.question_id = $1 AND v.version = $2`,
+    [id, v.version]);
+  const trust = !who?.approved_by || who.approved_by === SYSTEM_ACTOR ? undefined : who.approved_by === who.created_by ? 1 : 2;
+  await emit(t, Topics.questionApproved, id, QuestionApproved.parse({ ...toVersion(v), trust }));
   return true;
 }
 

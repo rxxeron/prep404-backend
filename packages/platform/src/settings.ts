@@ -7,12 +7,37 @@ import { z } from 'zod';
 import type { Db, Queryable } from './db.ts';
 
 const Text = z.object({ title: z.string().min(1).max(80), body: z.string().min(1).max(200) });
+const Share = z.number().min(0).max(1);
+const Code = z.string().max(64);
+/** What one exam may set for itself. */
+const StartTestSize = z.object({ minutes: z.number().int().min(3).max(90), secondsPerQuestion: z.number().int().min(15).max(300),
+  minPerSubject: z.number().int().min(1).max(20), maxPerSubject: z.number().int().min(1).max(40) });
 
 export const SettingDefs = {
   'learning.daily_goal_default_min': z.number().int().min(5).max(180),
   'learning.question_seconds_estimate': z.number().int().min(10).max(600),
   'learning.review_card_seconds': z.number().int().min(5).max(300),
   'learning.next_step_questions': z.number().int().min(3).max(50),
+  /** The starting test: where it is offered, how long it is, and when it gets harder or easier. */
+  'learning.start_test': StartTestSize.extend({
+    institutions: z.array(Code).max(100), stepSize: z.number().int().min(1).max(10),
+    /** share right in a step from which the next one is harder / up to which it is easier */
+    harderFrom: Share, easierTo: Share,
+    minTrust: z.number().int().min(0).max(2),
+    /** an exam is offered once every subject has this many trusted questions of each level */
+    minPerLevel: z.number().int().min(1).max(1000),
+    englishOnly: z.boolean(), retakeAfterDays: z.number().int().min(0).max(365),
+    perBlueprint: z.record(Code, StartTestSize.extend({ englishOnly: z.boolean() }).partial().strict()),
+  }).strict().refine((s) => s.minPerSubject <= s.maxPerSubject && s.easierTo < s.harderFrom, 'minPerSubject may not be above maxPerSubject, nor easierTo above harderFrom'),
+  /** How answers become levels and the order of the plan. */
+  'learning.plan': z.object({
+    target: Share, targetPerBlueprint: z.record(Code, Share), close: Share, building: Share,
+    milestones: z.number().int().min(1).max(30), halfLifeDays: z.number().min(1).max(3650), tooFastMs: z.number().int().min(0).max(60_000),
+    weights: z.object({ easy: z.number().positive().max(10), medium: z.number().positive().max(10), hard: z.number().positive().max(10) }),
+    startStrength: z.number().positive().max(100), subjectStrength: z.number().positive().max(100),
+    /** first answers, on this many different days, before a topic can count as on target */
+    provenAnswers: z.number().int().min(1).max(200), provenDays: z.number().int().min(1).max(60),
+  }).strict().refine((s) => s.building <= s.close, 'building may not be above close'),
   'reminders.max_late_min': z.number().int().min(1).max(720),
   'reminders.goal_text': z.object({ bn: Text, en: Text }),
   'billing.coupon_max_percent': z.number().int().min(1).max(99),
@@ -44,13 +69,14 @@ export const CONFIG_TOPIC = 'config.changed';
 /** A service's view of its settings: read from its own table, cached for `ttlMs`, refreshed early when an event lands. */
 export function settingsStore(db: Db, ttlMs = 30_000) {
   let cache: Map<string, unknown> | null = null; let at = 0;
-  async function load() {
-    const { rows } = await db.query<{ key: string; value: unknown }>(`SELECT key, value FROM settings`);
+  async function load(q: Queryable) {
+    const { rows } = await q.query<{ key: string; value: unknown }>(`SELECT key, value FROM settings`);
     cache = new Map(rows.map((r) => [r.key, r.value])); at = Date.now();
   }
   return {
-    async get<K extends SettingKey>(key: K): Promise<SettingValue<K>> {
-      if (!cache || Date.now() - at > ttlMs) await load();
+    /** Inside a transaction pass its `q`: waiting for a second connection while holding one can lock up the service. */
+    async get<K extends SettingKey>(key: K, q: Queryable = db): Promise<SettingValue<K>> {
+      if (!cache || Date.now() - at > ttlMs) await load(q);
       const v = cache!.get(key);
       // no silent fallback: a missing or invalid setting is a deployment error, and it should be loud
       if (v === undefined) throw new Error(`setting ${key} is not configured`);
