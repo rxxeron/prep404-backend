@@ -11,7 +11,7 @@ import type { KV } from '../../../packages/platform/src/kv.ts';
 import { AiMetricsTracker, evaluateHandover, toPrometheusText, type HandoverDecision } from './telemetry.ts';
 import { diagnoseMistakePrerequisites, expandGraphQuery } from './graph.ts';
 import { Line, ModelError, introduction, tidyReply } from './harness.ts';
-import { HINT_REQUEST, dropHint, findHint, hintKey, isWhole, keepHint } from './hints.ts';
+import { HINT_REQUEST, dropHint, findHint, hintKey, isWhole, keepHint, withoutOptions } from './hints.ts';
 import { asking, type Asked, type Progress } from './ask.ts';
 import { fleetInPostgres } from './adapters/fleet.ts';
 import { Jobs, within } from './jobs.ts';
@@ -170,14 +170,17 @@ export function createAi(deps: { db: Db; bus: Bus; verify: Verifier; kv?: Pick<K
           // taken before anything is awaited, or two learners in the same instant would both ask the model
           if (!beingMade.has(key)) beingMade.set(key, new Promise<void>((done) => { made = () => { beingMade.delete(key); done(); }; }));
         }
-        const saved = key && await findHint(db, key, now());
+        const kept = key && await findHint(db, key, now()); const saved = kept && body.startsWith(HINT_REQUEST) ? withoutOptions(body, kept) : kept;
         if (saved) {
           const { rows: [m] } = await db.query<any>(`INSERT INTO messages (conversation_id, role, body, model) VALUES ($1, 'assistant', $2, 'saved') RETURNING id`, [id, saved]);
           app.log.info({ event: 'ai.request', kind: 'hint', persona: c.persona, userId: me.userId, conversationId: id, outcome: 'ok', provider: 'saved', totalMs: Date.now() - reqStarted }, 'saved hint used');
           return { messageId: m.id, reply: saved, remainingToday: limit - pre.used, handover: evaluateHandover({ userText: '', persona: c.persona }) };
         }
+        const said = pre.hist.map((h: any) => ({ role: h.role, content: h.body }));
+        // never in a hint: that is kept for everybody. Without it he still answers.
+        if (!key && c.persona === 'bhaiya_mentor') said.splice(-1, 0, ...await mistakes.known(me.userId, body).catch((err) => { app.log.warn({ err }, 'chat without what is known about the learner'); return []; }));
         const out = await complete(
-          [{ role: 'system', content: `${PROMPTS[c.persona as keyof typeof PROMPTS]} ${replyLanguage(body)}` }, ...pre.hist.map((h: any) => ({ role: h.role, content: h.body }))],
+          [{ role: 'system', content: `${PROMPTS[c.persona as keyof typeof PROMPTS]} ${replyLanguage(body)}` }, ...said],
           { persona: c.persona, socraticHintOnly: c.persona === 'tutor', turnCount },
           { kind: body.startsWith(HINT_REQUEST) ? 'hint' : 'chat', userId: me.userId, conversationId: id, limitMs: live ? STREAM_LIMIT_MS : undefined, onState },
         );
@@ -203,7 +206,7 @@ export function createAi(deps: { db: Db; bus: Bus; verify: Verifier; kv?: Pick<K
         });
         const tidy = tidyReply(out.text, body);
         if (tidy.removed.length) app.log.info({ event: 'ai.reply_tidied', conversationId: id, removed: tidy.removed, adapter: out.adapter ?? out.model }, 'took a claim out of a reply');
-        const text = out.leakDetected ? NEARLY_TOLD[/[\u0980-\u09FF]/.test(body) ? 'bn' : 'en'] : tidy.text || introduction(/[\u0980-\u09FF]/.test(body) ? 'তুমি কে' : 'who are you')!;
+        const text = out.leakDetected ? NEARLY_TOLD[/[\u0980-\u09FF]/.test(body) ? 'bn' : 'en'] : (body.startsWith(HINT_REQUEST) ? withoutOptions(body, tidy.text) : tidy.text) || introduction(/[\u0980-\u09FF]/.test(body) ? 'তুমি কে' : 'who are you')!;
         const { rows: [m] } = await db.query<any>(`INSERT INTO messages (conversation_id, role, body, model, node_id, input_tokens, output_tokens, latency_ms)
           VALUES ($1, 'assistant', $2, $3, $4, $5, $6, $7) RETURNING id`, [id, text, out.model, out.provider === 'fleet' ? out.nodeId : null, out.inputTokens ?? null, out.outputTokens ?? null, out.latencyMs]);
         // only a checked, whole reply is worth giving to somebody else

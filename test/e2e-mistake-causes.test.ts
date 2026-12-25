@@ -13,7 +13,8 @@ import { toPrincipal, type Verifier } from '../packages/platform/src/http.ts';
 import { createAssessment } from '../services/assessment/src/app.ts';
 import { createProgress } from '../services/progress/src/app.ts';
 import { createAi } from '../services/ai/src/app.ts';
-import { causeTurns, predictTurns, proven, readCause, readPrediction, type Missed } from '../services/ai/src/mistakes.ts';
+import { withoutOptions } from '../services/ai/src/hints.ts';
+import { causeTurns, knownTurns, predictTurns, proven, readCause, readPrediction, type Missed } from '../services/ai/src/mistakes.ts';
 
 const secret = new TextEncoder().encode('test-secret-test-secret-test-secret!!');
 const verify: Verifier = async (t) => toPrincipal((await jwtVerify(t, secret, { audience: 'authenticated' })).payload);
@@ -112,6 +113,41 @@ test('the bigger model does the checks when there is one, and the tutor keeps it
   await practise([[0, wrong(0)], [1, wrong(1)], [2, wrong(2)]]); predicted = await choices(); assert.equal(await big.mistakes.work(), true); assert.equal(thought, 2); assert.equal((await mine())[0].status, 'found');
   assert.equal((await rows(`SELECT model FROM ai.mistake_checks WHERE user_id = $1`, [myId]))[0].model, 'Big model');
   await big.app.close();
+});
+
+test('Bhaiya knows what was found in the learner\'s mistakes, only when they ask, and never what they denied', async () => {
+  let got: { role: string; content: string }[] = []; const chat = createAi({ db: dbs.ai!, bus: memoryBus(), verify, now: () => at, retryAfterMs: 0, llm: async () => { throw new Error('no fleet'); }, modal: { baseUrl: 'http://m', llm: async (_n, turns) => { got = turns as any; return { text: 'You leave out friction. Start with Fix it in Review.', model: 'm' }; } } });
+  const say = async (body: string, t = me) => { const post = (url: string, payload: object) => chat.app.inject({ method: 'POST', url: `/api/v2/ai/${url}`, headers: { authorization: `Bearer ${t}` }, payload });
+    const c = (await post('conversations', { persona: 'bhaiya_mentor' })).json(); const r = await post(`conversations/${c.conversationId}/messages`, { body }); assert.equal(r.statusCode, 200, r.body); return got.map((x) => x.content).slice(1); };
+  assert.match((await say('What are my weak topics?')).join(), /No pattern has been found in your answers/);
+  await practise([[0, wrong(0)], [1, wrong(1)], [2, wrong(2)]]); predicted = await choices(); await ai.mistakes.work();
+  const told = await say('Which topic do I keep getting wrong?'); assert.equal(told.length, 3); assert.match(told[1]!, /Still open.*\n1\. physics: You leave out friction, so your net force is too big\./); assert.equal(told[2], 'Which topic do I keep getting wrong?');
+  assert.match((await say('আমার কোথায় বেশি ভুল হচ্ছে?'))[1]!, /তুমি ঘর্ষণ বাদ দিচ্ছ/); assert.equal((await say("Explain Newton's second law")).length, 1, 'a subject question goes as it is');
+  assert.doesNotMatch((await say('What are my weak topics?', await token(randomUUID()))).join(), /friction/, 'somebody else');
+  await call('POST', `ai/mistake-checks/${(await mine())[0].id}/not-mine`); assert.doesNotMatch((await say('What are my weak topics?')).join(), /friction/);
+  await chat.app.close();
+});
+
+test('what is known: a proven reason first, and what is fixed is said to be fixed', () => {
+  const k = (over: object) => ({ subject: 'higher_math', mistakes: 4, example: 'lim', reason: null, closed: 0, of: 0, fixed: false, ...over }); const why = { en: 'You forget the 2.', bn: 'তুমি ২ ভুলে যাও।' };
+  assert.match(knownTurns('my weak topics?', [k({}), k({ subject: 'physics', reason: why })])[1]!.content, /1\. physics: You forget the 2\.\n2\. higher math: 4 wrong answers/);
+  const done = knownTurns('How am I doing?', [k({ reason: why, fixed: true })])[1]!.content; assert.match(done, /already fixed:\n1\. higher math: You forget the 2\.\nNo known pattern is open/); assert.doesNotMatch(done, /Still open|Fix it/);
+});
+
+test('a hint does not end in one of the options', () => {
+  const ask = (q: string, ...o: string[]) => `Give exactly 3 short, progressive Socratic hints for this.\n\nQuestion:\n${q}\nOptions:\n${o.map((x, i) => `${'ABCD'[i]}) ${x}`).join('\n')}`;
+  const e = ask('What is $\\lim_{x \\to \\infty}(1+\\frac{1}{x})^x = $?', '1', '-e', '$e^2$', 'e');
+  assert.equal(withoutOptions(e, 'HINT 2: Recall the identity $\\lim_{n \\to \\infty}(1+\\frac{1}{n})^n = e$.'), 'HINT 2: Recall the identity $\\lim_{n \\to \\infty}(1+\\frac{1}{n})^n$.');
+  assert.equal(withoutOptions(e, 'HINT 2: Use $y = \\ln x$ and $a = b$.'), 'HINT 2: Use $y = \\ln x$ and $a = b$.');
+  assert.equal(withoutOptions(ask('A car starts with $u = 0$ and ...', '0', '5'), 'HINT 3: Put $u = 0$ into $v = u + at$, so $s = 5$.'), 'HINT 3: Put $u = 0$ into $v = u + at$, so $s$.');
+  const c = ask('If $\\cos t + \\sec t = 2$, what is $\\cos 3t + \\sec 3t$?', '1', '2', '3'); assert.equal(withoutOptions(c, 'HINT 3: Solve $\\cos t + \\frac{1}{\\cos t} = 2$.'), 'HINT 3: Solve $\\cos t + \\frac{1}{\\cos t} = 2$.', 'given in the question');
+  assert.equal(withoutOptions('Give exactly 3 short, progressive Socratic hints', 'Use $F = ma$'), 'Use $F = ma$');
+});
+
+test('when a learner asks about themselves', () => {
+  const asks = (q: string) => knownTurns(q, []).length > 0;
+  for (const q of ['ar amar kon topic e beshi vul hocche, ajke ki porbo?', 'What should I study today?', 'where am I weak', 'what mistakes do I make? I keep making mistakes', 'How am I doing?', 'আমার দুর্বল জায়গা কোনগুলো?', 'আজকে কী পড়ব?', 'আজকে কী পড়বো?', 'amar durbolota kothay', 'ajke ki porbo']) assert.ok(asks(q), q);
+  for (const q of ['Explain the second law', 'What is a limit?', 'F = ma mane ki?', 'কোষ বিভাজন কী?', 'why is v·w zero?', 'Is a weakly bound electron easy to remove?', '[1] Which option is wrong?']) assert.ok(!asks(q), q);
 });
 
 test('reading the reply, on paper', () => {
