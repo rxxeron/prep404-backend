@@ -34,7 +34,7 @@ test('the totals are the printed ones', async () => {
     ['aust-bba', 105, 100], ['uap-cse', 60, 50], ['uap-ce', 90, 100], ['iub-bio', 90, 70]] as const) assert.deepEqual([code, of(code).minutes, of(code).marks], [code, minutes, marks]);
   assert.equal(of('nsu-unified').timedSections, true); assert.equal(of('nsu-unified').minutes, 150); assert.equal(of('nsu-unified').marks, null, 'marks nobody published stay unknown');
   assert.equal(of('bracu-bba').timedSections, false); assert.equal(of('bracu-bba').calculator, true); assert.equal(of('nsu-unified').calculator, false); assert.equal(of('aust-eng').calculator, null);
-  assert.equal(of('aust-eng').confirmed, false); assert.ok(of('aust-eng').openPoints[0].includes('not published')); assert.equal(of('ewu-fse').confirmed, true);
+  assert.ok(exams.every((e: any) => e.confirmed)); assert.equal(of('aust-eng').questions, null); assert.ok(of('aust-eng').note.includes('does not publish')); assert.equal(of('iub-pharm').questions, 75);
   const programs = exams.flatMap((e: any) => e.programs); assert.equal(new Set(programs).size, programs.length, 'a program sits one test');
   assert.equal(programs.length, 95);
 });
