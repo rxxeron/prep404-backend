@@ -288,20 +288,25 @@ export function createAssessment(deps: { db: Db; kv: KV; bus: Bus; verify: Verif
     });
     if (f.view === 'past') {
       const me = req.principal?.userId ?? null;
+      // sections: as printed on a past paper, with how many questions were printed and how many we have; empty for other exams
       // subjects: what of the paper can be practised now, so one subject of it can be picked
-      const { rows } = await db.query(`SELECT ${cols}, 'closed' state, mine.id my_attempt_id, mine.status my_status, mine.score my_score, sub.subjects
+      const { rows } = await db.query(`SELECT ${cols}, 'closed' state, mine.id my_attempt_id, mine.status my_status, mine.score my_score, sub.subjects, p.paper->>'note' note, sec.sections
         FROM exam_projection p
         LEFT JOIN LATERAL (SELECT jsonb_agg(jsonb_build_object('subjectCode', x.subject_code, 'count', x.n) ORDER BY x.first) subjects FROM (
             SELECT v.subject_code, count(*)::int n, min(i.position) first FROM exam_items i JOIN question_versions v ON v.question_id = i.question_id AND v.is_current
             WHERE i.exam_id = p.exam_id AND i.exam_version = p.version GROUP BY v.subject_code) x) sub ON p.category_slug <> 'daily_live'
+        LEFT JOIN LATERAL (SELECT jsonb_agg(jsonb_build_object('section', s.i, 'title', s.v->>'title', 'printed', (s.v->>'printed')::int, 'count', (
+              SELECT count(*)::int FROM exam_items i JOIN question_versions v ON v.question_id = i.question_id AND v.is_current
+              WHERE i.exam_id = p.exam_id AND i.exam_version = p.version AND i.position BETWEEN (s.v->>'from')::int AND (s.v->>'to')::int)) ORDER BY s.i) sections
+            FROM jsonb_array_elements(p.paper->'sections') WITH ORDINALITY s(v, i)) sec ON p.paper IS NOT NULL
         LEFT JOIN LATERAL (SELECT a.id, a.status, a.score FROM attempts a WHERE $4::uuid IS NOT NULL AND a.user_id = $4 AND a.exam_id = p.exam_id
                            ORDER BY a.is_ranked DESC, a.started_at DESC LIMIT 1) mine ON true
         WHERE p.status <> 'cancelled' AND p.closes_at <= $1 AND (p.closes_at > $2 OR p.category_slug <> 'daily_live')
           AND ($3::text IS NULL OR p.institution_code = $3)
           AND ($5::text IS NULL OR p.category_slug = $5)
         ORDER BY p.closes_at DESC LIMIT 200`, [t, new Date(t.getTime() - f.days * DAY), inst, me, cat]);
-      return { success: true, view: f.view, exams: rows.map(({ my_attempt_id, my_status, my_score, subjects, ...e }: any) =>
-        ({ ...mapExam(e), subjects: typeof subjects === 'string' ? JSON.parse(subjects) : subjects ?? [], mine: my_attempt_id ? { attemptId: my_attempt_id, status: my_status, score: my_score === null ? null : Number(my_score) } : null })) };
+      return { success: true, view: f.view, exams: rows.map(({ my_attempt_id, my_status, my_score, subjects, sections, note, ...e }: any) =>
+        ({ ...mapExam(e), note: note ?? null, sections: typeof sections === 'string' ? JSON.parse(sections) : sections ?? [], subjects: typeof subjects === 'string' ? JSON.parse(subjects) : subjects ?? [], mine: my_attempt_id ? { attemptId: my_attempt_id, status: my_status, score: my_score === null ? null : Number(my_score) } : null })) };
     }
     const [from, to] = f.view === 'today' ? [dayStart, new Date(dayStart.getTime() + DAY)] : [t, new Date(t.getTime() + f.upcomingHours * 3_600_000)];
     const { rows } = await db.query(`SELECT ${cols}, CASE WHEN p.opens_at <= $1 THEN 'live' ELSE 'upcoming' END state
