@@ -107,6 +107,14 @@ export const QuestionsHeld = z.object({ hold: z.array(z.string().uuid()), free: 
 
 export const UserRegistered = z.object({ userId: z.string().uuid(), displayName: z.string(), isGuest: z.boolean().default(false) });
 export const UserDeleted = z.object({ userId: z.string().uuid() });
+/** progress → assessment: the open wrong answers of one topic, once there are enough to look for a cause. */
+export const MistakesGrouped = z.object({ userId: z.string().uuid(), topicId: z.number().int(), at: z.string(),
+  items: z.array(z.object({ questionId: z.string().uuid(), version: z.number().int(), chosen: z.number().int().min(1).max(6) })).min(1).max(5) });
+/** assessment → ai: the same with the questions written out. */
+export const MistakesWritten = z.object({ userId: z.string().uuid(), topicId: z.number().int(), subjectCode: z.string(), at: z.string(),
+  items: z.array(z.object({ questionId: z.string().uuid(), version: z.number().int(), stem: z.string(), options: z.array(z.string()), correct: z.number().int(), chosen: z.number().int() })).min(1).max(5) });
+/** progress → ai: mistakes the learner has put right. */
+export const MistakesClosed = z.object({ userId: z.string().uuid(), questionIds: z.array(z.string().uuid()), at: z.string() });
 
 export const Topics = {
   examPublished: 'exam.published', examCancelled: 'exam.cancelled', attemptGraded: 'attempt.graded',
@@ -116,6 +124,7 @@ export const Topics = {
   consentChanged: 'user.consent_changed', catalogChanged: 'catalog.changed',
   startTestGraded: 'start_test.graded', examMapChanged: 'exam_map.changed', questionsHeld: 'questions.held', questionsShown: 'questions.shown', passageSaved: 'passage.saved',
   milestoneMapApproved: 'milestone_map.approved', milestoneState: 'milestone.state', milestoneCheckGraded: 'milestone_check.graded',
+  mistakesGrouped: 'mistakes.grouped', mistakesWritten: 'mistakes.written', mistakesClosed: 'mistakes.closed',
 } as const;
 /** Any service → identity.audit_log: one place to see every staff action. */
 export const StaffAudited = z.object({ actorId: z.string().uuid(), action: z.string().max(80), targetType: z.string().max(40),

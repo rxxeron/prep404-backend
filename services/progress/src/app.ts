@@ -10,7 +10,7 @@ import { MilestoneCheckGraded, MilestoneMapApproved, MilestoneState } from '../.
 import { pandaRoutes } from './panda.ts';
 import { buildPlan, reasonFor, type ExamMap, type FirstAnswer, type Move } from './plan.ts';
 import { evidence, isRight, targetOf } from '../../../packages/platform/src/mastery.ts';
-import { AttemptGraded, PracticeGraded, StartTestGraded, ExamMapChanged, UserRegistered, UserDeleted, ConsentChanged, Topics, BattleFinished, BattleTopics, ExamPublished, ExamCancelled } from '../../../packages/platform/src/contracts.ts';
+import { AttemptGraded, PracticeGraded, StartTestGraded, ExamMapChanged, UserRegistered, UserDeleted, ConsentChanged, Topics, BattleFinished, BattleTopics, ExamPublished, ExamCancelled, MistakesGrouped, MistakesClosed } from '../../../packages/platform/src/contracts.ts';
 
 const DHAKA_OFFSET_MS = 6 * 3_600_000;                       // Asia/Dhaka has no DST
 export const dhakaDay = (d: Date) => new Date(d.getTime() + DHAKA_OFFSET_MS).toISOString().slice(0, 10);
@@ -160,17 +160,31 @@ export function createProgress(deps: { db: Db; bus: Bus; verify: Verifier; now?:
     const missed = p.items.filter((i) => i.chosen !== i.correctOption && !(i.standsFor && kept.has(i.standsFor)));
     // results apply in grading order: an older miss delivered late still counts, but never reopens a newer resolution
     if (missed.length) await q.query(
-      `INSERT INTO mistake_vault (user_id, question_id, version, topic_id, kind, graded_at) SELECT $1, qid, v, tid, k, $6 FROM unnest($2::uuid[], $3::int[], $4::int[], $5::text[]) AS x(qid, v, tid, k)
+      `INSERT INTO mistake_vault (user_id, question_id, version, topic_id, kind, chosen, graded_at) SELECT $1, qid, v, tid, k, nullif(ch, 0), $6 FROM unnest($2::uuid[], $3::int[], $4::int[], $5::text[], $7::int[]) AS x(qid, v, tid, k, ch)
        ON CONFLICT (user_id, question_id) DO UPDATE SET times = mistake_vault.times + 1,
          version = CASE WHEN newer THEN EXCLUDED.version ELSE mistake_vault.version END,
          kind = CASE WHEN newer THEN EXCLUDED.kind ELSE mistake_vault.kind END,
+         chosen = CASE WHEN newer THEN EXCLUDED.chosen ELSE mistake_vault.chosen END,
          last_at = CASE WHEN newer THEN now() ELSE mistake_vault.last_at END,
          resolved_at = CASE WHEN newer THEN NULL ELSE mistake_vault.resolved_at END,
          graded_at = greatest(mistake_vault.graded_at, EXCLUDED.graded_at)`.replaceAll('newer', `coalesce(mistake_vault.graded_at, '-infinity') <= EXCLUDED.graded_at`),
-      [p.userId, missed.map((i) => i.questionId), missed.map((i) => i.version), missed.map((i) => i.topicId), missed.map((i) => (i.chosen === 0 ? 'skipped' : 'wrong')), p.gradedAt]);
+      [p.userId, missed.map((i) => i.questionId), missed.map((i) => i.version), missed.map((i) => i.topicId), missed.map((i) => (i.chosen === 0 ? 'skipped' : 'wrong')), p.gradedAt, missed.map((i) => i.chosen)]);
     const right = p.items.filter((i) => i.chosen === i.correctOption).flatMap((i) => (i.standsFor ? [i.questionId, i.standsFor] : [i.questionId]));
-    if (right.length) await q.query(`UPDATE mistake_vault SET resolved_at = coalesce(resolved_at, now()), graded_at = $3
-      WHERE user_id = $1 AND question_id = ANY($2::uuid[]) AND coalesce(graded_at, '-infinity') <= $3`, [p.userId, right, p.gradedAt]);
+    if (right.length) {
+      const { rows: closed } = await q.query<any>(`UPDATE mistake_vault SET resolved_at = coalesce(resolved_at, now()), graded_at = $3
+        WHERE user_id = $1 AND question_id = ANY($2::uuid[]) AND coalesce(graded_at, '-infinity') <= $3 RETURNING question_id`, [p.userId, right, p.gradedAt]);
+      if (closed.length) await emit(q, Topics.mistakesClosed, p.userId, MistakesClosed.parse({ userId: p.userId, questionIds: closed.map((r) => r.question_id), at: p.gradedAt }));
+    }
+    // a topic with several open wrong answers goes to the AI, which looks for the one cause behind them; not those of an exam that is still open
+    const topicsWrong = [...new Set(missed.filter((i) => i.chosen !== 0).map((i) => i.topicId))];
+    if (topicsWrong.length) {
+      const { rows: open } = await q.query<any>(`SELECT question_id, version, topic_id, chosen FROM (SELECT v.*, row_number() OVER (PARTITION BY topic_id ORDER BY last_at DESC, question_id) n FROM mistake_vault v
+        WHERE user_id = $1 AND topic_id = ANY($2::int[]) AND kind = 'wrong' AND chosen IS NOT NULL AND resolved_at IS NULL AND ${free('v.question_id', '$3')}) x WHERE n <= 5`, [p.userId, topicsWrong, now()]);
+      for (const topicId of topicsWrong) {
+        const mine = open.filter((r) => r.topic_id === topicId); if (mine.length < CAUSE_FROM) continue;
+        await emit(q, Topics.mistakesGrouped, p.userId, MistakesGrouped.parse({ userId: p.userId, topicId, at: p.gradedAt, items: mine.map((r) => ({ questionId: r.question_id, version: r.version, chosen: r.chosen })) }));
+      }
+    }
 
     // review cards: a wrong answer makes (or lapses) a card; a right answer on a carded question counts as recalled.
     // Applied in grading order: a result graded before the card's last review changes nothing.
@@ -252,6 +266,9 @@ export function createProgress(deps: { db: Db; bus: Bus; verify: Verifier; now?:
     let n = 0; for (const r of rows) n += await closeWeek(r.w);
     return n;
   }
+
+  /** Wrong answers in one topic before the AI looks for a cause. */
+  const CAUSE_FROM = 3;
 
   async function onEvent(e: EventEnvelope) {
     await consumeOnce(db, e, async (env, q) => {

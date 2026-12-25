@@ -8,4 +8,5 @@ const modal = modalUrl
   : undefined;
 const svc = createAi({ ...(rt as any), llm: ollamaLlm(process.env.AI_MODEL ?? 'qwen2.5:7b-instruct'), modal });
 await svc.app.listen({ host: '0.0.0.0', port: rt.env.PORT });
-onShutdown(async () => { await svc.app.close(); await rt.stop(); });
+const stop = svc.mistakes.start();
+onShutdown(async () => { stop(); await svc.app.close(); await rt.stop(); });

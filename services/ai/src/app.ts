@@ -5,7 +5,7 @@ import type { FastifyReply } from 'fastify';
 import type { Db, Queryable } from '../../../packages/platform/src/db.ts';
 import { consumeOnce, audit, emit, type Bus, type EventEnvelope } from '../../../packages/platform/src/events.ts';
 import { buildApp, user, requirePermission, notFound, conflict, AppError, type Verifier } from '../../../packages/platform/src/http.ts';
-import { Topics, UserDeleted, QuestionsShown, BattleTopics, EntitlementChanged } from '../../../packages/platform/src/contracts.ts';
+import { Topics, UserDeleted, QuestionsShown, BattleTopics, EntitlementChanged, MistakesClosed, MistakesWritten } from '../../../packages/platform/src/contracts.ts';
 import { examRunning } from '../../../packages/platform/src/exam-running.ts';
 import type { KV } from '../../../packages/platform/src/kv.ts';
 import { AiMetricsTracker, evaluateHandover, toPrometheusText, type HandoverDecision } from './telemetry.ts';
@@ -15,6 +15,7 @@ import { HINT_REQUEST, dropHint, findHint, hintKey, isWhole, keepHint } from './
 import { asking, type Asked, type Progress } from './ask.ts';
 import { fleetInPostgres } from './adapters/fleet.ts';
 import { Jobs, within } from './jobs.ts';
+import { mistakeChecks } from './mistake-checks.ts';
 import { lengthLimit, partsToTranslate, readTranslation, textKey, translationKey, translationTurns, type Lang, type QuestionText } from './translate.ts';
 import type { ChatTurn, Llm, LlmContext } from './ports.ts';
 import {
@@ -944,6 +945,8 @@ export function createAi(deps: { db: Db; bus: Bus; verify: Verifier; kv?: Pick<K
     return reply.status(202).header('retry-after', String(TRANSLATE.askAgain / 1000)).send({ status: 'working', retryAfterMs: TRANSLATE.askAgain });
   });
 
+  const mistakes = mistakeChecks(app, { db, model, now });
+
   async function onEvent(e: EventEnvelope) {
     await consumeOnce(db, e, async (env, q) => {
       if (env.topic === BattleTopics.entitlementChanged) {
@@ -958,10 +961,16 @@ export function createAi(deps: { db: Db; bus: Bus; verify: Verifier; kv?: Pick<K
         await q.query(`DELETE FROM entitlements WHERE user_id = $1`, [userId]);
         await q.query(`DELETE FROM learner_question_exposure WHERE user_id = $1`, [userId]);
         await q.query(`DELETE FROM learner_mistake_signals WHERE user_id = $1`, [userId]);
-      }
+        await q.query(`DELETE FROM mistake_checks WHERE user_id = $1`, [userId]);
+        await q.query(`INSERT INTO deleted_learners (user_id) VALUES ($1) ON CONFLICT DO NOTHING`, [userId]);
+      } else if (env.topic === Topics.mistakesWritten) {
+        const p = MistakesWritten.parse(env.payload);
+        // on its way when the account was deleted: nothing of it is kept
+        if (!(await q.query(`SELECT 1 FROM deleted_learners WHERE user_id = $1`, [p.userId])).rows.length) await mistakes.add(q, p);
+      } else if (env.topic === Topics.mistakesClosed) await mistakes.close(q, MistakesClosed.parse(env.payload));
     });
   }
-  deps.bus.subscribe('ai', [BattleTopics.entitlementChanged, Topics.userDeleted], onEvent);
+  deps.bus.subscribe('ai', [BattleTopics.entitlementChanged, Topics.userDeleted, Topics.mistakesWritten, Topics.mistakesClosed], onEvent);
   // ---------- moderation of reported AI replies ----------
   app.get('/api/v2/management/ai-response-reports', async (req) => {
     requirePermission(req, 'support', 'admin', 'content_lead', 'support');
@@ -988,5 +997,5 @@ export function createAi(deps: { db: Db; bus: Bus; verify: Verifier; kv?: Pick<K
     });
   });
 
-  return { app, onEvent };
+  return { app, onEvent, mistakes };
 }

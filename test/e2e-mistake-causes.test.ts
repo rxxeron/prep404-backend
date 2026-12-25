@@ -1,0 +1,110 @@
+// From mistakes to proof: progress groups wrong answers, assessment adds the questions, the AI names one cause, new right answers close it.
+import { test, before, beforeEach } from 'node:test';
+import assert from 'node:assert/strict';
+import { readdirSync, readFileSync } from 'node:fs';
+import { randomUUID } from 'node:crypto';
+import { PGlite } from '@electric-sql/pglite';
+import { btree_gist } from '@electric-sql/pglite/contrib/btree_gist';
+import { SignJWT, jwtVerify } from 'jose';
+import { pgliteDb, type Db } from '../packages/platform/src/db.ts';
+import { memoryKv } from '../packages/platform/src/kv.ts';
+import { emit, memoryBus, relayOnce } from '../packages/platform/src/events.ts';
+import { toPrincipal, type Verifier } from '../packages/platform/src/http.ts';
+import { createAssessment } from '../services/assessment/src/app.ts';
+import { createProgress } from '../services/progress/src/app.ts';
+import { createAi } from '../services/ai/src/app.ts';
+import { agree, causeTurns, readCause, type Missed } from '../services/ai/src/mistakes.ts';
+
+const secret = new TextEncoder().encode('test-secret-test-secret-test-secret!!');
+const verify: Verifier = async (t) => toPrincipal((await jwtVerify(t, secret, { audience: 'authenticated' })).payload);
+const token = (sub: string, role?: string) => new SignJWT({ app_metadata: role ? { prep404_staff_role: role } : {} }).setProtectedHeader({ alg: 'HS256' }).setSubject(sub).setAudience('authenticated').setExpirationTime('9h').sign(secret);
+let lite: PGlite; const dbs: Record<string, Db> = {}; const bus = memoryBus(); let at = new Date('2026-12-26T04:00:00Z');
+let ai: ReturnType<typeof createAi>, progress: ReturnType<typeof createProgress>, assessment: ReturnType<typeof createAssessment>; let me: string, myId: string, admin: string;
+let answers: (string | Error)[] = []; let asked: string[] = [];
+const GOOD = (over: object = {}) => JSON.stringify({ cause: 'formula', questions: [1, 2], en: 'You leave out friction, so your net force is too big.', bn: 'তুমি ঘর্ষণ বাদ দিচ্ছ, তাই মোট বল বেশি আসছে।', ...over });
+const pump = async () => { for (let i = 0; i < 8; i++) { let n = 0; for (const s of ['assessment', 'progress', 'ai']) n += await relayOnce(dbs[s]!, bus); n += await bus.drain(); if (!n) return; } };
+const call = async (method: string, url: string, t = me) => { const r = await ai.app.inject({ method: method as any, url: `/api/v2/${url}`, headers: { authorization: `Bearer ${t}` } }); return { status: r.statusCode, body: r.body ? r.json() : null }; };
+const rows = async (sql: string, p: unknown[] = []) => (await lite.query<any>(sql, p)).rows;
+const T = 501; let qs: { id: string; correct: number }[] = [];
+/** A graded practice: [question, chosen] pairs. */
+async function practise(list: [number, number][], extra: object = {}, topicId = T) {
+  at = new Date(at.getTime() + 60_000);
+  const items = list.map(([n, chosen]) => ({ questionId: qs[n]!.id, version: 1, topicId, chosen, correctOption: qs[n]!.correct, ms: 9000, ...extra }));
+  await dbs.assessment!.tx((q) => emit(q, 'practice.graded', randomUUID(), { sessionId: randomUUID(), userId: myId, mode: 'topic', correct: items.filter((i) => i.chosen === i.correctOption).length, wrong: items.filter((i) => i.chosen && i.chosen !== i.correctOption).length,
+    skipped: items.filter((i) => !i.chosen).length, gradedAt: at.toISOString(), durationMs: 9000, items }));
+  await pump();
+}
+const mine = async () => (await call('GET', 'ai/mistake-checks')).body.items;
+
+before(async () => {
+  lite = new PGlite({ extensions: { btree_gist } }); const dir = new URL('../db/migrations/', import.meta.url);
+  for (const f of readdirSync(dir).sort()) await lite.exec(readFileSync(new URL(f, dir), 'utf8'));
+  for (const s of ['assessment', 'progress', 'ai']) dbs[s] = pgliteDb(lite, s);
+  const now = () => at;
+  assessment = createAssessment({ db: dbs.assessment!, kv: memoryKv(), bus, verify, now }); progress = createProgress({ db: dbs.progress!, bus, verify, now });
+  ai = createAi({ db: dbs.ai!, bus, verify, now, retryAfterMs: 0, llm: async () => { throw new Error('no fleet'); }, modal: { baseUrl: 'http://m', llm: async (_n, turns) => {
+    asked.push(turns.at(-1)!.content); const a = answers.shift() ?? GOOD(); if (a instanceof Error) throw a; return { text: a, model: 'test-model', inputTokens: 100, outputTokens: 20 }; } } });
+  admin = await token(randomUUID(), 'admin');
+  qs = Array.from({ length: 24 }, (_, i) => ({ id: randomUUID(), correct: 1 + (i % 4) }));
+  for (const [i, x] of qs.entries()) await lite.query(`INSERT INTO assessment.question_versions (question_id, version, topic_id, subject_code, difficulty, stem, options, correct_option, is_current, trust, topic_sure) VALUES ($1, 1, $2, 'physics', 'medium', $3, '[{"pos":2,"body":"b"},{"pos":1,"body":"a"},{"pos":3,"body":"c"},{"pos":4,"body":"d"}]', $4, true, 1, true)`, [x.id, T, `Box ${i}`, x.correct]);
+});
+beforeEach(async () => { while (await ai.mistakes.work());                        // nothing of the test before is left in the queue
+  myId = randomUUID(); me = await token(myId); answers = []; asked = []; at = new Date(at.getTime() + 86_400_000); });
+const wrong = (n: number) => (qs[n]!.correct % 4) + 1;
+
+test('three wrong answers in a topic: the cause is asked twice, shown once, and closed by right answers', async () => {
+  await practise([[0, wrong(0)], [1, wrong(1)], [2, 0]]); assert.deepEqual(await mine(), [], 'two wrong and one skipped say too little'); assert.equal(await ai.mistakes.work(), false);
+  await practise([[3, wrong(3)]]); assert.deepEqual((await mine()).map((x: any) => [x.topicId, x.status, x.mistakes]), [[T, 'waiting', 3]]);
+  assert.equal(await ai.mistakes.work(), true); assert.equal(asked.length, 2); assert.match(asked[0]!, /\[1\] Box 3\nA\) a\nB\) b\nC\) c\nD\) d\nCorrect: D\. The student chose: A\./);
+  const [c] = await mine(); assert.equal(c.status, 'found'); assert.equal(c.cause, 'formula'); assert.match(c.text.en, /friction/); assert.equal(c.evidence.length, 2); assert.ok(c.evidence.includes(qs[3]!.id)); assert.equal(await ai.mistakes.work(), false, 'done is done');
+  const other = [0, 1].find((n) => c.evidence.includes(qs[n]!.id))!;
+  await practise([[3, qs[3]!.correct]]); assert.deepEqual((await mine()).map((x: any) => [x.closed.length, x.fixedAt]), [[1, null]]);
+  // a new question on the same thing speaks for the old mistake
+  await practise([[5, qs[5]!.correct]], { standsFor: qs[other]!.id }); assert.ok((await mine())[0].fixedAt);
+  const w = (await call('GET', 'management/ai/mistake-checks', admin)).body; const row = w.items.find((x: any) => x.id === c.id);
+  assert.deepEqual(row.steps.map((s: any) => s.what), ['grouped', 'asked', 'asked_again', 'agreed', 'closed', 'fixed']); assert.equal(row.tokens, 240); assert.doesNotMatch(JSON.stringify(w), new RegExp(myId)); assert.equal(row.questions[0].chosen, wrong(3));
+  assert.equal((await call('GET', 'management/ai/mistake-checks')).status, 403);
+});
+
+test('two different answers, a broken one, or no clear cause: nothing is claimed', async () => {
+  for (const [first, second] of [[GOOD(), GOOD({ cause: 'slip' })], [GOOD(), GOOD({ questions: [3] })], [GOOD({ cause: 'unsure' })], ['Sorry, I cannot'], [GOOD({ questions: [1, 9] })], [GOOD({ en: 'Read more: the answer is B in both of them.' })]] as string[][]) {
+    myId = randomUUID(); me = await token(myId); answers = [first!, ...(second ? [second] : [])]; asked = [];
+    await practise([[0, wrong(0)], [1, wrong(1)], [2, wrong(2)]]); await ai.mistakes.work(); const [c] = await mine();
+    assert.deepEqual([c.status, c.text, c.cause, asked.length], ['unsure', null, null, second ? 2 : 1]);
+  }
+});
+
+test('the model does not answer: tried again later, three times at most', async () => {
+  const down = () => { answers = Array.from({ length: 2 }, () => new Error('down')); };
+  await practise([[0, wrong(0)], [1, wrong(1)], [2, wrong(2)]]);
+  for (let i = 1; i <= 3; i++) { down(); assert.equal(await ai.mistakes.work(), true); assert.equal(await ai.mistakes.work(), false); at = new Date(at.getTime() + 30 * 60_000); }
+  assert.equal((await rows(`SELECT status FROM ai.mistake_checks WHERE user_id = $1`, [myId]))[0].status, 'failed'); assert.equal((await mine())[0].status, 'unsure'); assert.equal(await ai.mistakes.work(), false);
+  // a process that died in the middle: somebody takes it up again
+  await practise([[4, wrong(4)]]); await lite.query(`UPDATE ai.mistake_checks SET status = 'working', try_at = $2 WHERE user_id = $1 AND replaced_at IS NULL`, [myId, new Date(at.getTime() + 60_000)]);
+  assert.equal(await ai.mistakes.work(), false); at = new Date(at.getTime() + 120_000); answers = []; assert.equal(await ai.mistakes.work(), true); assert.equal((await mine())[0].status, 'found');
+});
+
+test('new mistakes take the place of an old check; the learner can say it is not theirs; a day has a limit', async () => {
+  await practise([[0, wrong(0)], [1, wrong(1)], [2, wrong(2)]]); await ai.mistakes.work(); const [first] = await mine();
+  assert.equal((await call('POST', `ai/mistake-checks/${first.id}/not-mine`, await token(randomUUID()))).status, 404); assert.equal((await call('POST', `ai/mistake-checks/${first.id}/not-mine`)).body.denied, true); assert.deepEqual(await mine(), []);
+  await practise([[0, wrong(0)]]); assert.deepEqual(await mine(), [], 'the same mistakes again are not asked again');
+  for (const n of [3, 4, 5, 6, 7, 8]) { await practise([[n, wrong(n)]]); }
+  assert.equal((await mine()).length, 1); assert.equal((await rows(`SELECT count(*)::int n FROM ai.mistake_checks WHERE user_id = $1 AND replaced_at IS NULL`, [myId]))[0].n, 1);
+});
+
+test('a learner has six checks a day, the next waits for tomorrow; a deleted account leaves nothing', async () => {
+  for (let k = 0; k < 7; k++) await practise([0, 1, 2].map((i) => [k * 3 + i, wrong(k * 3 + i)] as [number, number]), {}, 600 + k);
+  for (let k = 0; k < 6; k++) assert.equal(await ai.mistakes.work(), true, String(k)); assert.equal(await ai.mistakes.work(), false);
+  at = new Date(at.getTime() + 86_400_000); assert.equal(await ai.mistakes.work(), true);
+  await dbs.progress!.tx((q) => emit(q, 'user.deleted', myId, { userId: myId })); await pump(); assert.equal((await rows(`SELECT count(*)::int n FROM ai.mistake_checks WHERE user_id = $1`, [myId]))[0].n, 0);
+  const items = [0, 1, 2].map((n) => ({ questionId: qs[n]!.id, version: 1, stem: 's', options: ['a', 'b'], correct: 1, chosen: 2 }));
+  await dbs.progress!.tx((q) => emit(q, 'mistakes.written', myId, { userId: myId, topicId: T, subjectCode: 'physics', at: at.toISOString(), items })); await pump(); assert.equal((await rows(`SELECT count(*)::int n FROM ai.mistake_checks WHERE user_id = $1`, [myId]))[0].n, 0);
+});
+
+test('reading the reply, on paper', () => {
+  const items: Missed[] = [1, 2, 3].map((n) => ({ questionId: String(n), version: 1, stem: `s${n}`, options: ['a', 'b'], correct: 1, chosen: 2 }));
+  const r = readCause('Here:\n```json\n{"cause":"formula","questions":[2,1,2],"en":"You use $\\frac{u^2}{g}$ and forget the 2 below.","bn":"তুমি সূত্রের নিচের ২ ভুলে যাও।"}\n```', items); assert.ok('cause' in r); assert.deepEqual(r.questions, [1, 2]); assert.match(r.en, /\\frac/);
+  assert.deepEqual(readCause(GOOD({ questions: [2] }), items), { unsure: true }); assert.ok('problem' in readCause(GOOD({ bn: 'English only text here' }), items)); assert.ok('problem' in readCause(GOOD({ cause: 'guess' }), items));
+  assert.equal(agree(readCause(GOOD(), items), readCause(GOOD({ questions: [2, 3] }), items)), null); assert.deepEqual(agree(readCause(GOOD({ questions: [1, 2, 3] }), items), readCause(GOOD({ questions: [2, 3] }), items))!.questions, [2, 3]);
+  assert.match(causeTurns(items)[1]!.content, /Correct: A\. The student chose: B\./);
+});
