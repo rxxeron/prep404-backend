@@ -69,14 +69,16 @@ jobs:
           SSH_HOST: ${{ secrets.LIGHTSAIL_HOST || '3.107.118.29' }}
           SSH_USER: ${{ secrets.LIGHTSAIL_USER || 'ubuntu' }}
           DEPLOY_SHA: ${{ github.sha }}
+          SENTRY_AUTH_TOKEN: ${{ secrets.SENTRY_AUTH_TOKEN }}
         run: |
           install -m 700 -d ~/.ssh
           printf '%s\n' "$SSH_KEY" > ~/.ssh/id_deploy
           chmod 600 ~/.ssh/id_deploy
           printf '%s\n' "$SSH_KNOWN_HOSTS" > ~/.ssh/known_hosts
           chmod 600 ~/.ssh/known_hosts
-          ssh -i ~/.ssh/id_deploy -o BatchMode=yes -o StrictHostKeyChecking=yes "$SSH_USER@$SSH_HOST" \
-            "cd ~/prep404-backend && git fetch origin main && git checkout main && git merge --ff-only '$DEPLOY_SHA' && sudo bash deploy/lightsail/deploy.sh"
+          # the token goes through standard input, so it stands in no command line; without one nothing changes
+          printf '%s' "$SENTRY_AUTH_TOKEN" | ssh -i ~/.ssh/id_deploy -o BatchMode=yes -o StrictHostKeyChecking=yes "$SSH_USER@$SSH_HOST" \
+            "cd ~/prep404-backend && git fetch origin main </dev/null && git checkout main </dev/null && git merge --ff-only '$DEPLOY_SHA' </dev/null && sudo bash deploy/lightsail/set-secret.sh SENTRY_AUTH_TOKEN && sudo bash deploy/lightsail/deploy.sh </dev/null"
 
       - name: Verify live API health
         if: steps.check.outputs.ready == 'true'

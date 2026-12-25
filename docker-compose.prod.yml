@@ -124,6 +124,9 @@ services:
       <<: *prod
       SUPABASE_JWT_SECRET: ${SUPABASE_JWT_SECRET:-}
       DATABASE_URL: postgres://svc_progress:${SVC_PASSWORD}@postgres:5432/prep404
+      # for the list of open crashes in the admin panel; read-only (event:read, org:read, project:read)
+      SENTRY_AUTH_TOKEN: ${SENTRY_AUTH_TOKEN:-}
+      SENTRY_ORG: ${SENTRY_ORG:-prep404}
   ai:
     <<: *limits
     ports: !reset []
