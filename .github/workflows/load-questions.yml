@@ -6,9 +6,9 @@ on:
   workflow_dispatch:
     inputs:
       mode:
-        description: trial rolls everything back; apply needs the counts the trial printed
+        description: trial rolls everything back; apply needs the counts the trial printed; papers-* loads whole past papers
         type: choice
-        options: [trial, apply, undo]
+        options: [trial, apply, undo, papers-trial, papers-apply, papers-undo]
         default: trial
       batch:
         description: batch name (a-z, 0-9 and -)
@@ -20,7 +20,7 @@ on:
         description: "trial and apply: sha256 of that file"
         default: ""
       keep_papers:
-        description: keep the questions of the ready papers and of the reading texts
+        description: keep the questions of the ready papers and of the reading texts (papers-*, keep old papers without questions)
         type: choice
         options: ["yes", "no"]
         default: "yes"
@@ -53,12 +53,12 @@ jobs:
       - name: Check the inputs
         run: |
           [[ "$BATCH" =~ ^[a-z0-9-]{3,40}$ ]] || { echo "bad batch name"; exit 1; }
-          [ "$MODE" = undo ] && exit 0
+          [[ "$MODE" = *undo ]] && exit 0
           [[ "$RELEASE" =~ ^[A-Za-z0-9._-]{1,80}$ ]] || { echo "bad release name"; exit 1; }
           [[ "$SHA256" =~ ^[0-9a-f]{64}$ ]] || { echo "sha256 is needed"; exit 1; }
-          [ "$MODE" = trial ] || [[ "$EXPECTED" =~ ^[0-9]+/[0-9]+/[0-9]+$ ]] || { echo "apply needs the counts the trial printed"; exit 1; }
+          [[ "$MODE" = *trial ]] || [[ "$EXPECTED" =~ ^[0-9]+/[0-9]+/[0-9]+$ ]] || { echo "apply needs the counts the trial printed"; exit 1; }
       - name: Fetch the set
-        if: inputs.mode != 'undo'
+        if: ${{ !endsWith(inputs.mode, 'undo') }}
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
@@ -75,5 +75,5 @@ jobs:
       - name: Run on the server
         run: |
           run() { ssh -i ~/.ssh/id_deploy -o BatchMode=yes -o StrictHostKeyChecking=yes -o ServerAliveInterval=30 "$REMOTE" "sudo bash ~/prep404-backend/deploy/lightsail/question-load.sh $*"; }
-          if [ "$MODE" = undo ]; then run undo "$BATCH" < /dev/null
+          if [[ "$MODE" = *undo ]]; then run "$MODE" "$BATCH" < /dev/null
           else run "$MODE" "$BATCH" "$KEEP" "$EXPECTED" < "$RUNNER_TEMP/question-load.ndjson.gz"; fi

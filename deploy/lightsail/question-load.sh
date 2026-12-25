@@ -3,6 +3,8 @@
 #   trial <batch> <keep-papers yes|no>              loads the set from stdin (gzipped NDJSON), prints the counts, then rolls back
 #   apply <batch> <keep-papers yes|no> <expected>   backs up the question tables first, then does the same and commits
 #   undo  <batch>                                   puts the bank back as it was
+#   papers-trial, papers-apply, papers-undo         the same for whole past papers (0060_past_papers.sql); here the third word says whether
+#                                                   closed exams without any question left are kept on the lists
 # Nothing is deleted: the old questions are hidden (db/migrations/0057_question_load.sql).
 set -euo pipefail
 umask 077
@@ -31,8 +33,9 @@ SQL
   gunzip -c "$set"
   cat <<SQL
 \\.
-SELECT * FROM content.question_load_apply('$batch', $([[ "$keep" == yes ]] && echo true || echo false), $want);
-SELECT content.question_load_sources('$batch') AS "sources added to questions that were here";
+$(if [[ "$mode" == papers-* ]]; then echo "SELECT * FROM content.papers_load_apply('$batch', $([[ "$keep" == yes ]] && echo false || echo true), $want);"
+  else echo "SELECT * FROM content.question_load_apply('$batch', $([[ "$keep" == yes ]] && echo true || echo false), $want);"
+    echo "SELECT content.question_load_sources('$batch') AS \"sources added to questions that were here\";"; fi)
 SET CONSTRAINTS ALL IMMEDIATE;
 SELECT status, count(*) FROM content.questions GROUP BY 1 ORDER BY 1;
 $end;
@@ -40,7 +43,7 @@ SQL
 }
 
 case "$mode" in
-  trial | apply)
+  trial | apply | papers-trial | papers-apply)
     set=$(mktemp)
     trap 'rm -f "$set"' EXIT
     cat > "$set"
@@ -49,16 +52,19 @@ case "$mode" in
     need=$(( $(gunzip -c "$set" | wc -c) * 10 / 1024 )); free=$(df --output=avail -k / | tail -1 | tr -d ' ')
     echo "disk: needs about $((need / 1024)) MB, free $((free / 1024)) MB"
     [ "$free" -gt "$need" ] || { echo "not enough disk space, nothing changed"; exit 1; }
-    if [[ "$mode" == apply ]]; then
+    if [[ "$mode" == *apply ]]; then
       [ -n "$expected" ] || { echo "apply needs the counts the trial printed"; exit 1; }
       bash deploy/lightsail/backup-questions.sh
       load "$set" COMMIT "'$expected'" | sql
       sql -c "ANALYZE content.questions, content.question_options, content.question_versions, assessment.question_versions, battle.question_versions" </dev/null
+      # the plan counts the topics of past papers, and learns about new ones when the exam service starts
+      if [[ "$mode" == papers-apply ]]; then docker compose -f docker-compose.yml -f docker-compose.prod.yml restart assessment; fi
       echo "applied batch $batch"
     else
       load "$set" ROLLBACK NULL | sql
       echo "trial run of batch $batch: everything rolled back, nothing changed"
     fi ;;
+  papers-undo) sql -1 -c "SELECT * FROM content.papers_load_undo('$batch')" </dev/null ;;
   undo) sql -1 -c "SELECT * FROM content.question_load_undo('$batch')" </dev/null ;;
   *) echo "unknown mode $mode"; exit 1 ;;
 esac

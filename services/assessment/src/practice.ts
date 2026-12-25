@@ -21,8 +21,8 @@ const StartIn = z.discriminatedUnion('mode', [
   // The learner gets other questions on the same topics, so remembering one answer is not enough. A single id is given back as it is
   // unless `newQuestions` asks otherwise: older apps grade a question that is already on the screen that way.
   z.object({ mode: z.literal('vault'), questionIds: z.array(z.string().uuid()).min(1).max(50), newQuestions: z.boolean().optional() }),
-  // paper: every question of a closed exam, in its order (exam id or slug)
-  z.object({ mode: z.literal('paper'), examId: z.string().regex(/^[a-z0-9-]{3,80}$/) }),
+  // paper: every question of a closed exam, in its order (exam id or slug), or only those of one subject
+  z.object({ mode: z.literal('paper'), examId: z.string().regex(/^[a-z0-9-]{3,80}$/), subjectCode: z.string().regex(/^[a-z_]{2,40}$/).optional() }),
 ]);
 const LONGEST = 300;                                        // questions in one session: a whole paper
 const SubmitIn = z.object({ answers: z.array(z.number().int().min(0).max(6)).max(LONGEST), answerMs: z.array(z.number().int().min(0).max(3_600_000)).max(LONGEST) });
@@ -106,12 +106,13 @@ export function practice(app: FastifyInstance, deps: { db: Db; now: () => Date; 
       const { rows: [old] } = await db.query<any>(`SELECT * FROM practice_sessions WHERE user_id = $1 AND idempotency_key = $2`, [me.userId, idem]);
       if (old) return reply.status(200).send(await view(old));
     }
-    const t = now(); let rows: any[]; let examId: string | null = null;
+    const t = now(); let rows: any[]; let examId: string | null = null; const subject = b.mode === 'paper' ? b.subjectCode ?? null : null;
     if (b.mode === 'paper') {
       ({ examId, rows } = await closedPaper(b.examId, me.userId, t));
+      if (subject) rows = rows.filter((r) => r.subject_code === subject);
       // a paper is long: one that was left half way is picked up again until it is handed in
-      const { rows: [left] } = await db.query<any>(`SELECT s.* FROM practice_sessions s WHERE s.user_id = $1 AND s.exam_id = $2 AND s.status <> 'graded'
-        AND EXISTS (SELECT 1 FROM practice_items i WHERE i.session_id = s.id AND i.chosen IS NOT NULL) ORDER BY s.started_at DESC LIMIT 1`, [me.userId, examId]);
+      const { rows: [left] } = await db.query<any>(`SELECT s.* FROM practice_sessions s WHERE s.user_id = $1 AND s.exam_id = $2 AND s.subject_code IS NOT DISTINCT FROM $3 AND s.status <> 'graded'
+        AND EXISTS (SELECT 1 FROM practice_items i WHERE i.session_id = s.id AND i.chosen IS NOT NULL) ORDER BY s.started_at DESC LIMIT 1`, [me.userId, examId, subject]);
       if (left) return reply.status(200).send(await view(left));
     } else if (b.mode === 'vault') {
       ({ rows } = await db.query(`SELECT b.question_id, b.version, b.topic_id, b.difficulty, coalesce(f.family_id, b.question_id) family FROM question_versions b
@@ -130,10 +131,10 @@ export function practice(app: FastifyInstance, deps: { db: Db; now: () => Date; 
     if (!rows.length) throw new AppError(409, 'no_questions', 'no practice questions are available for this selection yet');
     const id = randomUUID();
     const s = await db.tx(async (q) => {
-      const { rows: [s] } = await q.query<any>(`INSERT INTO practice_sessions (id, user_id, mode, topic_ids, item_count, idempotency_key, started_at, exam_id)
-        VALUES ($1,$2,$3,$4,$5,$6,$7,$8) ON CONFLICT (user_id, idempotency_key) WHERE idempotency_key IS NOT NULL DO NOTHING RETURNING *`,
+      const { rows: [s] } = await q.query<any>(`INSERT INTO practice_sessions (id, user_id, mode, topic_ids, item_count, idempotency_key, started_at, exam_id, subject_code)
+        VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9) ON CONFLICT (user_id, idempotency_key) WHERE idempotency_key IS NOT NULL DO NOTHING RETURNING *`,
         [id, me.userId, b.mode, b.mode === 'topic' ? [b.topicId] : b.mode === 'mixed' ? b.topicIds : [...new Set(rows.map((r) => r.topic_id))],
-         rows.length, idem ?? null, t, examId]);
+         rows.length, idem ?? null, t, examId, subject]);
       if (s) await q.query(`INSERT INTO practice_items (session_id, position, question_id, version, stands_for) SELECT $1, p, qid, v, sf FROM unnest($2::int[], $3::uuid[], $4::int[], $5::uuid[]) AS x(p, qid, v, sf)`,
         [id, rows.map((_, i) => i + 1), rows.map((r) => r.question_id), rows.map((r) => r.version), rows.map((r) => r.stands_for ?? null)]);
       return s;
@@ -173,7 +174,7 @@ export function practice(app: FastifyInstance, deps: { db: Db; now: () => Date; 
       WHERE (exam_id::text = $1 OR slug = $1) AND status <> 'cancelled'`, [idOrSlug]);
     if (!e) throw notFound('exam');
     if (new Date(e.closes_at) > t) throw conflict('exam_still_open', 'this exam is still open; its paper can be practised after it closes');
-    const current = `SELECT b.question_id, b.version, b.topic_id FROM question_versions b JOIN`;
+    const current = `SELECT b.question_id, b.version, b.topic_id, b.subject_code FROM question_versions b JOIN`;
     if (!e.dynamic_sections) {
       return { examId: e.exam_id as string, rows: (await db.query<any>(`${current} exam_items i ON i.question_id = b.question_id AND i.exam_id = $2 AND i.exam_version = $3
         WHERE b.is_current AND ${NOT_RESERVED} ORDER BY i.position LIMIT ${LONGEST}`, [t, e.exam_id, e.version])).rows };
@@ -182,7 +183,7 @@ export function practice(app: FastifyInstance, deps: { db: Db; now: () => Date; 
       AND i.attempt_id = (SELECT id FROM attempts WHERE user_id = $2 AND exam_id = $3 ORDER BY is_ranked DESC, started_at DESC LIMIT 1) ORDER BY i.position`, [t, userId, e.exam_id])).rows;
     if (own.length) return { examId: e.exam_id as string, rows: own };
     const drawn = await deps.draw(typeof e.dynamic_sections === 'string' ? JSON.parse(e.dynamic_sections) : e.dynamic_sections);
-    return { examId: e.exam_id as string, rows: (await db.query<any>(`SELECT b.question_id, b.version, b.topic_id FROM question_versions b
+    return { examId: e.exam_id as string, rows: (await db.query<any>(`SELECT b.question_id, b.version, b.topic_id, b.subject_code FROM question_versions b
       JOIN unnest($1::uuid[], $2::int[]) WITH ORDINALITY AS d(qid, v, p) ON b.question_id = d.qid AND b.version = d.v ORDER BY d.p`,
       [drawn.map((d) => d.questionId), drawn.map((d) => d.version)])).rows };
   }
