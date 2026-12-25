@@ -31,7 +31,7 @@ before(async () => {
   lite = new PGlite({ extensions: { btree_gist } }); const dir = new URL('../db/migrations/', import.meta.url); const files = readdirSync(dir).sort();
   // the bank is there before the copy for the mocks is made, as on the server
   for (const f of files) {
-    if (f.startsWith('0062')) for (const [subject, topics] of Object.entries(TOPICS)) {
+    if (f.startsWith('0063')) for (const [subject, topics] of Object.entries(TOPICS)) {
       await lite.query(`INSERT INTO content.subjects (code, name) VALUES ($1, $1)`, [subject]); await lite.query(`INSERT INTO content.chapters (subject_id, code, name) SELECT id, $1, $1 FROM content.subjects WHERE code = $1`, [subject]);
       for (const t of topics) await lite.query(`INSERT INTO content.topics (chapter_id, code, name) SELECT id, $2, $2 FROM content.chapters WHERE code = $1`, [subject, t]);
     }

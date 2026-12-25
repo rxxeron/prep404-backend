@@ -1,4 +1,4 @@
--- 0062: "Real exam": a full mock of the admission test a learner prepares for (exam_rules), at any time and as often as they like. The
+-- 0063: "Real exam": a full mock of the admission test a learner prepares for (exam_rules), at any time and as often as they like. The
 -- paper itself is a practice session of its own kind, so mistakes, progress and "seen before" work as for any other practice.
 SET search_path = assessment, public;
 
