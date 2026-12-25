@@ -74,30 +74,35 @@ export function proven(found: Found, hits: number[] | null): Found | null {
 }
 
 export interface Known { subject: string; mistakes: number; example: string; reason: { en: string; bn: string } | null; closed: number; of: number; fixed: boolean }
-/** Does the learner ask about themselves: what they get wrong, how they are doing, what to study? In English, Banglish or Bangla. */
-const ABOUT_ME = new RegExp(['\\bmy\\b[^.?!\\n]{0,25}\\b(?:weak|mistake|progress|error|wrong)', '\\bweak(?:ness|est)?\\b', '\\bi\\b[^.?!\\n]{0,25}\\b(?:get|getting|got|doing|make|making|keep)\\b[^.?!\\n]{0,20}\\b(?:wrong|mistakes?|errors?)', '\\bhow am i doing\\b',
-  '\\b(?:what|which)\\b[^.?!\\n]{0,25}\\bi\\b[^.?!\\n]{0,12}\\b(?:study|practi[cs]e|revise|read)\\b', '\\bknow about me\\b',
-  '\\bama(?:r|ke)\\b[^.?!\\n]{0,30}\\b(?:vul|bhul|durbol|obostha)', '\\b(?:vul|bhul)\\b[^.?!\\n]{0,8}\\b(?:hoy|hocche|hochche|hosse|kori|korchi|kortesi)\\b', '\\bdurbol', '\\b(?:ki|kon|konta)\\b[^.?!\\n]{0,25}\\bpor(?:bo|a uchit)',
-  'আমার[^।?!\\n]{0,30}(?:ভুল|দুর্বল|অগ্রগতি|অবস্থা)', 'ভুল (?:হয়|হচ্ছে|করি|করছি)', 'দুর্বল', '(?:কী|কি|কোন|কোনটা)[^।?!\\n]{0,25}পড়(?:ব|বো|া উচিত)'].join('|').normalize('NFC'), 'i');
-/** An earlier exchange about the learner, put before their question. The tutor's own instructions are replaced by those of the model server,
- *  the chat is not. With nothing found it says so, or he would make something up. */
-export function knownTurns(question: string, known: Known[]): ChatTurn[] {
-  if (!ABOUT_ME.test(question.normalize('NFC'))) return [];
-  const bn = /[\u0980-\u09FF]/.test(question);
-  const subject = (k: Known) => k.subject.replace(/_/g, ' ');
-  const line = (k: Known, i: number) => k.reason
-    ? `${i + 1}. ${subject(k)}: ${bn ? k.reason.bn : k.reason.en}`
-    : `${i + 1}. ${subject(k)}: ${bn ? `একই টপিকে ${k.mistakes}টা ভুল, একটা নির্দিষ্ট কারণ পাওয়া যায়নি। যেমন` : `${k.mistakes} wrong answers in one topic, no single reason found. One of them`}: "${k.example.replace(/\s+/g, ' ').trim().slice(0, 110)}"`;
+/** Does the learner ask about themselves: what they get wrong, how they are doing, what to study? In English, Banglish or Bangla. A weak acid,
+ *  the mistake in one sum and a book to read are other questions. */
+const ABOUT_ME = new RegExp([
+  '\\bmy (?:\\w+ )?(?:weak(?:ness(?:es)?|est)?\\b|mistakes\\b|progress\\b)', '\\b(?:am i|i am|i\'m) (?:\\w+ )?weak\\b', '\\b(?:what|which)\\b[^.?!\\n]{0,20}\\b(?:topics?|subjects?|chapters?|mistakes)\\b[^.?!\\n]{0,15}\\b(?:do i|i|am i)\\b[^.?!\\n]{0,15}\\b(?:wrong|mak(?:e|ing)|weak)\\b',
+  '\\bhow am i doing\\b', '\\bwhat (?:should|do|can) i (?:study|practi[cs]e|revise)\\b', '\\b(?:what do you )?know about me\\b',
+  '\\bama(?:r|ke)\\b[^.?!\\n]{0,25}\\b(?:kon|beshi|topic|subject)\\b[^.?!\\n]{0,25}\\b(?:vul|bhul|durbol)', '\\bamar durbol', '\\bami\\b[^.?!\\n]{0,20}\\bdurbol\\b', '\\b(?:ajke|akhon|ekhon|age) ki por(?:bo|a uchit)\\b',
+  'আমার[^।?!\\n]{0,25}(?:কোথায়|কোন|বেশি|টপিক|বিষয়)[^।?!\\n]{0,25}(?:ভুল|দুর্বল)', 'আমার (?:দুর্বল|অগ্রগতি)', 'আমি[^।?!\\n]{0,20}দুর্বল', '(?:আজ|আজকে|এখন|আগে) (?:কী|কি) পড়(?:ব|বো|া উচিত)',
+].join('|').normalize('NFC'), 'i');
+const BANGLISH = /\b(?:ami|amar|amake|tumi|kon|konta|kothay|beshi|vul|bhul|hocche|hochche|ajke|porbo|durbol\w*)\b/i;
+/** The answer to that, written by us: what was found and proven is told as it is. The model, given the same facts, said in Bangla that it
+ *  has none. Null when the learner asks something else, or more than this. */
+export function aboutLearner(question: string, known: Known[]): string | null {
+  const asked = question.normalize('NFC'); if (asked.length > 160 || !ABOUT_ME.test(asked)) return null;
+  const lang = /[\u0980-\u09FF]/.test(asked) ? 'bn' : BANGLISH.test(asked) ? 'mix' : 'en'; const pick = (en: string, bn: string, mix: string) => ({ en, bn, mix })[lang];
+  const SUBJECTS: Record<string, string> = { physics: 'পদার্থবিজ্ঞান', chemistry: 'রসায়ন', biology: 'জীববিজ্ঞান', bangla: 'বাংলা', english: 'ইংরেজি', higher_math: 'উচ্চতর গণিত', higher_mathematics: 'উচ্চতর গণিত', math: 'গণিত', gk: 'সাধারণ জ্ঞান', ict: 'আইসিটি' };
+  const plain = (code: string) => code.length < 4 ? code.toUpperCase() : code.replace(/_/g, ' ').replace(/^./, (c) => c.toUpperCase());
+  const line = (k: Known, i: number) => { const subject = lang === 'bn' ? SUBJECTS[k.subject] ?? plain(k.subject) : plain(k.subject);
+    if (k.reason) return `**${i + 1}. ${subject}:** ${lang === 'bn' ? k.reason.bn : k.reason.en}`;
+    const one = k.example.replace(/\s+/g, ' ').trim(); const example = one.length > 110 ? '' : one;    // cut in a formula it could not be read
+    return `**${i + 1}. ${subject}:** ${pick(`${k.mistakes} wrong answers in one topic, but no single reason yet.`, `একই টপিকে ${k.mistakes}টা ভুল, তবে একটা নির্দিষ্ট কারণ এখনো পাওয়া যায়নি।`, `ek topic e ${k.mistakes} ta vul, tobe ekta nirdishto karon ekhono paoa jayni.`)}${example && ` ${pick('One of them', 'যেমন', 'Jemon')}: ${example}`}`; };
   // a proven reason is worth more than a pile of wrong answers, so it is the first thing to study
-  const open = known.filter((k) => !k.fixed).sort((a, b) => Number(!!b.reason) - Number(!!a.reason)); const fixed = known.filter((k) => k.fixed);
-  const say = [
-    bn ? 'অ্যাপে তোমার নিজের ভুল উত্তরগুলো থেকে যা পাওয়া গেছে শুধু সেটাই জানি, এর বেশি না।' : 'I only know what was found in your own wrong answers in the app, nothing more.',
-    ...open.length ? [bn ? 'এখনো ঠিক হয়নি, সবচেয়ে জরুরিটা আগে:' : 'Still open, the most important first:', ...open.map(line),
-      bn ? 'আজকে প্রথমটা দিয়ে শুরু করো: Review পাতায় "Fix it" চাপলে নতুন প্রশ্ন পাবে।' : 'Start with number 1 today: "Fix it" on the Review page gives you new questions on it.'] : [],
-    ...fixed.length ? [bn ? 'তুমি এগুলো ঠিক করে ফেলেছ:' : 'You have already fixed:', ...fixed.map(line)] : [],
-    ...open.length ? [] : fixed.length ? [bn ? 'এখন আর কোনো জানা ভুলের ধরন বাকি নেই। আজকে নতুন একটা টপিকে ছোট প্র্যাকটিস করো, নতুন কিছু পেলে Review পাতায় দেখাবে।' : 'No known pattern is open now. Do a short practice in a new topic today; if something new is found, the Review page shows it.']
-      : [bn ? `তোমার উত্তরগুলোতে এখনো কোনো ধরন পাওয়া যায়নি, তাই কোথায় দুর্বল সেটা বলতে পারছি না। এক টপিকে ${ENOUGH}টা ভুল হলে কারণটা Review পাতায় দেখাবে। আজকে যে টপিকে ভয় লাগে সেটাতে একটা ছোট প্র্যাকটিস করো।`
-        : `No pattern has been found in your answers so far, so I can't tell where you are weak. After ${ENOUGH} wrong answers in one topic the Review page shows the reason. Do a short practice today in the topic you fear most.`],
-  ].join('\n');
-  return [{ role: 'user', content: bn ? 'আমার উত্তরগুলো থেকে আমার সম্পর্কে কী জানো?' : 'What do you know about me from my answers?' }, { role: 'assistant', content: say }];
+  const open = known.filter((k) => !k.fixed).sort((a, b) => Number(!!b.reason) - Number(!!a.reason)); const fixed = known.filter((k) => k.fixed && k.reason);
+  const parts: string[] = [];
+  if (open.length) parts.push(pick('This is what I found in your own wrong answers:', 'তোমার নিজের ভুল উত্তরগুলো থেকে এটা পেয়েছি:', 'Tomar nijer vul uttor gulo theke eta peyechi:'), ...open.map(line));
+  if (fixed.length) parts.push(pick('You have already fixed:', 'এগুলো তুমি ঠিক করে ফেলেছ:', 'Egulo tumi thik kore felecho:'), ...fixed.map(line));
+  if (open[0]?.reason) parts.push(pick('**Today:** start with number 1. Open **Review** and press **Fix it** for new questions on it. Shall I explain number 1 first?', '**আজকে:** ১ নম্বরটা দিয়ে শুরু করো। **Review** খুলে **Fix it** চাপো, নতুন প্রশ্ন পাবে। আগে ১ নম্বরটা বুঝিয়ে দেব?', '**Ajke:** 1 number ta diye shuru koro. **Review** khule **Fix it** chapo, notun proshno pabe. Age 1 number ta bujhiye debo?'));
+  else if (open.length) parts.push(pick('**Today:** practise number 1 again, slowly. Shall I explain the idea behind it first?', '**আজকে:** ১ নম্বরটা ধীরে ধীরে আবার প্র্যাকটিস করো। আগে এর মূল ধারণাটা বুঝিয়ে দেব?', '**Ajke:** 1 number ta dhire dhire abar practice koro. Age er mul dharona ta bujhiye debo?'));
+  else if (fixed.length) parts.push(pick('Nothing I know of is still open. **Today:** a short practice in a new topic. If I find something new, it shows under **Review**.', 'আমার জানা আর কোনো ভুলের ধরন বাকি নেই। **আজকে:** নতুন একটা টপিকে ছোট প্র্যাকটিস করো। নতুন কিছু পেলে **Review** পাতায় দেখাব।', 'Amar jana ar kono vul er dhoron baki nei. **Ajke:** notun ekta topic e choto practice koro. Notun kichu pele **Review** te dekhabo.'));
+  else parts.push(pick(`I haven't found a pattern in your answers yet, so I won't guess where you are weak. After ${ENOUGH} wrong answers in one topic I look for the reason and show it under **Review**.`, `তোমার উত্তরগুলোতে এখনো কোনো ধরন পাইনি, তাই কোথায় দুর্বল সেটা আন্দাজে বলব না। এক টপিকে ${ENOUGH}টা ভুল হলে আমি কারণ খুঁজে **Review** পাতায় দেখাই।`, `Tomar uttor gulote ekhono kono dhoron paini, tai kothay durbol seta andaje bolbo na. Ek topic e ${ENOUGH} ta vul hole ami karon khuje **Review** te dekhai.`),
+    pick('**Today:** do a short practice in the topic you fear most. Which one is it?', '**আজকে:** যে টপিকটা সবচেয়ে কঠিন লাগে সেটাতে একটা ছোট প্র্যাকটিস করো। কোনটা সেটা?', '**Ajke:** je topic ta shobcheye kothin lage setate choto ekta practice koro. Konta seta?'));
+  return parts.join('\n\n');
 }

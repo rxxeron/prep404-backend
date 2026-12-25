@@ -137,7 +137,7 @@ export function createAi(deps: { db: Db; bus: Bus; verify: Verifier; kv?: Pick<K
     const keep = (t: Queryable) => t.query(`INSERT INTO messages (conversation_id, role, body) SELECT $1, 'user', $2
       WHERE NOT EXISTS (SELECT 1 FROM (SELECT role, body FROM messages WHERE conversation_id = $1 ORDER BY id DESC LIMIT 1) l WHERE l.role = 'user' AND l.body = $2)`, [id, body]);
 
-    const intro = introduction(body);
+    const intro = introduction(body) ?? (c.persona === 'bhaiya_mentor' ? await mistakes.about(me.userId, body).catch((err) => { app.log.warn({ err }, 'what is known about the learner was not read'); return null; }) : null);
     if (intro) {
       const out = await db.tx(async (t) => {
         await keep(t);
@@ -176,11 +176,8 @@ export function createAi(deps: { db: Db; bus: Bus; verify: Verifier; kv?: Pick<K
           app.log.info({ event: 'ai.request', kind: 'hint', persona: c.persona, userId: me.userId, conversationId: id, outcome: 'ok', provider: 'saved', totalMs: Date.now() - reqStarted }, 'saved hint used');
           return { messageId: m.id, reply: saved, remainingToday: limit - pre.used, handover: evaluateHandover({ userText: '', persona: c.persona }) };
         }
-        const said = pre.hist.map((h: any) => ({ role: h.role, content: h.body }));
-        // never in a hint: that is kept for everybody. Without it he still answers.
-        if (!key && c.persona === 'bhaiya_mentor') said.splice(-1, 0, ...await mistakes.known(me.userId, body).catch((err) => { app.log.warn({ err }, 'chat without what is known about the learner'); return []; }));
         const out = await complete(
-          [{ role: 'system', content: `${PROMPTS[c.persona as keyof typeof PROMPTS]} ${replyLanguage(body)}` }, ...said],
+          [{ role: 'system', content: `${PROMPTS[c.persona as keyof typeof PROMPTS]} ${replyLanguage(body)}` }, ...pre.hist.map((h: any) => ({ role: h.role, content: h.body }))],
           { persona: c.persona, socraticHintOnly: c.persona === 'tutor', turnCount },
           { kind: body.startsWith(HINT_REQUEST) ? 'hint' : 'chat', userId: me.userId, conversationId: id, limitMs: live ? STREAM_LIMIT_MS : undefined, onState },
         );

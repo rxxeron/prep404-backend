@@ -14,7 +14,7 @@ import { createAssessment } from '../services/assessment/src/app.ts';
 import { createProgress } from '../services/progress/src/app.ts';
 import { createAi } from '../services/ai/src/app.ts';
 import { withoutOptions } from '../services/ai/src/hints.ts';
-import { causeTurns, knownTurns, predictTurns, proven, readCause, readPrediction, type Missed } from '../services/ai/src/mistakes.ts';
+import { aboutLearner, causeTurns, predictTurns, proven, readCause, readPrediction, type Missed } from '../services/ai/src/mistakes.ts';
 
 const secret = new TextEncoder().encode('test-secret-test-secret-test-secret!!');
 const verify: Verifier = async (t) => toPrincipal((await jwtVerify(t, secret, { audience: 'authenticated' })).payload);
@@ -115,23 +115,24 @@ test('the bigger model does the checks when there is one, and the tutor keeps it
   await big.app.close();
 });
 
-test('Bhaiya knows what was found in the learner\'s mistakes, only when they ask, and never what they denied', async () => {
-  let got: { role: string; content: string }[] = []; const chat = createAi({ db: dbs.ai!, bus: memoryBus(), verify, now: () => at, retryAfterMs: 0, llm: async () => { throw new Error('no fleet'); }, modal: { baseUrl: 'http://m', llm: async (_n, turns) => { got = turns as any; return { text: 'You leave out friction. Start with Fix it in Review.', model: 'm' }; } } });
+test('Bhaiya tells what was found in the learner\'s mistakes, only when they ask, and never what they denied', async () => {
+  let asked = 0; const chat = createAi({ db: dbs.ai!, bus: memoryBus(), verify, now: () => at, retryAfterMs: 0, llm: async () => { throw new Error('no fleet'); }, modal: { baseUrl: 'http://m', llm: async () => { asked++; return { text: 'Force is mass times acceleration.', model: 'm' }; } } });
   const say = async (body: string, t = me) => { const post = (url: string, payload: object) => chat.app.inject({ method: 'POST', url: `/api/v2/ai/${url}`, headers: { authorization: `Bearer ${t}` }, payload });
-    const c = (await post('conversations', { persona: 'bhaiya_mentor' })).json(); const r = await post(`conversations/${c.conversationId}/messages`, { body }); assert.equal(r.statusCode, 200, r.body); return got.map((x) => x.content).slice(1); };
-  assert.match((await say('What are my weak topics?')).join(), /No pattern has been found in your answers/);
+    const c = (await post('conversations', { persona: 'bhaiya_mentor' })).json(); const r = await post(`conversations/${c.conversationId}/messages`, { body }); assert.equal(r.statusCode, 200, r.body); return r.json().reply as string; };
+  assert.match(await say('What are my weak topics?'), /haven't found a pattern/);
   await practise([[0, wrong(0)], [1, wrong(1)], [2, wrong(2)]]); predicted = await choices(); await ai.mistakes.work();
-  const told = await say('Which topic do I keep getting wrong?'); assert.equal(told.length, 3); assert.match(told[1]!, /Still open.*\n1\. physics: You leave out friction, so your net force is too big\./); assert.equal(told[2], 'Which topic do I keep getting wrong?');
-  assert.match((await say('আমার কোথায় বেশি ভুল হচ্ছে?'))[1]!, /তুমি ঘর্ষণ বাদ দিচ্ছ/); assert.equal((await say("Explain Newton's second law")).length, 1, 'a subject question goes as it is');
-  assert.doesNotMatch((await say('What are my weak topics?', await token(randomUUID()))).join(), /friction/, 'somebody else');
-  await call('POST', `ai/mistake-checks/${(await mine())[0].id}/not-mine`); assert.doesNotMatch((await say('What are my weak topics?')).join(), /friction/);
+  assert.match(await say('Which topic do I keep getting wrong?'), /\*\*1\. Physics:\*\* You leave out friction, so your net force is too big\.[\s\S]*Fix it/); assert.match(await say('আমার কোথায় বেশি ভুল হচ্ছে?'), /1\. পদার্থবিজ্ঞান:\*\* তুমি ঘর্ষণ বাদ দিচ্ছ/);
+  assert.match(await say('amar kon topic e beshi vul hocche, ajke ki porbo?'), /Tomar nijer vul/); assert.equal(asked, 0, 'the model may sleep');
+  assert.match(await say("Explain Newton's second law"), /Force is mass/); assert.equal(asked, 1);
+  assert.doesNotMatch(await say('What are my weak topics?', await token(randomUUID())), /friction/, 'somebody else');
+  await call('POST', `ai/mistake-checks/${(await mine())[0].id}/not-mine`); assert.doesNotMatch(await say('What are my weak topics?'), /friction/);
   await chat.app.close();
 });
 
 test('what is known: a proven reason first, and what is fixed is said to be fixed', () => {
   const k = (over: object) => ({ subject: 'higher_math', mistakes: 4, example: 'lim', reason: null, closed: 0, of: 0, fixed: false, ...over }); const why = { en: 'You forget the 2.', bn: 'তুমি ২ ভুলে যাও।' };
-  assert.match(knownTurns('my weak topics?', [k({}), k({ subject: 'physics', reason: why })])[1]!.content, /1\. physics: You forget the 2\.\n2\. higher math: 4 wrong answers/);
-  const done = knownTurns('How am I doing?', [k({ reason: why, fixed: true })])[1]!.content; assert.match(done, /already fixed:\n1\. higher math: You forget the 2\.\nNo known pattern is open/); assert.doesNotMatch(done, /Still open|Fix it/);
+  assert.match(aboutLearner('What are my weak topics?', [k({}), k({ subject: 'physics', reason: why })])!, /1\. Physics:\*\* You forget the 2\.\n\n\*\*2\. Higher math:\*\* 4 wrong answers/);
+  const done = aboutLearner('How am I doing?', [k({ reason: why, fixed: true })])!; assert.match(done, /already fixed:\n\n\*\*1\. Higher math:\*\* You forget the 2\.\n\nNothing I know of is still open/); assert.doesNotMatch(done, /Fix it/);
 });
 
 test('a hint does not end in one of the options', () => {
@@ -145,9 +146,9 @@ test('a hint does not end in one of the options', () => {
 });
 
 test('when a learner asks about themselves', () => {
-  const asks = (q: string) => knownTurns(q, []).length > 0;
-  for (const q of ['ar amar kon topic e beshi vul hocche, ajke ki porbo?', 'What should I study today?', 'where am I weak', 'what mistakes do I make? I keep making mistakes', 'How am I doing?', 'আমার দুর্বল জায়গা কোনগুলো?', 'আজকে কী পড়ব?', 'আজকে কী পড়বো?', 'amar durbolota kothay', 'ajke ki porbo']) assert.ok(asks(q), q);
-  for (const q of ['Explain the second law', 'What is a limit?', 'F = ma mane ki?', 'কোষ বিভাজন কী?', 'why is v·w zero?', 'Is a weakly bound electron easy to remove?', '[1] Which option is wrong?']) assert.ok(!asks(q), q);
+  const asks = (q: string) => aboutLearner(q, []) !== null;
+  for (const q of ['ar amar kon topic e beshi vul hocche, ajke ki porbo?', 'What should I study today?', 'where am I weak', 'What mistakes do I make most?', 'Which topic do I keep getting wrong, and why?', 'How am I doing?', 'What are my weak topics?', 'What do you know about me?', 'আমার দুর্বল জায়গা কোনগুলো?', 'আমার কোন টপিকে বেশি ভুল হয়?', 'আমি কোথায় দুর্বল?', 'আজকে কী পড়ব?', 'আজকে কি পড়বো?', 'amar durbolota kothay', 'ajke ki porbo']) assert.ok(asks(q), q);
+  for (const q of ['Explain the second law', 'What is a weak acid?', 'দুর্বল এসিড কোনটি?', 'দুর্বল নিউক্লিয় বল কী?', 'Is my answer wrong?', 'Why did I get this wrong?', 'Which book should I read?', 'F = ma mane ki?', 'কোষ বিভাজন কী?', 'এই অংকে আমার ভুল কী?', 'physics er jonno kon boi porbo?', 'Is a weakly bound electron easy to remove?']) assert.ok(!asks(q), q);
 });
 
 test('reading the reply, on paper', () => {

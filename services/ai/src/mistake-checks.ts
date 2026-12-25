@@ -7,7 +7,7 @@ import type { MistakesClosed, MistakesWritten } from '../../../packages/platform
 import type { asking } from './ask.ts';
 import type { ChatTurn } from './ports.ts';
 import { ModelError } from './harness.ts';
-import { ENOUGH, causeTurns, knownTurns, predictTurns, proven, readCause, readPrediction, type Found, type Missed } from './mistakes.ts';
+import { ENOUGH, aboutLearner, causeTurns, predictTurns, proven, readCause, readPrediction, type Found, type Missed } from './mistakes.ts';
 
 /** The model costs money by the second. Beyond these a check waits for the next day. */
 const A_DAY = { learner: 6, all: 150 };
@@ -120,13 +120,14 @@ export function mistakeChecks(app: FastifyInstance, deps: { db: Db; model: Retur
       questions: jsonOf(r.items), steps: jsonOf(r.steps), model: r.model, tokens: r.tokens, ms: r.ms, createdAt: r.created_at, finishedAt: r.finished_at, fixedAt: r.fixed_at, deniedAt: r.denied_at, replaced: !!r.replaced_at })) };
   });
 
-  /** What Bhaiya knows of the learner he talks with: only what was found in their own mistakes, without a reason they said is not theirs. */
-  async function known(userId: string, question: string): Promise<ChatTurn[]> {
+  /** Bhaiya's answer when a learner asks about themselves: only what was found in their own mistakes, without a reason they said is not theirs. */
+  async function about(userId: string, question: string): Promise<string | null> {
+    if (aboutLearner(question, []) === null) return null;
     const { rows } = await db.query<any>(`SELECT subject_code, status, items, en, bn, evidence, closed, fixed_at FROM mistake_checks WHERE user_id = $1 AND replaced_at IS NULL AND denied_at IS NULL
       ORDER BY fixed_at NULLS FIRST, (status = 'found') DESC, coalesce(finished_at, created_at) DESC LIMIT 5`, [userId]);
-    return knownTurns(question, rows.map((r) => { const items: Missed[] = jsonOf(r.items); const found = r.status === 'found';
+    return aboutLearner(question, rows.map((r) => { const items: Missed[] = jsonOf(r.items); const found = r.status === 'found';
       return { subject: r.subject_code, mistakes: items.length, example: (items.find((i) => r.evidence.includes(i.questionId)) ?? items[0]!).stem, reason: found ? { en: r.en, bn: r.bn } : null, closed: r.closed.length, of: r.evidence.length, fixed: !!r.fixed_at }; }));
   }
 
-  return { add, close, work, start, known };
+  return { add, close, work, start, about };
 }
