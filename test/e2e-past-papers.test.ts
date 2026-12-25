@@ -71,6 +71,21 @@ test('a paper opens whole or by subject, in its order, with its reading text, an
   assert.deepEqual(await rows(`SELECT topic_sure FROM assessment.question_versions WHERE question_id = $1`, [uid(3)]), [{ topic_sure: false }], 'an unknown topic is only the first of its chapter');
 });
 
+test('a paper shows its printed sections and what is missing, and a section can be practised by itself', async () => {
+  const printed = (n: number) => paper([{ title: 'Verbal', printed: n, items: [uid(1)] }, { title: 'Quantitative', printed: 4, items: [uid(2), uid(3)] }], { note: 'The essay is not in our copy.' });
+  assert.deepEqual((await past()).map((e: any) => [e.sections, e.note]), [[[], null]], 'a paper without them keeps its subjects');
+  await load([...SET().slice(0, 4), printed(5)], `SELECT * FROM content.papers_load_apply('b1s', true, '1/3/0')`);
+  await assert.rejects(load([printed(0)], `SELECT * FROM content.papers_load_sections()`), /more questions than were printed/);
+  assert.deepEqual(await load([printed(5)], `SELECT * FROM content.papers_load_sections()`), { 'sections shown': 2, 'questions printed in them': 9 });
+  const [e] = await past(); assert.equal(e.note, 'The essay is not in our copy.');
+  assert.deepEqual(e.sections, [{ section: 1, title: 'Verbal', printed: 5, count: 1 }, { section: 2, title: 'Quantitative', printed: 4, count: 2 }]);
+  const start = (section?: number) => call('POST', '/api/v2/practice/sessions', { mode: 'paper', examId: 'pp-ewu-fall-2018', section });
+  const two = await start(2); assert.deepEqual([two.status, two.body.items.map((i: any) => i.stem)], [201, ['What do they make?', 'F = ?']]);
+  await call('PUT', `/api/v2/practice/sessions/${two.body.sessionId}/items/1`, { chosen: 2, ms: 500 });
+  assert.equal((await start(2)).body.sessionId, two.body.sessionId, 'picked up again'); assert.notEqual((await start(1)).body.sessionId, two.body.sessionId);
+  assert.equal((await start(3)).status, 404); assert.equal((await start()).body.items.length, 3);
+});
+
 test('a better version of the paper replaces it, keeps the questions that are the same, and hides exams that have none left', async () => {
   await assert.rejects(load(SET(), `SELECT * FROM content.papers_load_apply('b1', true)`), /already used/);
   await lite.exec(`UPDATE content.questions SET status = 'retired', approved_version = NULL WHERE id = '${uid(3)}'; UPDATE assessment.question_versions SET is_current = false WHERE question_id = '${uid(3)}'`);
