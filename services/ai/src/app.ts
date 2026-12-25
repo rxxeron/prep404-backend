@@ -10,7 +10,8 @@ import { examRunning } from '../../../packages/platform/src/exam-running.ts';
 import type { KV } from '../../../packages/platform/src/kv.ts';
 import { AiMetricsTracker, evaluateHandover, toPrometheusText, type HandoverDecision } from './telemetry.ts';
 import { diagnoseMistakePrerequisites, expandGraphQuery } from './graph.ts';
-import { Line, ModelError, SavedHints, introduction, tidyReply } from './harness.ts';
+import { Line, ModelError, introduction, tidyReply } from './harness.ts';
+import { HINT_REQUEST, dropHint, findHint, hintKey, isWhole, keepHint } from './hints.ts';
 import { asking, type Asked, type Progress } from './ask.ts';
 import { fleetInPostgres } from './adapters/fleet.ts';
 import { Jobs, within } from './jobs.ts';
@@ -53,7 +54,6 @@ export function replyLanguage(text: string): string {
   return 'Reply in the language of the learner\'s latest message: English for English; for Banglish (Bangla in English letters), reply in Banglish.';
 }
 /** The app's hint button asks in the background with this instruction. Those are not chats the learner started, so the list leaves them out. */
-const HINT_REQUEST = 'Give exactly 3 short, progressive Socratic hints';
 /** Shown instead of a hint that gave the answer away. */
 const NEARLY_TOLD = {
   bn: 'উত্তরটা প্রায় বলেই ফেলছিলাম। আগে প্রথম ধাপটা নিজে করে দেখো, তারপর কী পেলে বলো।',
@@ -71,7 +71,15 @@ const BEAT_MS = 10_000;                                     // Cloudflare drops 
 export function createAi(deps: { db: Db; bus: Bus; verify: Verifier; kv?: Pick<KV, 'hset' | 'hgetall'>; llm: Llm; modal?: { baseUrl: string; llm: Llm; warm?: () => Promise<unknown> }; timeoutMs?: number; retryAfterMs?: number; places?: number; translateWaitMs?: number; now?: () => Date }) {
   const { db } = deps; const now = deps.now ?? (() => new Date()); const app = buildApp('ai', deps.verify);
   const metrics = new AiMetricsTracker(500);
-  const savedHints = new SavedHints(() => now().getTime());
+  const server = deps.modal?.baseUrl ?? '';                 // another AI server writes its own hints: none are carried over from an older model
+  const beingMade = new Map<string, Promise<void>>();       // many learners open the same question at once: the first one's hint serves them all
+  /** Forgets the kept hint behind this reply, if there is one. */
+  async function forgetHint(messageId: number) {
+    const { rows: [m] } = await db.query<any>(`SELECT m.body, c.persona, (SELECT p.body FROM messages p WHERE p.conversation_id = m.conversation_id AND p.role = 'user' AND p.id < m.id ORDER BY p.id DESC LIMIT 1) AS request
+      FROM messages m JOIN conversations c ON c.id = m.conversation_id WHERE m.id = $1`, [messageId]);
+    const key = m?.request && hintKey(server, m.persona, m.request);
+    if (key) await dropHint(db, key, m.body);
+  }
   const day = () => new Date(now().getTime() + 6 * 3_600_000).toISOString().slice(0, 10);
 
   async function limitFor(userId: string) {
@@ -152,10 +160,16 @@ export function createAi(deps: { db: Db; bus: Bus; verify: Verifier; kv?: Pick<K
     // the model call runs outside any transaction; any failure after the reservation gives the request back
     const answer = async (onState?: (p: Progress) => void) => {
       const reqStarted = Date.now();
-      // the first message only: later ones depend on what was said before. Only the button: a typed message can hold something personal.
-      const hintKey = turnCount === 1 && body.startsWith(HINT_REQUEST) ? `${c.persona} ${body}` : null;
+      // the first message only: later ones depend on what was said before
+      const key = deps.modal && turnCount === 1 ? hintKey(server, c.persona, body) : null;
+      let made: (() => void) | undefined;
       try {
-        const saved = hintKey && savedHints.get(hintKey);
+        if (key) {
+          await beingMade.get(key);
+          // taken before anything is awaited, or two learners in the same instant would both ask the model
+          if (!beingMade.has(key)) beingMade.set(key, new Promise<void>((done) => { made = () => { beingMade.delete(key); done(); }; }));
+        }
+        const saved = key && await findHint(db, key, now());
         if (saved) {
           const { rows: [m] } = await db.query<any>(`INSERT INTO messages (conversation_id, role, body, model) VALUES ($1, 'assistant', $2, 'saved') RETURNING id`, [id, saved]);
           app.log.info({ event: 'ai.request', kind: 'hint', persona: c.persona, userId: me.userId, conversationId: id, outcome: 'ok', provider: 'saved', totalMs: Date.now() - reqStarted }, 'saved hint used');
@@ -191,9 +205,9 @@ export function createAi(deps: { db: Db; bus: Bus; verify: Verifier; kv?: Pick<K
         const text = out.leakDetected ? NEARLY_TOLD[/[\u0980-\u09FF]/.test(body) ? 'bn' : 'en'] : tidy.text || introduction(/[\u0980-\u09FF]/.test(body) ? 'তুমি কে' : 'who are you')!;
         const { rows: [m] } = await db.query<any>(`INSERT INTO messages (conversation_id, role, body, model, node_id, input_tokens, output_tokens, latency_ms)
           VALUES ($1, 'assistant', $2, $3, $4, $5, $6, $7) RETURNING id`, [id, text, out.model, out.provider === 'fleet' ? out.nodeId : null, out.inputTokens ?? null, out.outputTokens ?? null, out.latencyMs]);
-        // only a checked reply that has all three hints is worth giving to somebody else
-        if (hintKey && out.provider === 'modal' && out.verificationPassed === true && !out.leakDetected && /HINT\s*1[\s\S]*HINT\s*2[\s\S]*HINT\s*3/i.test(text)) {
-          savedHints.keep(hintKey, text);
+        // only a checked, whole reply is worth giving to somebody else
+        if (key && out.provider === 'modal' && out.verificationPassed === true && !out.leakDetected && isWhole(body, text)) {
+          await keepHint(db, key, text, out.model, now()).catch((err) => app.log.warn({ err }, 'hint not kept'));
         }
         await db.query(`UPDATE usage_daily SET tokens = tokens + $3 WHERE user_id = $1 AND day = $2`, [me.userId, d, (out.inputTokens ?? 0) + (out.outputTokens ?? 0)])
           .catch((err) => app.log.warn({ err }, 'token count not recorded'));
@@ -216,7 +230,7 @@ export function createAi(deps: { db: Db; bus: Bus; verify: Verifier; kv?: Pick<K
         await db.query(`UPDATE usage_daily SET requests = greatest(requests - 1, 0) WHERE user_id = $1 AND day = $2`, [me.userId, d])
           .catch((err) => app.log.error({ err }, 'quota refund failed'));
         throw e;
-      }
+      } finally { made?.(); }
     };
     return live ? sendLive(reply, answer) : answer();
   });
@@ -294,6 +308,7 @@ export function createAi(deps: { db: Db; bus: Bus; verify: Verifier; kv?: Pick<K
       WHERE m.id = $1 AND c.id = m.conversation_id AND c.user_id = $2 AND c.deleted_at IS NULL AND m.role = 'assistant' RETURNING m.id, m.feedback`,
       [id, me.userId, feedback]);
     if (!rows.length) throw notFound('reply');
+    if (feedback === 'down') await forgetHint(id);
     return { messageId: Number(rows[0].id), feedback: rows[0].feedback };
   });
 
@@ -304,6 +319,7 @@ export function createAi(deps: { db: Db; bus: Bus; verify: Verifier; kv?: Pick<K
       WHERE m.id = $1 AND c.user_id = $2 AND m.role = 'assistant'`, [id, me.userId]);
     if (!m) throw notFound('reply');                                              // was a silent "reported: true"
     const { rows } = await db.query(`INSERT INTO response_reports (message_id, user_id, reason) VALUES ($1, $2, $3) ON CONFLICT DO NOTHING RETURNING id`, [id, me.userId, reason]);
+    await forgetHint(id);
     return reply.status(rows.length ? 201 : 200).send({ reported: true });
   });
 
