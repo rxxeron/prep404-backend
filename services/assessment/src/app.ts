@@ -128,7 +128,7 @@ export function createAssessment(deps: { db: Db; kv: KV; bus: Bus; verify: Verif
           await q.query(`INSERT INTO exam_items VALUES ($1,$2,$3,$4,$5) ON CONFLICT DO NOTHING`, [p.examId, p.version, i.position, i.questionId, i.version]);
         }
         // warm the paper before anyone can start: versions never change, so this copy never goes stale
-        if (!p.dynamic && p.items.length) after.push(() => papers.put(p.examId, p.version, p.items as any));
+        if (!p.dynamic && p.items.length) after.push(() => papers.fixed(p.examId, p.version).then(() => {}));
         after.push(() => { papers.forgetExam(p.examId); papers.forgetPools(); });   // its questions are now reserved
         // a university's paper shows which topics its exam asks
         if (p.institutionCode && !p.dynamic) after.push(async () => { start.forgetPools(); await start.sendMaps({ institution: p.institutionCode }); });
