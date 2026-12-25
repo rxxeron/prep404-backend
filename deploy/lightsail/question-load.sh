@@ -4,6 +4,7 @@
 #   apply <batch> <keep-papers yes|no> <expected>   backs up the question tables first, then does the same and commits
 #   undo  <batch>                                   puts the bank back as it was
 #   english-trial, english-apply, english-undo       shows questions in English and keeps their own text (0062_english_questions.sql)
+#   fixes-trial, fixes-apply, fixes-undo              corrects English texts that are live already (0067_english_fixes.sql)
 #   explanations-trial, -apply, -undo                 the same for the explanations (0065_english_explanations.sql)
 #   path-trial, path-apply                          puts a practice path in place (0061_practice_paths.sql); here the batch is the path's name
 #   papers-trial, papers-apply, papers-undo         the same for whole past papers (0060_past_papers.sql); here the third word says whether
@@ -39,6 +40,7 @@ SQL
   cat <<SQL
 \\.
 $(if [[ "$mode" == explanations-* ]]; then echo "SELECT * FROM assessment.explanation_load_apply('$batch', $want);"
+  elif [[ "$mode" == fixes-* ]]; then echo "SELECT * FROM assessment.english_fix_apply('$batch', $want);"
   elif [[ "$mode" == english-* ]]; then echo "SELECT * FROM assessment.english_load_apply('$batch', $want);"
   elif [[ "$mode" == path-* ]]; then echo "SELECT * FROM assessment.path_load_apply('$batch', $want);"
   elif [[ "$mode" == papers-* ]]; then echo "SELECT * FROM content.papers_load_apply('$batch', $([[ "$keep" == yes ]] && echo false || echo true), $want);"
@@ -52,7 +54,7 @@ SQL
 }
 
 case "$mode" in
-  trial | apply | papers-trial | papers-apply | path-trial | path-apply | english-trial | english-apply | explanations-trial | explanations-apply)
+  trial | apply | papers-trial | papers-apply | path-trial | path-apply | english-trial | english-apply | explanations-trial | explanations-apply | fixes-trial | fixes-apply)
     set=$(mktemp)
     trap 'rm -f "$set"' EXIT
     cat > "$set"
@@ -67,12 +69,13 @@ case "$mode" in
       load "$set" COMMIT "'$expected'" | sql
       sql -c "ANALYZE content.questions, content.question_options, content.question_versions, assessment.question_versions, battle.question_versions" </dev/null
       # the plan counts the topics of past papers, and learns about new ones when the exam service starts
-      if [[ "$mode" == papers-apply || "$mode" == path-apply || "$mode" == english-apply || "$mode" == explanations-apply ]]; then dc_restart; fi
+      if [[ "$mode" == papers-apply || "$mode" == path-apply || "$mode" == english-apply || "$mode" == explanations-apply || "$mode" == fixes-apply ]]; then dc_restart; fi
       echo "applied batch $batch"
     else
       load "$set" ROLLBACK NULL | sql
       echo "trial run of batch $batch: everything rolled back, nothing changed"
     fi ;;
+  fixes-undo) sql -1 -c "SELECT * FROM assessment.english_fix_undo('$batch')" </dev/null; dc_restart ;;
   explanations-undo) sql -1 -c "SELECT * FROM assessment.explanation_load_undo('$batch')" </dev/null; dc_restart ;;
   english-undo) sql -1 -c "SELECT * FROM assessment.english_load_undo('$batch')" </dev/null; dc_restart ;;
   papers-undo) sql -1 -c "SELECT * FROM content.papers_load_undo('$batch')" </dev/null ;;

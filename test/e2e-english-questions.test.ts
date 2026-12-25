@@ -79,6 +79,18 @@ test('explanations are shown in English, and undo brings the original back', asy
   assert.equal(await why(), 'গতিশক্তি $v^2$ এর সমানুপাতিক।');
 });
 
+test('an English text is corrected, keeps its original, and the correction can be undone', async () => {
+  const better = { ...EN, options: ['twice', 'four times'] };
+  const fix = (want: string, lines: object[] = [line(1, better), line(2, better), line(1, { ...better, options: ['twice'] })]) => load(lines, `SELECT * FROM assessment.english_fix_apply('f1', '${want}')`);
+  await assert.rejects(fix('3/3'), /run a new trial/);
+  const r = await fix('3/1'); assert.deepEqual([r['corrected, physics'], r['left out']], [1, 2]);
+  assert.deepEqual(await start(), [[EN.stem, better.options]]);
+  assert.equal((await lite.query<any>(`SELECT options FROM battle.question_versions`)).rows[0].options[1].body, 'four times');
+  const { rows: [o] } = await lite.query<any>(`SELECT stem, options FROM ai.original_texts WHERE key = $1`, [textKey(better)]); assert.deepEqual([o.stem, o.options], [BN.stem, BN.options]);
+  await assert.rejects(fix('3/1'), /already used/);
+  await load([], `SELECT * FROM assessment.english_fix_undo('f1')`); assert.deepEqual(await start(), [[EN.stem, EN.options]]);
+});
+
 test('undo brings every question back in its own language', async () => {
   const r = await load([], `SELECT * FROM assessment.english_load_undo('e1')`);
   assert.equal(r['back in their own language'], 1);
