@@ -3,8 +3,9 @@
 // open says so (`confirmed: false`), so the app never shows a guess as a fact.
 import { z } from 'zod';
 import type { FastifyInstance } from 'fastify';
-import type { Db } from '../../../packages/platform/src/db.ts';
-import { audit } from '../../../packages/platform/src/events.ts';
+import type { Db, Queryable } from '../../../packages/platform/src/db.ts';
+import { audit, emit } from '../../../packages/platform/src/events.ts';
+import { ExamRuleSaved, Topics } from '../../../packages/platform/src/contracts.ts';
 import { requirePermission, notFound, AppError } from '../../../packages/platform/src/http.ts';
 
 const Section = z.object({
@@ -51,8 +52,17 @@ function view(r: any) {
 }
 const COLUMNS = `code, institution_code, name, programs, minutes, negative_mark, calculator, viva, note, sections, open_points, source, source_url, checked_on::text checked_day, paper_language, revision`;
 
-export function examRules(app: FastifyInstance, deps: { db: Db }) {
-  const { db } = deps;
+export function examRules(app: FastifyInstance, deps: { db: Db; uuid: (key: string) => string }) {
+  const { db, uuid } = deps;
+
+  /** Sends the test to assessment, which makes mocks of it. Topic codes become ids here, because only content knows them. */
+  async function publish(q: Queryable, code: string, revision: number, r: any | null) {
+    const sections = r ? jsonOf<SectionRow[]>(r.sections) : [];
+    const { rows: topics } = await q.query<any>(`SELECT t.id, t.code, s.code subject FROM topics t JOIN chapters c ON c.id = t.chapter_id JOIN subjects s ON s.id = c.subject_id WHERE t.code = ANY($1::text[]) ORDER BY t.id`, [sections.flatMap((s) => s.topics ?? [])]);
+    await emit(q, Topics.examRuleSaved, uuid(`exam_rule:${code}`), ExamRuleSaved.parse({ code, revision, rule: r && { name: r.name, institutionCode: r.institution_code, minutes: r.minutes,
+      negativeMark: r.negative_mark === null ? null : Number(r.negative_mark), paperLanguage: r.paper_language,
+      sections: sections.map((s) => ({ ...s, topicIds: topics.filter((t) => s.topics?.includes(t.code) && s.subjects.includes(t.subject)).map((t) => t.id) })) } }));
+  }
 
   /** Public. All tests, or with `programs` (AUST_cse,EWU_bba) only the ones for those, in the order they were picked; programs that share a
    *  test give it once. `unknown`: programs nobody has written the test down for yet. */
@@ -78,6 +88,7 @@ export function examRules(app: FastifyInstance, deps: { db: Db }) {
     const me = requirePermission(req, 'blueprints', 'content_lead', 'admin'); const { code } = req.params as { code: string };
     return db.tx(async (q) => {
       const { rows: [gone] } = await q.query<any>(`DELETE FROM exam_rules WHERE code = $1 RETURNING ${COLUMNS}`, [code]); if (!gone) throw notFound('admission test');
+      await publish(q, code, Math.max(Date.now(), Number(gone.revision) + 1), null);
       await audit(q, 'content', me.userId, 'exam_rule.delete', 'exam_rule', code, { before: view(gone) });
       return { deleted: true };
     });
@@ -105,6 +116,7 @@ export function examRules(app: FastifyInstance, deps: { db: Db }) {
           minutes = EXCLUDED.minutes, negative_mark = EXCLUDED.negative_mark, calculator = EXCLUDED.calculator, viva = EXCLUDED.viva, note = EXCLUDED.note, sections = EXCLUDED.sections,
           open_points = EXCLUDED.open_points, source = EXCLUDED.source, source_url = EXCLUDED.source_url, checked_on = EXCLUDED.checked_on, updated_by = EXCLUDED.updated_by, paper_language = EXCLUDED.paper_language, revision = greatest(EXCLUDED.revision, exam_rules.revision + 1), updated_at = now() RETURNING ${COLUMNS}`,
         [code, b.institutionCode, b.name, b.programs, b.minutes ?? null, b.negativeMark ?? null, b.calculator ?? null, b.viva ?? null, b.note ?? null, JSON.stringify(b.sections), b.openPoints, b.source, b.sourceUrl ?? null, b.checkedOn, me.userId, b.paperLanguage, Date.now()]);
+      await publish(q, code, Number(r.revision), r);
       await audit(q, 'content', me.userId, 'exam_rule.upsert', 'exam_rule', code, { before: before ? view(before) : null, after: view(r) });
       return view(r);
     });
