@@ -13,7 +13,7 @@ export const OFF_KEY = 'features:off';
 const ID = '[^/]+';
 /** `battles` and `registration` are not one address each: battle checks its messages, identity the first profile. */
 const RULES: ReadonlyArray<[Feature, 'GET' | 'POST', string]> = [
-  ['exams', 'POST', `exams/${ID}/attempts`],
+  ['exams', 'POST', `exams/${ID}/attempts`], ['exams', 'POST', 'mocks'],
   ['questionBank', 'POST', 'practice/sessions'], ['questionBank', 'GET', 'questions'],
   ['aiBhaiya', 'POST', 'ai/conversations'], ['aiBhaiya', 'POST', `ai/conversations/${ID}/messages`], ['aiBhaiya', 'POST', 'ai/personalized-exam'], ['aiBhaiya', 'POST', 'ai/translations'],
   ['leaderboard', 'GET', 'leaderboard/overall'], ['leaderboard', 'GET', `exams/${ID}/leaderboard`], ['leaderboard', 'GET', 'me/league'],

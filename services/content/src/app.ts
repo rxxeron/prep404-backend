@@ -93,7 +93,7 @@ async function emitApproved(t: Queryable, id: string) {
 export function createContent(deps: { db: Db; verify: Verifier; now?: () => Date }) {
   const { db } = deps; const app = buildApp('content', deps.verify);
   catalog(app, { db }); contentAdmin(app, { db });
-  examRules(app, { db });
+  examRules(app, { db, uuid: keyUuid });
 
   app.post('/api/v2/management/questions', async (req, reply) => {
     const me = requirePermission(req, 'questions', 'content_lead', 'question_setter'); const q = QuestionIn.parse(req.body);
