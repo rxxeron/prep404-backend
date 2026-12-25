@@ -77,7 +77,10 @@ export interface Known { subject: string; mistakes: number; example: string; rea
 /** Does the learner ask about themselves: what they get wrong, how they are doing, what to study? In English, Banglish or Bangla. A weak acid,
  *  the mistake in one sum and a book to read are other questions. */
 const ABOUT_ME = new RegExp([
-  '\\bmy (?:\\w+ )?(?:weak(?:ness(?:es)?|est)?\\b|mistakes\\b|progress\\b)', '\\b(?:am i|i am|i\'m) (?:\\w+ )?weak\\b', '\\b(?:what|which)\\b[^.?!\\n]{0,20}\\b(?:topics?|subjects?|chapters?|mistakes)\\b[^.?!\\n]{0,15}\\b(?:do i|i|am i)\\b[^.?!\\n]{0,15}\\b(?:wrong|mak(?:e|ing)|weak)\\b',
+  '\\bmy (?:\\w+ ){0,2}(?:weak(?:ness(?:es)?|est)?\\b|mistakes\\b|progress\\b)', '\\b(?:am i|i am|i\'m) (?:\\w+ )?weak\\b', '\\b(?:what|which)\\b[^.?!\\n]{0,20}\\b(?:topics?|subjects?|chapters?|mistakes)\\b[^.?!\\n]{0,15}\\b(?:do i|i|am i)\\b[^.?!\\n]{0,15}\\b(?:wrong|mak(?:e|ing)|weak)\\b',
+  '\\b(?:what|which|where|why)\\b[^.?!\\n]{0,30}\\bi\\b[^.?!\\n]{0,12}\\b(?:keep|always|often|usually|mostly)\\b(?![^.?!\\n]{0,25}\\b(?:this|that|it)\\b)[^.?!\\n]{0,25}\\b(?:wrong|mistakes?|errors?)\\b',
+  '\\bwhat (?:am i|do i) (?:get|getting|doing|do) wrong\\b(?! (?:here|in|with|on))', '\\bwhere (?:do|am) i (?:go|going|get|getting|mak(?:e|ing))\\b[^.?!\\n]{0,15}\\b(?:wrong|mistakes)\\b(?! (?:here|in))',
+  '\\b(?:ami|amar)\\b[^.?!\\n]{0,25}\\b(?:kothay|ki|keno|bar ?bar)\\b[^.?!\\n]{0,15}\\b(?:vul|bhul) (?:kori|korchi|hoy|hocche|hochche|hosse)\\b', '(?:আমি|আমার)[^।?!\\n]{0,20}(?:কোথায়|কী|কি|কেন|বারবার|বার বার)[^।?!\\n]{0,15}ভুল (?:করি|করছি|হয়|হচ্ছে)',
   '\\bhow am i doing\\b', '\\bwhat (?:should|do|can) i (?:study|practi[cs]e|revise)\\b', '\\b(?:what do you )?know about me\\b',
   '\\bama(?:r|ke)\\b[^.?!\\n]{0,25}\\b(?:kon|beshi|topic|subject)\\b[^.?!\\n]{0,25}\\b(?:vul|bhul|durbol)', '\\bamar durbol', '\\bami\\b[^.?!\\n]{0,20}\\bdurbol\\b', '\\b(?:ajke|akhon|ekhon|age) ki por(?:bo|a uchit)\\b',
   'আমার[^।?!\\n]{0,25}(?:কোথায়|কোন|বেশি|টপিক|বিষয়)[^।?!\\n]{0,25}(?:ভুল|দুর্বল)', 'আমার (?:দুর্বল|অগ্রগতি)', 'আমি[^।?!\\n]{0,20}দুর্বল', '(?:আজ|আজকে|এখন|আগে) (?:কী|কি) পড়(?:ব|বো|া উচিত)',
