@@ -69,7 +69,7 @@ const HISTORY = 12;                                         // turns sent to the
 const STREAM_LIMIT_MS = 150_000;                            // waking takes about a minute, writing up to 40 s more
 const BEAT_MS = 10_000;                                     // Cloudflare drops a connection that is silent for 100 s
 
-export function createAi(deps: { db: Db; bus: Bus; verify: Verifier; kv?: Pick<KV, 'hset' | 'hgetall'>; llm: Llm; modal?: { baseUrl: string; llm: Llm; warm?: () => Promise<unknown> }; timeoutMs?: number; retryAfterMs?: number; places?: number; translateWaitMs?: number; now?: () => Date }) {
+export function createAi(deps: { db: Db; bus: Bus; verify: Verifier; kv?: Pick<KV, 'hset' | 'hgetall'>; llm: Llm; modal?: { baseUrl: string; llm: Llm; warm?: () => Promise<unknown> }; /** the bigger model, for finding causes in mistakes; without it the tutor's model does it */ thinker?: { baseUrl: string; llm: Llm }; timeoutMs?: number; retryAfterMs?: number; places?: number; translateWaitMs?: number; now?: () => Date }) {
   const { db } = deps; const now = deps.now ?? (() => new Date()); const app = buildApp('ai', deps.verify);
   const metrics = new AiMetricsTracker(500);
   const server = deps.modal?.baseUrl ?? '';                 // another AI server writes its own hints: none are carried over from an older model
@@ -945,7 +945,10 @@ export function createAi(deps: { db: Db; bus: Bus; verify: Verifier; kv?: Pick<K
     return reply.status(202).header('retry-after', String(TRANSLATE.askAgain / 1000)).send({ status: 'working', retryAfterMs: TRANSLATE.askAgain });
   });
 
-  const mistakes = mistakeChecks(app, { db, model, now });
+  // its own line: a check that takes its time never makes a learner who chats wait
+  const thinker = deps.thinker && asking({ main: { id: 'modal-thinker', provider: 'modal', ask: (turns, signal, ctx) => deps.thinker!.llm({ id: 'modal-thinker', baseUrl: deps.thinker!.baseUrl }, turns, signal, ctx) },
+    spare: { list: async () => [], answered: async () => {} }, journal: app.log, now, limitMs: deps.timeoutMs, retryAfterMs: deps.retryAfterMs, places: 1 });
+  const mistakes = mistakeChecks(app, { db, model: thinker ?? model, now });
 
   async function onEvent(e: EventEnvelope) {
     await consumeOnce(db, e, async (env, q) => {

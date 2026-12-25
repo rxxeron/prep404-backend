@@ -132,8 +132,12 @@ services:
       SUPABASE_JWT_SECRET: ${SUPABASE_JWT_SECRET:-}
       DATABASE_URL: postgres://svc_ai:${SVC_PASSWORD}@postgres:5432/prep404
       AI_MODEL: ${AI_MODEL:-prep404-auto}
-      MODAL_API_URL: ${MODAL_API_URL:-}
+      # Ask Bhaiya, hints and translations: Gemma 4 26B since 26 Dec 2026. MODAL_TUTOR_URL in .env chooses another server; the older engine is
+      # the address in MODAL_API_URL
+      MODAL_API_URL: ${MODAL_TUTOR_URL-https://rhrakibulhasan279--prep404-ai-26b-tutor26b-web-app.modal.run}
       MODAL_API_TOKEN: ${MODAL_API_TOKEN:-}
+      # Gemma 4 26B, for finding causes in mistakes. The tutor stays on MODAL_API_URL. Set it empty in .env and the tutor's model does both
+      MODAL_THINKER_URL: ${MODAL_THINKER_URL-https://rhrakibulhasan279--prep404-ai-26b-tutor26b-web-app.modal.run}
   billing:
     <<: *limits
     ports: !reset []
