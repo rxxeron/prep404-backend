@@ -70,9 +70,11 @@ export function mocks(app: FastifyInstance, deps: { db: Db; now: () => Date; tex
   const { db, now, texts } = deps;
 
   // ---------- drawing the paper ----------
-  type Row = { question_id: string; version: number; topic_id: number; passage_id: string | null; family: string; plain: boolean };
+  type Row = { question_id: string; version: number; topic_id: number; passage_id: string | null; family: string; trust: number };
+  /** Misread from a book: the next question stuck on ("… | 02. …"), or a formula full of signs that were never there. */
+  const READABLE = `b.stem !~ '\\|\\s*[0O০]?[0-9০-৯]{1,3}\\s*[.)।]' AND b.stem !~ '∀|\\\\forall'`;
   const ENGLISH = `(b.stem || b.options::text) !~ '[ঀ-৿]'`;
-  const FROM = `FROM question_versions b LEFT JOIN question_families f ON f.question_id = b.question_id WHERE b.is_current AND b.topic_sure AND ${NOT_RESERVED} AND ${NOT_HELD}`;
+  const FROM = `FROM question_versions b LEFT JOIN question_families f ON f.question_id = b.question_id WHERE b.is_current AND b.topic_sure AND ${READABLE} AND ${NOT_RESERVED} AND ${NOT_HELD}`;
 
   /** How often each topic of a subject comes up: as in the university's past papers, and every topic once more than it did. */
   async function topicsOf(q: Queryable, institution: string, subject: string, only: number[]) {
@@ -91,14 +93,14 @@ export function mocks(app: FastifyInstance, deps: { db: Db; now: () => Date; tex
     const seen = await seenFamilies(q, userId); const used = new Set<string>(); const paper: Row[] = []; const when = (r: Row) => seen.get(r.family)?.last.getTime() ?? 0;
     const take = (rows: Row[], n: number) => {
       const out: Row[] = [];
-      for (const r of [...rows].sort((a, b) => when(a) - when(b) || Number(a.plain) - Number(b.plain))) { if (out.length === n) break; if (!used.has(r.family)) { used.add(r.family); out.push(r); } }
+      for (const r of [...rows].sort((a, b) => when(a) - when(b) || b.trust - a.trust)) { if (out.length === n) break; if (!used.has(r.family)) { used.add(r.family); out.push(r); } }
       return out;
     };
     const english = rule.paperLanguage === 'en';
     for (const s of plan.sections) for (const part of s.parts) {
       const mine: Row[] = [];
       if (s.reading) {                                                  // whole texts first, each with its questions together
-        const { rows } = await q.query<Row>(`SELECT b.question_id, b.version, b.topic_id, b.passage_id, coalesce(f.family_id, b.question_id) family, b.trust = 0 plain ${FROM} AND b.subject_code = $2 AND b.passage_id IN (
+        const { rows } = await q.query<Row>(`SELECT b.question_id, b.version, b.topic_id, b.passage_id, coalesce(f.family_id, b.question_id) family, b.trust ${FROM} AND b.subject_code = $2 AND b.passage_id IN (
             SELECT p.id FROM passages p WHERE EXISTS (SELECT 1 FROM question_versions x WHERE x.passage_id = p.id AND x.is_current AND x.subject_code = $2) ORDER BY random() LIMIT 40)
           AND ($3 = false OR ${ENGLISH}) ORDER BY b.question_id`, [t, part.subject, english]);
         const texts = new Map<string, Row[]>(); for (const r of rows) texts.set(r.passage_id!, [...(texts.get(r.passage_id!) ?? []), r]);
@@ -109,7 +111,7 @@ export function mocks(app: FastifyInstance, deps: { db: Db; now: () => Date; tex
       // questions of the topics luck chose; then of any topic of the section, when those have too few
       for (const only of [share(topics, part.count - mine.length), null]) {
         const missing = part.count - mine.length; if (!missing || !topics.length) break; const ids = only ? [...only.keys()] : topics.map((x) => x.topicId);
-        const { rows } = await q.query<Row>(`SELECT * FROM (SELECT b.question_id, b.version, b.topic_id, b.passage_id, coalesce(f.family_id, b.question_id) family, b.trust = 0 plain, row_number() OVER (PARTITION BY b.topic_id ORDER BY random()) k
+        const { rows } = await q.query<Row>(`SELECT * FROM (SELECT b.question_id, b.version, b.topic_id, b.passage_id, coalesce(f.family_id, b.question_id) family, b.trust, row_number() OVER (PARTITION BY b.topic_id ORDER BY b.trust DESC, random()) k
           ${FROM} AND b.topic_id = ANY($2::int[]) AND b.passage_id IS NULL AND ($3 = false OR ${ENGLISH})) x WHERE k <= $4`, [t, ids, english, TRIES]);
         if (only) for (const [topic, n] of only) mine.push(...take(rows.filter((r) => r.topic_id === topic), n)); else mine.push(...take(rows, missing));
       }
