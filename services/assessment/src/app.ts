@@ -5,7 +5,7 @@ import type { Db, Queryable } from '../../../packages/platform/src/db.ts';
 import type { KV } from '../../../packages/platform/src/kv.ts';
 import { emit, audit, consumeOnce, type Bus, type EventEnvelope } from '../../../packages/platform/src/events.ts';
 import { buildApp, user, requirePermission, notFound, conflict, AppError, type Verifier } from '../../../packages/platform/src/http.ts';
-import { ExamPublished, ExamCancelled, AttemptGraded, UserRegistered, ProfileChanged, UserDeleted, QuestionsShown, Topics } from '../../../packages/platform/src/contracts.ts';
+import { ExamPublished, ExamCancelled, AttemptGraded, UserRegistered, ProfileChanged, UserDeleted, QuestionsShown, MistakesGrouped, MistakesWritten, Topics } from '../../../packages/platform/src/contracts.ts';
 import { publicName } from '../../../packages/platform/src/names.ts';
 import { examHandedIn, examStarted } from '../../../packages/platform/src/exam-running.ts';
 import { grade, type PaperKey } from './grading.ts';
@@ -16,6 +16,7 @@ import { startTest } from './start-test.ts';
 import { questionPools } from './pools.ts';
 import { markFresh } from './seen.ts';
 import { milestoneChecks } from './checks.ts';
+import { mocks } from './mocks.ts';
 import { passageTexts } from './passages.ts';
 import { settingsStore, CONFIG_TOPIC } from '../../../packages/platform/src/settings.ts';
 
@@ -44,6 +45,7 @@ export function createAssessment(deps: { db: Db; kv: KV; bus: Bus; verify: Verif
   const start = startTest(app, { db, now, cfg });
   const bank = questionPools(app, { db, cfg });
   const checks = milestoneChecks(app, { db, now, cfg });
+  const mock = mocks(app, { db, now, texts });
   omr(app, { db, now });          // examId@version → answer key
 
   /** The attempt's frozen paper with keys: attempt_papers rows → exact question versions. Fixed papers are shared, so
@@ -98,6 +100,16 @@ export function createAssessment(deps: { db: Db; kv: KV; bus: Bus; verify: Verif
     // caches are dropped only after the transaction commits, so a refill can never read the state from before it
     const after: (() => void | Promise<void>)[] = [];
     await consumeOnce(db, e, async (env, q) => {
+      if (env.topic === Topics.mistakesGrouped) {
+        // the AI service has no questions of its own; one that belongs to a text can't be understood without it
+        const p = MistakesGrouped.parse(env.payload);
+        const { rows } = await q.query<any>(`SELECT v.question_id, v.version, v.stem, v.options, v.correct_option, v.subject_code, x.chosen FROM unnest($1::uuid[], $2::int[], $3::int[]) WITH ORDINALITY x(id, version, chosen, n)
+          JOIN question_versions v ON v.question_id = x.id AND v.version = x.version WHERE v.passage_id IS NULL AND x.chosen <> v.correct_option ORDER BY x.n`, [p.items.map((i) => i.questionId), p.items.map((i) => i.version), p.items.map((i) => i.chosen)]);
+        if (!rows.length) return;
+        const optionsOf = (o: any) => [...(typeof o === 'string' ? JSON.parse(o) : o)].sort((a, b) => a.pos - b.pos).map((x) => x.body);
+        return emit(q, Topics.mistakesWritten, p.userId, MistakesWritten.parse({ userId: p.userId, topicId: p.topicId, subjectCode: rows[0].subject_code, at: p.at,
+          items: rows.map((r) => ({ questionId: r.question_id, version: r.version, stem: r.stem, options: optionsOf(r.options), correct: r.correct_option, chosen: r.chosen })) }));
+      }
       if (env.topic === Topics.examPublished) {
         const p = ExamPublished.parse(env.payload);
         const { rows: [cancelled] } = await q.query(`SELECT 1 FROM exam_cancellations WHERE exam_id = $1 AND version >= $2`, [p.examId, p.version]);
@@ -128,12 +140,14 @@ export function createAssessment(deps: { db: Db; kv: KV; bus: Bus; verify: Verif
           await q.query(`INSERT INTO exam_items VALUES ($1,$2,$3,$4,$5) ON CONFLICT DO NOTHING`, [p.examId, p.version, i.position, i.questionId, i.version]);
         }
         // warm the paper before anyone can start: versions never change, so this copy never goes stale
-        if (!p.dynamic && p.items.length) after.push(() => papers.put(p.examId, p.version, p.items as any));
+        if (!p.dynamic && p.items.length) after.push(() => papers.fixed(p.examId, p.version).then(() => {}));
         after.push(() => { papers.forgetExam(p.examId); papers.forgetPools(); });   // its questions are now reserved
         // a university's paper shows which topics its exam asks
         if (p.institutionCode && !p.dynamic) after.push(async () => { start.forgetPools(); await start.sendMaps({ institution: p.institutionCode }); });
       } else if (env.topic === Topics.blueprintPublished) {
         await start.onBlueprint(q, env.payload); after.push(async () => { start.forgetPools(); await start.sendMaps({ code: (env.payload as any).code }); });
+      } else if (env.topic === Topics.examRuleSaved) {
+        await mock.onRule(q, env.payload);
       } else if (env.topic === Topics.questionsShown) {
         const p = QuestionsShown.parse(env.payload);
         await q.query(`INSERT INTO shown_elsewhere (user_id, question_id, place, at) SELECT u, x, $3, $4 FROM unnest($1::uuid[]) u CROSS JOIN unnest($2::uuid[]) x
@@ -156,7 +170,7 @@ export function createAssessment(deps: { db: Db; kv: KV; bus: Bus; verify: Verif
         const { userId } = UserDeleted.parse(env.payload);
         for (const t of ['learner_names', 'practice_sessions', 'hint_reveals', 'omr_attempts', 'omr_packs', 'shown_elsewhere']) await q.query(`DELETE FROM ${t} WHERE user_id = $1`, [userId]);
         await start.forget(q, userId);
-        await checks.forget(q, userId);
+        await checks.forget(q, userId);                                    // mocks go with their practice sessions
       } else if (env.topic === Topics.questionApproved || env.topic === Topics.questionWithdrawn) {
         await practiceMod.onBankEvent(q, env); after.push(() => papers.forgetPools());
       } else if (env.topic === Topics.examCancelled) {
@@ -172,7 +186,7 @@ export function createAssessment(deps: { db: Db; kv: KV; bus: Bus; verify: Verif
     for (const f of after) await f();
   }
   bus.subscribe('assessment', [Topics.examPublished, Topics.examCancelled, Topics.questionApproved, Topics.questionWithdrawn,
-    Topics.userRegistered, Topics.profileChanged, Topics.userDeleted, Topics.blueprintPublished, Topics.questionsShown, Topics.passageSaved, Topics.milestoneMapApproved, Topics.milestoneState, CONFIG_TOPIC], onEvent);
+    Topics.userRegistered, Topics.profileChanged, Topics.userDeleted, Topics.blueprintPublished, Topics.examRuleSaved, Topics.questionsShown, Topics.passageSaved, Topics.milestoneMapApproved, Topics.milestoneState, Topics.mistakesGrouped, CONFIG_TOPIC], onEvent);
 
   // ---------- grading (worker + sync fallback share this) ----------
   async function gradeAttempt(attemptId: string, fallback?: { answers: number[]; answerMs: number[]; idem?: string; hash?: Buffer }) {
@@ -274,16 +288,25 @@ export function createAssessment(deps: { db: Db; kv: KV; bus: Bus; verify: Verif
     });
     if (f.view === 'past') {
       const me = req.principal?.userId ?? null;
-      const { rows } = await db.query(`SELECT ${cols}, 'closed' state, mine.id my_attempt_id, mine.status my_status, mine.score my_score
+      // sections: as printed on a past paper, with how many questions were printed and how many we have; empty for other exams
+      // subjects: what of the paper can be practised now, so one subject of it can be picked
+      const { rows } = await db.query(`SELECT ${cols}, 'closed' state, mine.id my_attempt_id, mine.status my_status, mine.score my_score, sub.subjects, p.paper->>'note' note, sec.sections
         FROM exam_projection p
+        LEFT JOIN LATERAL (SELECT jsonb_agg(jsonb_build_object('subjectCode', x.subject_code, 'count', x.n) ORDER BY x.first) subjects FROM (
+            SELECT v.subject_code, count(*)::int n, min(i.position) first FROM exam_items i JOIN question_versions v ON v.question_id = i.question_id AND v.is_current
+            WHERE i.exam_id = p.exam_id AND i.exam_version = p.version GROUP BY v.subject_code) x) sub ON p.category_slug <> 'daily_live'
+        LEFT JOIN LATERAL (SELECT jsonb_agg(jsonb_build_object('section', s.i, 'title', s.v->>'title', 'printed', (s.v->>'printed')::int, 'count', (
+              SELECT count(*)::int FROM exam_items i JOIN question_versions v ON v.question_id = i.question_id AND v.is_current
+              WHERE i.exam_id = p.exam_id AND i.exam_version = p.version AND i.position BETWEEN (s.v->>'from')::int AND (s.v->>'to')::int)) ORDER BY s.i) sections
+            FROM jsonb_array_elements(p.paper->'sections') WITH ORDINALITY s(v, i)) sec ON p.paper IS NOT NULL
         LEFT JOIN LATERAL (SELECT a.id, a.status, a.score FROM attempts a WHERE $4::uuid IS NOT NULL AND a.user_id = $4 AND a.exam_id = p.exam_id
                            ORDER BY a.is_ranked DESC, a.started_at DESC LIMIT 1) mine ON true
         WHERE p.status <> 'cancelled' AND p.closes_at <= $1 AND (p.closes_at > $2 OR p.category_slug <> 'daily_live')
           AND ($3::text IS NULL OR p.institution_code = $3)
           AND ($5::text IS NULL OR p.category_slug = $5)
         ORDER BY p.closes_at DESC LIMIT 200`, [t, new Date(t.getTime() - f.days * DAY), inst, me, cat]);
-      return { success: true, view: f.view, exams: rows.map(({ my_attempt_id, my_status, my_score, ...e }: any) =>
-        ({ ...mapExam(e), mine: my_attempt_id ? { attemptId: my_attempt_id, status: my_status, score: my_score === null ? null : Number(my_score) } : null })) };
+      return { success: true, view: f.view, exams: rows.map(({ my_attempt_id, my_status, my_score, subjects, sections, note, ...e }: any) =>
+        ({ ...mapExam(e), note: note ?? null, sections: typeof sections === 'string' ? JSON.parse(sections) : sections ?? [], subjects: typeof subjects === 'string' ? JSON.parse(subjects) : subjects ?? [], mine: my_attempt_id ? { attemptId: my_attempt_id, status: my_status, score: my_score === null ? null : Number(my_score) } : null })) };
     }
     const [from, to] = f.view === 'today' ? [dayStart, new Date(dayStart.getTime() + DAY)] : [t, new Date(t.getTime() + f.upcomingHours * 3_600_000)];
     const { rows } = await db.query(`SELECT ${cols}, CASE WHEN p.opens_at <= $1 THEN 'live' ELSE 'upcoming' END state

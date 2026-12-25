@@ -11,7 +11,7 @@ import { pgliteDb, type Db } from '../packages/platform/src/db.ts';
 import { memoryBus } from '../packages/platform/src/events.ts';
 import { toPrincipal, type Verifier } from '../packages/platform/src/http.ts';
 import { createAi, type Llm } from '../services/ai/src/app.ts';
-import { Line, ModelError, SavedHints, canRetry, introduction, reasonOf, tidyReply } from '../services/ai/src/harness.ts';
+import { Line, ModelError, canRetry, introduction, reasonOf, tidyReply } from '../services/ai/src/harness.ts';
 
 test('whoever asks who they are talking to hears it is an AI, in their own language', () => {
   for (const q of ['Who are you', 'who r u?', 'what is your name', 'Are you a real person?', 'are you from BUET?', 'which university do you study at']) assert.match(introduction(q) ?? q, /AI study helper.*not a person/);
@@ -66,7 +66,7 @@ const learner = async () => { const id = randomUUID(); const tok = await new Sig
     return { status: r.statusCode, type: String(r.headers['content-type']), body: r.body, events: r.body.split('\n\n').filter((l) => l.startsWith('data: ')).map((l) => JSON.parse(l.slice(6))) }; };
   const stored = async () => (await lite.query<any>(`SELECT role, body FROM ai.messages WHERE conversation_id = $1 ORDER BY id`, [conversation])).rows;
   const used = async () => (await lite.query<any>(`SELECT requests FROM ai.usage_daily WHERE user_id = $1`, [id])).rows[0]?.requests ?? 0;
-  return { ask, stored, used, conversation, id }; };
+  return { ask, stored, used, conversation, id, tok }; };
 const live = 'application/json, text/event-stream';                       // what the app sends
 
 before(async () => {
@@ -138,10 +138,51 @@ test('with the model busy, the next learner waits in line, sees their place, and
   assert.deepEqual((await second).events.map((e) => (e.ahead ? `${e.state} ${e.ahead}` : e.state ?? e.token ?? e.type)), ['waiting 1', 'thinking', 're: second', 'done']);
 });
 
-test('saved hints: a day at most, and only so many', () => {
-  let t = 0; const s = new SavedHints(() => t, 2, 1_000);
-  s.keep('a', '1'); s.keep('b', '2'); assert.equal(s.get('a'), '1');
-  s.keep('c', '3');
-  assert.equal(s.get('b'), undefined, 'the one used longest ago makes room'); assert.equal(s.get('a'), '1');
-  t = 1_000; assert.equal(s.get('a'), undefined); assert.equal(s.get('c'), undefined);
+const Q = 'A car starts from rest at 3 m/s². Speed after 7 s?\nA) 10 m/s\nB) 21 m/s\nC) 24 m/s\nD) 63 m/s';
+const HELP = `Help me understand this question.\n${Q}`, BUTTON = `Give exactly 3 short, progressive Socratic hints for this HSC/admission question.\nQuestion:\n${Q}`;
+const good = (text: string) => async () => ({ text, model: 'gemma', verificationPassed: true });
+
+test('the same question is answered from the kept hint, for another learner, without the model', async () => {
+  const [a, b, c] = [await learner(), await learner(), await learner()]; calls = 0; model = good('Which equation joins speed, acceleration and time?');
+  assert.equal(JSON.parse((await a.ask(`${HELP}\nI chose D.`)).body).reply, 'Which equation joins speed, acceleration and time?');
+  model = good('You used the wrong unit somewhere, did you?');
+  assert.equal(JSON.parse((await b.ask(`${HELP}\nI chose D.`)).body).reply, 'Which equation joins speed, acceleration and time?'); assert.equal(calls, 1);
+  assert.match(JSON.parse((await c.ask(`${HELP}\nI chose A.`)).body).reply, /wrong unit/, 'another choice is another mistake'); assert.equal(calls, 2);
+  const { rows } = await lite.query<any>(`SELECT key, body, uses FROM ai.saved_hints ORDER BY uses DESC`); assert.deepEqual([rows.length, rows[0].uses], [2, 1]);
+  assert.ok(rows.every((r: any) => /^[0-9a-f]{64}$/.test(r.key)), 'neither the learner nor the question is written down');
+});
+
+test('many learners at the same moment cost one answer', async () => {
+  const all = await Promise.all(Array.from({ length: 5 }, learner)); calls = 0;
+  model = async () => { await new Promise((r) => setTimeout(r, 40)); return { text: 'HINT 1: a\nHINT 2: b\nHINT 3: c', model: 'm', verificationPassed: true }; };
+  const got = await Promise.all(all.map((l) => l.ask(BUTTON)));
+  assert.deepEqual([calls, new Set(got.map((r) => JSON.parse(r.body).reply)).size, got.every((r) => r.status === 200)], [1, 1, true]);
+});
+
+test('a failed, leaking, unchecked or cut hint is not kept, and nobody waits for ever', async () => {
+  const q = (n: number) => `${BUTTON} (${n})`; const hints = 'HINT 1: a\nHINT 2: b\nHINT 3: c'; calls = 0; let n = 0;
+  for (const bad of [{ verificationPassed: false }, { verificationPassed: undefined }, { verificationPassed: true, leakDetected: true }, { verificationPassed: true, text: 'HINT 1: only one' }]) {
+    n++; model = async () => ({ text: hints, model: 'm', ...bad }); await (await learner()).ask(q(n)); await (await learner()).ask(q(n)); assert.equal(calls, 2 * n);
+  }
+  model = async () => { throw new ModelError('http_402', 'no credit'); }; assert.equal((await (await learner()).ask(q(9))).status, 503);
+  model = good(hints); assert.equal((await (await learner()).ask(q(9))).status, 200);
+});
+
+test('what a learner typed, and anything after the first message, always goes to the model', async () => {
+  model = good('A long enough reply to be kept.'); calls = 0;
+  for (const body of ['Explain torque please', `${HELP}\nI chose B. My name is Rahim`, 'Help me understand this question.']) { await (await learner()).ask(body); await (await learner()).ask(body); }
+  assert.equal(calls, 6); const l = await learner(); await l.ask('Hi there bhai'); calls = 0; await l.ask(`${HELP}\nI chose D.`); assert.equal(calls, 1);
+});
+
+test('a thumbs down or a report makes a new hint, and an old one is not used', async () => {
+  const ask = async (text: string) => { model = good(text); const l = await learner(); return { l, r: JSON.parse((await l.ask(`${HELP}\nI chose C.`)).body) }; };
+  const first = await ask('First hint, a rather poor one.');
+  const send = (l: any, id: number, what: string, payload: object) => svc.app.inject({ method: 'POST', url: `/api/v2/ai/messages/${id}/${what}`, payload, headers: { authorization: `Bearer ${l.tok}` } });
+  assert.equal((await send(first.l, first.r.messageId, 'feedback', { feedback: 'down' })).statusCode, 200);
+  const second = await ask('Second hint, a better one.'); assert.equal(second.r.reply, 'Second hint, a better one.');
+  assert.equal((await send(first.l, first.r.messageId, 'report', { reason: 'still bad' })).statusCode, 201);
+  assert.equal((await ask('Third')).r.reply, 'Second hint, a better one.', 'a complaint about the old hint leaves the new one alone');
+  assert.equal((await send(second.l, second.r.messageId, 'report', { reason: 'wrong idea' })).statusCode, 201);
+  assert.equal((await ask('Third hint, better again.')).r.reply, 'Third hint, better again.');
+  clock += 91 * 86_400_000; assert.equal((await ask('Fourth hint, months later.')).r.reply, 'Fourth hint, months later.');
 });

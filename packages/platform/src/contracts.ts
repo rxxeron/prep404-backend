@@ -45,6 +45,13 @@ export const BlueprintPublished = z.object({
   institutionCode: z.string().nullable(), unitCode: z.string().nullable(),
   sections: z.array(z.object({ subjectCode: z.string(), count: z.number().int().min(1).max(100) })).min(1).max(12), isActive: z.boolean(),
 });
+/** content → assessment: how an admission test looks, for the "Real exam". `rule` null: staff removed it. */
+export const ExamRuleSaved = z.object({
+  code: z.string(), revision: z.number().int(),
+  rule: z.object({ name: z.string(), institutionCode: z.string(), minutes: z.number().int().nullable(), negativeMark: z.number().nullable(), paperLanguage: z.enum(['en', 'any']),
+    sections: z.array(z.object({ name: z.string(), kind: z.enum(['mcq', 'written', 'drawing', 'mixed']), subjects: z.array(z.string()), choose: z.number().int().optional(), questions: z.number().int().optional(),
+      estimate: z.number().int().optional(), marks: z.number().optional(), minutes: z.number().int().optional(), words: z.number().int().optional(), reading: z.boolean().optional(), topicIds: z.array(z.number().int()).default([]) })).min(1) }).nullable(),
+});
 /** content → identity: the full unit list of one institution (sent on every catalog change), to check learner targets. */
 export const CatalogChanged = z.object({
   institutionId: z.string().uuid(), institutionCode: z.string(), institutionKind: z.string(), isActive: z.boolean(),
@@ -62,7 +69,7 @@ export const CardChanged = z.object({ userId: z.string().uuid(), displayName: z.
 export const QuestionWithdrawn = z.object({ questionId: z.string().uuid(), version: z.number().int() });
 /** assessment → progress: an unranked practice session. Same item shape as attempt.graded. */
 export const PracticeGraded = z.object({
-  sessionId: z.string().uuid(), userId: z.string().uuid(), mode: z.enum(['topic', 'vault', 'mixed', 'paper']),
+  sessionId: z.string().uuid(), userId: z.string().uuid(), mode: z.enum(['topic', 'vault', 'mixed', 'paper', 'mock']),
   correct: z.number().int(), wrong: z.number().int(), skipped: z.number().int(), gradedAt: z.string(), durationMs: z.number().int(),
   /** `standsFor`: the missed question this new one was given for (practising mistakes) */
   items: z.array(AttemptGraded.shape.items.element.extend({ standsFor: z.string().uuid().optional() })),
@@ -100,15 +107,24 @@ export const QuestionsHeld = z.object({ hold: z.array(z.string().uuid()), free: 
 
 export const UserRegistered = z.object({ userId: z.string().uuid(), displayName: z.string(), isGuest: z.boolean().default(false) });
 export const UserDeleted = z.object({ userId: z.string().uuid() });
+/** progress → assessment: the open wrong answers of one topic, once there are enough to look for a cause. */
+export const MistakesGrouped = z.object({ userId: z.string().uuid(), topicId: z.number().int(), at: z.string(),
+  items: z.array(z.object({ questionId: z.string().uuid(), version: z.number().int(), chosen: z.number().int().min(1).max(6) })).min(1).max(5) });
+/** assessment → ai: the same with the questions written out. */
+export const MistakesWritten = z.object({ userId: z.string().uuid(), topicId: z.number().int(), subjectCode: z.string(), at: z.string(),
+  items: z.array(z.object({ questionId: z.string().uuid(), version: z.number().int(), stem: z.string(), options: z.array(z.string()), correct: z.number().int(), chosen: z.number().int() })).min(1).max(5) });
+/** progress → ai: mistakes the learner has put right. */
+export const MistakesClosed = z.object({ userId: z.string().uuid(), questionIds: z.array(z.string().uuid()), at: z.string() });
 
 export const Topics = {
   examPublished: 'exam.published', examCancelled: 'exam.cancelled', attemptGraded: 'attempt.graded',
   userRegistered: 'user.registered', userDeleted: 'user.deleted',
   questionApproved: 'question.approved', questionWithdrawn: 'question.withdrawn', practiceGraded: 'practice.graded',
-  blueprintPublished: 'blueprint.published', profileChanged: 'user.profile_changed', cardChanged: 'user.card_changed', staffAudited: 'staff.audited',
+  blueprintPublished: 'blueprint.published', examRuleSaved: 'exam_rule.saved', profileChanged: 'user.profile_changed', cardChanged: 'user.card_changed', staffAudited: 'staff.audited',
   consentChanged: 'user.consent_changed', catalogChanged: 'catalog.changed',
   startTestGraded: 'start_test.graded', examMapChanged: 'exam_map.changed', questionsHeld: 'questions.held', questionsShown: 'questions.shown', passageSaved: 'passage.saved',
   milestoneMapApproved: 'milestone_map.approved', milestoneState: 'milestone.state', milestoneCheckGraded: 'milestone_check.graded',
+  mistakesGrouped: 'mistakes.grouped', mistakesWritten: 'mistakes.written', mistakesClosed: 'mistakes.closed',
 } as const;
 /** Any service → identity.audit_log: one place to see every staff action. */
 export const StaffAudited = z.object({ actorId: z.string().uuid(), action: z.string().max(80), targetType: z.string().max(40),

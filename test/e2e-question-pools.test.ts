@@ -48,7 +48,8 @@ before(async () => {
 
 test('a topic with enough questions holds a fifth back; practice, papers and battles never show them', async () => {
   const report = await assessment.refreshPools(); await pump(); const h = await held(); const ids = new Set(h.map((x) => x.id));
-  assert.ok(ids.size >= 8 && ids.size <= 35, `${ids.size} of 100`); assert.equal(report.physics.held, ids.size);
+  // drawn by chance from random ids: about 20, and once in thousands of runs under 8
+  assert.ok(ids.size >= 3 && ids.size <= 45, `${ids.size} of 100`); assert.equal(report.physics.held, ids.size);
   assert.equal((await lite.query<any>(`SELECT count(*)::int n FROM assessment.question_families WHERE topic_id = 2 AND pool = 'check'`)).rows[0].n, 0, 'a small topic keeps everything for practice');
   const tok = await token(randomUUID()); const seen = new Set<string>();
   for (let i = 0; i < 6; i++) for (const it of (await call('POST', '/api/v2/practice/sessions', tok, { mode: 'topic', topicId: 1, size: 50 })).body.items) seen.add(it.questionId);

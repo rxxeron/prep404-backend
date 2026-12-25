@@ -5,15 +5,18 @@ import type { FastifyReply } from 'fastify';
 import type { Db, Queryable } from '../../../packages/platform/src/db.ts';
 import { consumeOnce, audit, emit, type Bus, type EventEnvelope } from '../../../packages/platform/src/events.ts';
 import { buildApp, user, requirePermission, notFound, conflict, AppError, type Verifier } from '../../../packages/platform/src/http.ts';
-import { Topics, UserDeleted, QuestionsShown, BattleTopics, EntitlementChanged } from '../../../packages/platform/src/contracts.ts';
+import { Topics, UserDeleted, QuestionsShown, BattleTopics, EntitlementChanged, MistakesClosed, MistakesWritten } from '../../../packages/platform/src/contracts.ts';
 import { examRunning } from '../../../packages/platform/src/exam-running.ts';
 import type { KV } from '../../../packages/platform/src/kv.ts';
 import { AiMetricsTracker, evaluateHandover, toPrometheusText, type HandoverDecision } from './telemetry.ts';
 import { diagnoseMistakePrerequisites, expandGraphQuery } from './graph.ts';
-import { ModelError, SavedHints, introduction, tidyReply } from './harness.ts';
+import { Line, ModelError, introduction, tidyReply } from './harness.ts';
+import { HINT_REQUEST, dropHint, findHint, hintKey, isWhole, keepHint, withoutOptions } from './hints.ts';
 import { asking, type Asked, type Progress } from './ask.ts';
 import { fleetInPostgres } from './adapters/fleet.ts';
-import { partsToTranslate, readTranslation, translationKey, translationTurns, type Lang, type QuestionText } from './translate.ts';
+import { Jobs, within } from './jobs.ts';
+import { mistakeChecks } from './mistake-checks.ts';
+import { lengthLimit, partsToTranslate, readTranslation, textKey, translationKey, translationTurns, type Lang, type QuestionText } from './translate.ts';
 import type { ChatTurn, Llm, LlmContext } from './ports.ts';
 import {
   NO_REPEAT_WINDOW_DAYS,
@@ -52,7 +55,6 @@ export function replyLanguage(text: string): string {
   return 'Reply in the language of the learner\'s latest message: English for English; for Banglish (Bangla in English letters), reply in Banglish.';
 }
 /** The app's hint button asks in the background with this instruction. Those are not chats the learner started, so the list leaves them out. */
-const HINT_REQUEST = 'Give exactly 3 short, progressive Socratic hints';
 /** Shown instead of a hint that gave the answer away. */
 const NEARLY_TOLD = {
   bn: 'উত্তরটা প্রায় বলেই ফেলছিলাম। আগে প্রথম ধাপটা নিজে করে দেখো, তারপর কী পেলে বলো।',
@@ -60,15 +62,25 @@ const NEARLY_TOLD = {
 };
 const LIMITS = { free: 10, ai_tutor: 200 };                 // requests per Asia/Dhaka day
 const NEW_TRANSLATIONS = { free: 40, ai_tutor: 300 };       // per day; one that somebody asked for before is free
-const TRANSLATE_LIMIT_MS = 90_000;                          // waking the model takes about a minute; Cloudflare gives up after 100 s
+/** Waking the model takes about a minute, writing a translation 10 to 40 s. No request waits that long: after `wait` the app hears that it
+ *  is being made, and asks again. One at a time, so that a learner who chats waits for one translation at most. */
+const TRANSLATE = { wait: 20_000, askAgain: 4_000, whole: 200_000, firstTry: 130_000, most: 6 };
 const HISTORY = 12;                                         // turns sent to the model
 const STREAM_LIMIT_MS = 150_000;                            // waking takes about a minute, writing up to 40 s more
 const BEAT_MS = 10_000;                                     // Cloudflare drops a connection that is silent for 100 s
 
-export function createAi(deps: { db: Db; bus: Bus; verify: Verifier; kv?: Pick<KV, 'hset' | 'hgetall'>; llm: Llm; modal?: { baseUrl: string; llm: Llm; warm?: () => Promise<unknown> }; timeoutMs?: number; retryAfterMs?: number; places?: number; now?: () => Date }) {
+export function createAi(deps: { db: Db; bus: Bus; verify: Verifier; kv?: Pick<KV, 'hset' | 'hgetall'>; llm: Llm; modal?: { baseUrl: string; llm: Llm; warm?: () => Promise<unknown> }; /** the bigger model, for finding causes in mistakes; without it the tutor's model does it */ thinker?: { baseUrl: string; name: string; llm: Llm }; timeoutMs?: number; retryAfterMs?: number; places?: number; translateWaitMs?: number; now?: () => Date }) {
   const { db } = deps; const now = deps.now ?? (() => new Date()); const app = buildApp('ai', deps.verify);
   const metrics = new AiMetricsTracker(500);
-  const savedHints = new SavedHints(() => now().getTime());
+  const server = deps.modal?.baseUrl ?? '';                 // another AI server writes its own hints: none are carried over from an older model
+  const beingMade = new Map<string, Promise<void>>();       // many learners open the same question at once: the first one's hint serves them all
+  /** Forgets the kept hint behind this reply, if there is one. */
+  async function forgetHint(messageId: number) {
+    const { rows: [m] } = await db.query<any>(`SELECT m.body, c.persona, (SELECT p.body FROM messages p WHERE p.conversation_id = m.conversation_id AND p.role = 'user' AND p.id < m.id ORDER BY p.id DESC LIMIT 1) AS request
+      FROM messages m JOIN conversations c ON c.id = m.conversation_id WHERE m.id = $1`, [messageId]);
+    const key = m?.request && hintKey(server, m.persona, m.request);
+    if (key) await dropHint(db, key, m.body);
+  }
   const day = () => new Date(now().getTime() + 6 * 3_600_000).toISOString().slice(0, 10);
 
   async function limitFor(userId: string) {
@@ -125,7 +137,7 @@ export function createAi(deps: { db: Db; bus: Bus; verify: Verifier; kv?: Pick<K
     const keep = (t: Queryable) => t.query(`INSERT INTO messages (conversation_id, role, body) SELECT $1, 'user', $2
       WHERE NOT EXISTS (SELECT 1 FROM (SELECT role, body FROM messages WHERE conversation_id = $1 ORDER BY id DESC LIMIT 1) l WHERE l.role = 'user' AND l.body = $2)`, [id, body]);
 
-    const intro = introduction(body);
+    const intro = introduction(body) ?? (c.persona === 'bhaiya_mentor' ? await mistakes.about(me.userId, body).catch((err) => { app.log.warn({ err }, 'what is known about the learner was not read'); return null; }) : null);
     if (intro) {
       const out = await db.tx(async (t) => {
         await keep(t);
@@ -149,10 +161,16 @@ export function createAi(deps: { db: Db; bus: Bus; verify: Verifier; kv?: Pick<K
     // the model call runs outside any transaction; any failure after the reservation gives the request back
     const answer = async (onState?: (p: Progress) => void) => {
       const reqStarted = Date.now();
-      // the first message only: later ones depend on what was said before. Only the button: a typed message can hold something personal.
-      const hintKey = turnCount === 1 && body.startsWith(HINT_REQUEST) ? `${c.persona} ${body}` : null;
+      // the first message only: later ones depend on what was said before
+      const key = deps.modal && turnCount === 1 ? hintKey(server, c.persona, body) : null;
+      let made: (() => void) | undefined;
       try {
-        const saved = hintKey && savedHints.get(hintKey);
+        if (key) {
+          await beingMade.get(key);
+          // taken before anything is awaited, or two learners in the same instant would both ask the model
+          if (!beingMade.has(key)) beingMade.set(key, new Promise<void>((done) => { made = () => { beingMade.delete(key); done(); }; }));
+        }
+        const kept = key && await findHint(db, key, now()); const saved = kept && body.startsWith(HINT_REQUEST) ? withoutOptions(body, kept) : kept;
         if (saved) {
           const { rows: [m] } = await db.query<any>(`INSERT INTO messages (conversation_id, role, body, model) VALUES ($1, 'assistant', $2, 'saved') RETURNING id`, [id, saved]);
           app.log.info({ event: 'ai.request', kind: 'hint', persona: c.persona, userId: me.userId, conversationId: id, outcome: 'ok', provider: 'saved', totalMs: Date.now() - reqStarted }, 'saved hint used');
@@ -185,12 +203,12 @@ export function createAi(deps: { db: Db; bus: Bus; verify: Verifier; kv?: Pick<K
         });
         const tidy = tidyReply(out.text, body);
         if (tidy.removed.length) app.log.info({ event: 'ai.reply_tidied', conversationId: id, removed: tidy.removed, adapter: out.adapter ?? out.model }, 'took a claim out of a reply');
-        const text = out.leakDetected ? NEARLY_TOLD[/[\u0980-\u09FF]/.test(body) ? 'bn' : 'en'] : tidy.text || introduction(/[\u0980-\u09FF]/.test(body) ? 'তুমি কে' : 'who are you')!;
+        const text = out.leakDetected ? NEARLY_TOLD[/[\u0980-\u09FF]/.test(body) ? 'bn' : 'en'] : (body.startsWith(HINT_REQUEST) ? withoutOptions(body, tidy.text) : tidy.text) || introduction(/[\u0980-\u09FF]/.test(body) ? 'তুমি কে' : 'who are you')!;
         const { rows: [m] } = await db.query<any>(`INSERT INTO messages (conversation_id, role, body, model, node_id, input_tokens, output_tokens, latency_ms)
           VALUES ($1, 'assistant', $2, $3, $4, $5, $6, $7) RETURNING id`, [id, text, out.model, out.provider === 'fleet' ? out.nodeId : null, out.inputTokens ?? null, out.outputTokens ?? null, out.latencyMs]);
-        // only a checked reply that has all three hints is worth giving to somebody else
-        if (hintKey && out.provider === 'modal' && out.verificationPassed === true && !out.leakDetected && /HINT\s*1[\s\S]*HINT\s*2[\s\S]*HINT\s*3/i.test(text)) {
-          savedHints.keep(hintKey, text);
+        // only a checked, whole reply is worth giving to somebody else
+        if (key && out.provider === 'modal' && out.verificationPassed === true && !out.leakDetected && isWhole(body, text)) {
+          await keepHint(db, key, text, out.model, now()).catch((err) => app.log.warn({ err }, 'hint not kept'));
         }
         await db.query(`UPDATE usage_daily SET tokens = tokens + $3 WHERE user_id = $1 AND day = $2`, [me.userId, d, (out.inputTokens ?? 0) + (out.outputTokens ?? 0)])
           .catch((err) => app.log.warn({ err }, 'token count not recorded'));
@@ -213,7 +231,7 @@ export function createAi(deps: { db: Db; bus: Bus; verify: Verifier; kv?: Pick<K
         await db.query(`UPDATE usage_daily SET requests = greatest(requests - 1, 0) WHERE user_id = $1 AND day = $2`, [me.userId, d])
           .catch((err) => app.log.error({ err }, 'quota refund failed'));
         throw e;
-      }
+      } finally { made?.(); }
     };
     return live ? sendLive(reply, answer) : answer();
   });
@@ -291,6 +309,7 @@ export function createAi(deps: { db: Db; bus: Bus; verify: Verifier; kv?: Pick<K
       WHERE m.id = $1 AND c.id = m.conversation_id AND c.user_id = $2 AND c.deleted_at IS NULL AND m.role = 'assistant' RETURNING m.id, m.feedback`,
       [id, me.userId, feedback]);
     if (!rows.length) throw notFound('reply');
+    if (feedback === 'down') await forgetHint(id);
     return { messageId: Number(rows[0].id), feedback: rows[0].feedback };
   });
 
@@ -301,6 +320,7 @@ export function createAi(deps: { db: Db; bus: Bus; verify: Verifier; kv?: Pick<K
       WHERE m.id = $1 AND c.user_id = $2 AND m.role = 'assistant'`, [id, me.userId]);
     if (!m) throw notFound('reply');                                              // was a silent "reported: true"
     const { rows } = await db.query(`INSERT INTO response_reports (message_id, user_id, reason) VALUES ($1, $2, $3) ON CONFLICT DO NOTHING RETURNING id`, [id, me.userId, reason]);
+    await forgetHint(id);
     return reply.status(rows.length ? 201 : 200).send({ reported: true });
   });
 
@@ -864,46 +884,72 @@ export function createAi(deps: { db: Db; bus: Bus; verify: Verifier; kv?: Pick<K
     return { variants, dropped: list.length - variants.length, model: out.model };
   });
 
-  /** A question and its options in the other language. The first learner who asks waits for the model; everybody after them gets the
-   *  kept one at once. What fails a check is never shown (see translate.ts). */
-  const making = new Map<string, Promise<QuestionText>>();
+  /** A question and its options in the other language. The first learner who asks has it made; everybody after them gets the kept one
+   *  at once. What fails a check is never shown (see translate.ts). */
+  const translations = new Jobs<QuestionText>(() => now().getTime(), (e) => (e instanceof AppError ? { 422: 3_600_000, 503: 30_000 }[e.status] ?? 0 : 0));
+  const translating = new Line(1);
   async function makeTranslation(key: string, q: QuestionText, to: Lang, userId: string): Promise<QuestionText> {
-    const parts = partsToTranslate(q, to); const until = Date.now() + TRANSLATE_LIMIT_MS; let problem = '';
-    for (let i = 0; i < 2; i++) {
-      const left = until - Date.now(); if (i && left < 15_000) break;
-      const out = await complete(translationTurns(parts, to), { persona: 'translate', temperature: i ? 0.4 : 0.1, maxTokens: Math.min(1024, 120 + parts.reduce((n, p) => n + p.text.length, 0) * 2) },
-        { kind: 'translate', userId, limitMs: left });
-      const read = readTranslation(out.text, q, parts, to);
-      if (!('problem' in read)) {
-        await db.query(`INSERT INTO translations (key, lang, stem, options, model, created_at) VALUES ($1, $2, $3, $4, $5, $6) ON CONFLICT (key) DO NOTHING`,
-          [key, to, read.stem, JSON.stringify(read.options), out.adapter ?? out.model, now()]);
-        return read;
+    const leave = await translating.enter();
+    try {
+      const parts = partsToTranslate(q, to); const maxTokens = lengthLimit(parts); const until = Date.now() + TRANSLATE.whole; let problem = '';
+      for (let i = 0; i < 2; i++) {
+        const left = until - Date.now(); if (i && left < 15_000) break;
+        // the second try goes to the version that talks with learners all day: another one makes other mistakes
+        const out = await model.ask(translationTurns(parts, to), { persona: 'translate', temperature: i ? 0.2 : 0.3, maxTokens, ...(i ? { model: 'bhaiya' } : {}) },
+          { kind: 'translate', userId, limitMs: i ? left : Math.min(left, TRANSLATE.firstTry) });
+        const read = readTranslation(out.text, q, parts, to, (out.outputTokens ?? 0) >= maxTokens);
+        if (!('problem' in read)) {
+          await db.query(`INSERT INTO translations (key, lang, stem, options, model, created_at) VALUES ($1, $2, $3, $4, $5, $6) ON CONFLICT (key) DO NOTHING`,
+            [key, to, read.stem, JSON.stringify(read.options), out.adapter ?? out.model, now()]);
+          return read;
+        }
+        problem = read.problem;
+        app.log.info({ event: 'ai.translation_refused', key, to, problem, adapter: out.adapter ?? out.model, outputTokens: out.outputTokens, maxTokens }, 'a translation failed its check');
       }
-      problem = read.problem; app.log.info({ event: 'ai.translation_refused', key, to, problem, adapter: out.adapter ?? out.model }, 'a translation failed its check');
-    }
-    throw new AppError(422, 'not_translated', `This question can’t be translated well enough: ${problem}.`);
+      throw new AppError(422, 'not_translated', `This question can’t be translated well enough: ${problem}.`);
+    } catch (e) {
+      if (!(e instanceof ModelError)) throw e;
+      throw Object.assign(new AppError(503, 'ai_unavailable', 'The translation did not come this time. Try again in a minute.', { 'retry-after': '30' }), { reason: e.reason });
+    } finally { leave(); }
   }
-  app.post('/api/v2/ai/translations', async (req) => {
+  app.post('/api/v2/ai/translations', async (req, reply) => {
     const me = user(req);
     const b = z.object({ to: z.enum(['bn', 'en']), stem: z.string().trim().min(1).max(2_500), options: z.array(z.string().trim().max(600)).min(1).max(6) }).parse(req.body);
     if (deps.kv && await examRunning(deps.kv, me.userId, now()).catch(() => false)) throw conflict('exam_running', 'Translation rests while your ranked exam is running.');
     const q: QuestionText = { stem: b.stem, options: b.options };
     if (!partsToTranslate(q, b.to).length) return { to: b.to, ...q };
+    if (b.to === 'bn') {                                                         // it was written in Bangla: that text, and not a translation of a translation
+      const { rows: [was] } = await db.query<any>(`SELECT stem, options FROM original_texts WHERE key = $1`, [textKey(q)]);
+      const options = was && (typeof was.options === 'string' ? JSON.parse(was.options) : was.options);
+      if (was && options.length === q.options.length) return { to: b.to, stem: was.stem, options, original: true };
+    }
     const key = translationKey(q, b.to);
     const { rows: [kept] } = await db.query<any>(`SELECT stem, options FROM translations WHERE key = $1`, [key]);
     if (kept) return { to: b.to, stem: kept.stem, options: typeof kept.options === 'string' ? JSON.parse(kept.options) : kept.options };
-    const d = day(); const limit = await limitFor(me.userId) === LIMITS.ai_tutor ? NEW_TRANSLATIONS.ai_tutor : NEW_TRANSLATIONS.free;
-    const { rows: took } = await db.query(`INSERT INTO usage_daily (user_id, day, translations) VALUES ($1, $2, 1)
-      ON CONFLICT (user_id, day) DO UPDATE SET translations = usage_daily.translations + 1 WHERE usage_daily.translations < $3 RETURNING translations`, [me.userId, d, limit]);
-    if (!took.length) throw new AppError(429, 'quota_exceeded', `daily limit of ${limit} new translations reached`);
-    // two learners on the same question at the same moment share one answer
-    const made = making.get(key) ?? makeTranslation(key, q, b.to, me.userId).finally(() => making.delete(key)); making.set(key, made);
-    try { return { to: b.to, ...await made }; }
-    catch (e) {
-      await db.query(`UPDATE usage_daily SET translations = greatest(translations - 1, 0) WHERE user_id = $1 AND day = $2`, [me.userId, d]).catch((err) => app.log.error({ err }, 'translation refund failed'));
-      throw e;
+    const failed = translations.failure(key); if (failed) throw failed;
+    if (!translations.find(key)) {
+      if (translations.size >= TRANSLATE.most) throw new AppError(503, 'ai_busy', 'Many questions are being translated right now. Try again in a minute.', { 'retry-after': '30' });
+      // only the learner who starts it uses one of their day; it is given back when nothing comes of it
+      const d = day(); const limit = await limitFor(me.userId) === LIMITS.ai_tutor ? NEW_TRANSLATIONS.ai_tutor : NEW_TRANSLATIONS.free;
+      const { rows: took } = await db.query(`INSERT INTO usage_daily (user_id, day, translations) VALUES ($1, $2, 1)
+        ON CONFLICT (user_id, day) DO UPDATE SET translations = usage_daily.translations + 1 WHERE usage_daily.translations < $3 RETURNING translations`, [me.userId, d, limit]);
+      if (!took.length) throw new AppError(429, 'quota_exceeded', `daily limit of ${limit} new translations reached`);
+      const giveBack = () => db.query(`UPDATE usage_daily SET translations = greatest(translations - 1, 0) WHERE user_id = $1 AND day = $2`, [me.userId, d])
+        .catch((err) => app.log.error({ err }, 'translation refund failed'));
+      if (translations.find(key)) await giveBack();          // somebody else started it a moment ago
+      else translations.start(key, () => makeTranslation(key, q, b.to, me.userId).catch(async (e) => { await giveBack(); throw e; }));
     }
+    const job = translations.find(key);
+    const made = job && await within(job, deps.translateWaitMs ?? TRANSLATE.wait);
+    if (made) return { to: b.to, ...made };
+    return reply.status(202).header('retry-after', String(TRANSLATE.askAgain / 1000)).send({ status: 'working', retryAfterMs: TRANSLATE.askAgain });
   });
+
+  // its own line: a check that takes its time never makes a learner who chats wait
+  const thinker = deps.thinker && asking({ main: { id: 'modal-thinker', provider: 'modal', // its server answers with the label of an adapter it does not have; this is what staff read
+      ask: async (turns, signal, ctx) => ({ ...await deps.thinker!.llm({ id: 'modal-thinker', baseUrl: deps.thinker!.baseUrl }, turns, signal, ctx), model: deps.thinker!.name, adapter: undefined }) },
+    spare: { list: async () => [], answered: async () => {} }, journal: app.log, now, limitMs: deps.timeoutMs, retryAfterMs: deps.retryAfterMs, places: 1 });
+  const mistakes = mistakeChecks(app, { db, model: thinker ?? model, now });
 
   async function onEvent(e: EventEnvelope) {
     await consumeOnce(db, e, async (env, q) => {
@@ -919,10 +965,16 @@ export function createAi(deps: { db: Db; bus: Bus; verify: Verifier; kv?: Pick<K
         await q.query(`DELETE FROM entitlements WHERE user_id = $1`, [userId]);
         await q.query(`DELETE FROM learner_question_exposure WHERE user_id = $1`, [userId]);
         await q.query(`DELETE FROM learner_mistake_signals WHERE user_id = $1`, [userId]);
-      }
+        await q.query(`DELETE FROM mistake_checks WHERE user_id = $1`, [userId]);
+        await q.query(`INSERT INTO deleted_learners (user_id) VALUES ($1) ON CONFLICT DO NOTHING`, [userId]);
+      } else if (env.topic === Topics.mistakesWritten) {
+        const p = MistakesWritten.parse(env.payload);
+        // on its way when the account was deleted: nothing of it is kept
+        if (!(await q.query(`SELECT 1 FROM deleted_learners WHERE user_id = $1`, [p.userId])).rows.length) await mistakes.add(q, p);
+      } else if (env.topic === Topics.mistakesClosed) await mistakes.close(q, MistakesClosed.parse(env.payload));
     });
   }
-  deps.bus.subscribe('ai', [BattleTopics.entitlementChanged, Topics.userDeleted], onEvent);
+  deps.bus.subscribe('ai', [BattleTopics.entitlementChanged, Topics.userDeleted, Topics.mistakesWritten, Topics.mistakesClosed], onEvent);
   // ---------- moderation of reported AI replies ----------
   app.get('/api/v2/management/ai-response-reports', async (req) => {
     requirePermission(req, 'support', 'admin', 'content_lead', 'support');
@@ -949,5 +1001,5 @@ export function createAi(deps: { db: Db; bus: Bus; verify: Verifier; kv?: Pick<K
     });
   });
 
-  return { app, onEvent };
+  return { app, onEvent, mistakes };
 }

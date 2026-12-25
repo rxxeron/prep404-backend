@@ -13,6 +13,7 @@ import { NOT_HELD } from './pools.ts';
 import type { passageTexts } from './passages.ts';
 import { familiesFor, markFresh, seenFamilies } from './seen.ts';
 
+const PathName = z.string().regex(/^[a-z0-9-]{3,40}$/);
 const StartIn = z.discriminatedUnion('mode', [
   z.object({ mode: z.literal('topic'), topicId: z.number().int(), size: z.number().int().min(1).max(50).default(10),
     difficulty: z.enum(['easy', 'medium', 'hard']).optional() }),
@@ -21,8 +22,11 @@ const StartIn = z.discriminatedUnion('mode', [
   // The learner gets other questions on the same topics, so remembering one answer is not enough. A single id is given back as it is
   // unless `newQuestions` asks otherwise: older apps grade a question that is already on the screen that way.
   z.object({ mode: z.literal('vault'), questionIds: z.array(z.string().uuid()).min(1).max(50), newQuestions: z.boolean().optional() }),
-  // paper: every question of a closed exam, in its order (exam id or slug)
-  z.object({ mode: z.literal('paper'), examId: z.string().regex(/^[a-z0-9-]{3,80}$/) }),
+  // paper: every question of a closed exam, in its order (exam id or slug), or only those of one subject
+  z.object({ mode: z.literal('paper'), examId: z.string().regex(/^[a-z0-9-]{3,80}$/), subjectCode: z.string().regex(/^[a-z_]{2,40}$/).optional(),
+    /** a printed section of the paper, 1 = the first */ section: z.number().int().min(1).max(30).optional() }),
+  // path: one chapter of a syllabus of its own, such as the private universities' (GET /api/v2/practice/paths/:path)
+  z.object({ mode: z.literal('path'), path: PathName, chapter: z.string().regex(/^[a-z0-9-]{2,40}$/), size: z.number().int().min(1).max(50).default(10) }),
 ]);
 const LONGEST = 300;                                        // questions in one session: a whole paper
 const SubmitIn = z.object({ answers: z.array(z.number().int().min(0).max(6)).max(LONGEST), answerMs: z.array(z.number().int().min(0).max(3_600_000)).max(LONGEST) });
@@ -106,12 +110,13 @@ export function practice(app: FastifyInstance, deps: { db: Db; now: () => Date; 
       const { rows: [old] } = await db.query<any>(`SELECT * FROM practice_sessions WHERE user_id = $1 AND idempotency_key = $2`, [me.userId, idem]);
       if (old) return reply.status(200).send(await view(old));
     }
-    const t = now(); let rows: any[]; let examId: string | null = null;
+    const t = now(); let rows: any[]; let examId: string | null = null; const subject = b.mode === 'paper' ? b.subjectCode ?? null : null; const section = b.mode === 'paper' ? b.section ?? null : null;
     if (b.mode === 'paper') {
-      ({ examId, rows } = await closedPaper(b.examId, me.userId, t));
+      ({ examId, rows } = await closedPaper(b.examId, me.userId, t, section));
+      if (subject) rows = rows.filter((r) => r.subject_code === subject);
       // a paper is long: one that was left half way is picked up again until it is handed in
-      const { rows: [left] } = await db.query<any>(`SELECT s.* FROM practice_sessions s WHERE s.user_id = $1 AND s.exam_id = $2 AND s.status <> 'graded'
-        AND EXISTS (SELECT 1 FROM practice_items i WHERE i.session_id = s.id AND i.chosen IS NOT NULL) ORDER BY s.started_at DESC LIMIT 1`, [me.userId, examId]);
+      const { rows: [left] } = await db.query<any>(`SELECT s.* FROM practice_sessions s WHERE s.user_id = $1 AND s.exam_id = $2 AND s.subject_code IS NOT DISTINCT FROM $3 AND s.section IS NOT DISTINCT FROM $4 AND s.status <> 'graded'
+        AND EXISTS (SELECT 1 FROM practice_items i WHERE i.session_id = s.id AND i.chosen IS NOT NULL) ORDER BY s.started_at DESC LIMIT 1`, [me.userId, examId, subject, section]);
       if (left) return reply.status(200).send(await view(left));
     } else if (b.mode === 'vault') {
       ({ rows } = await db.query(`SELECT b.question_id, b.version, b.topic_id, b.difficulty, coalesce(f.family_id, b.question_id) family FROM question_versions b
@@ -119,6 +124,13 @@ export function practice(app: FastifyInstance, deps: { db: Db; now: () => Date; 
         WHERE b.question_id = ANY($2::uuid[]) AND b.is_current AND ${NOT_RESERVED}`, [t, b.questionIds]));
       const order = new Map(b.questionIds.map((id, i) => [id, i])); rows.sort((x, y) => order.get(x.question_id)! - order.get(y.question_id)!);
       if (b.newQuestions ?? b.questionIds.length > 1) rows = await newOnesFor(rows, me.userId, t);
+    } else if (b.mode === 'path') {
+      // never shown ones first, and among those the ones at the level of the path, then trusted answers
+      const { rows: all } = await db.query<any>(`SELECT b.question_id, b.version, b.topic_id, p.basic, b.trust = 0 plain, coalesce(f.family_id, b.question_id) family
+        FROM path_questions p JOIN question_versions b ON b.question_id = p.question_id AND b.is_current LEFT JOIN question_families f ON f.question_id = b.question_id
+        WHERE p.path = $2 AND p.code = $3 AND ${NOT_RESERVED} AND ${NOT_HELD} ORDER BY random()`, [t, b.path, b.chapter]);
+      const seen = await seenFamilies(db, me.userId); const when = (r: any) => seen.get(r.family)?.last.getTime() ?? 0; const taken = new Set<string>();
+      rows = all.sort((x, y) => when(x) - when(y) || Number(y.basic) - Number(x.basic) || Number(x.plain) - Number(y.plain)).filter((r) => !taken.has(r.family) && taken.add(r.family)).slice(0, b.size);
     } else {
       const topics = b.mode === 'topic' ? [b.topicId] : b.topicIds;
       // questions known to be about the topic; first ones never shown to this learner in any mode, trusted before others. When those run
@@ -130,10 +142,10 @@ export function practice(app: FastifyInstance, deps: { db: Db; now: () => Date; 
     if (!rows.length) throw new AppError(409, 'no_questions', 'no practice questions are available for this selection yet');
     const id = randomUUID();
     const s = await db.tx(async (q) => {
-      const { rows: [s] } = await q.query<any>(`INSERT INTO practice_sessions (id, user_id, mode, topic_ids, item_count, idempotency_key, started_at, exam_id)
-        VALUES ($1,$2,$3,$4,$5,$6,$7,$8) ON CONFLICT (user_id, idempotency_key) WHERE idempotency_key IS NOT NULL DO NOTHING RETURNING *`,
-        [id, me.userId, b.mode, b.mode === 'topic' ? [b.topicId] : b.mode === 'mixed' ? b.topicIds : [...new Set(rows.map((r) => r.topic_id))],
-         rows.length, idem ?? null, t, examId]);
+      const { rows: [s] } = await q.query<any>(`INSERT INTO practice_sessions (id, user_id, mode, topic_ids, item_count, idempotency_key, started_at, exam_id, subject_code, section)
+        VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10) ON CONFLICT (user_id, idempotency_key) WHERE idempotency_key IS NOT NULL DO NOTHING RETURNING *`,
+        [id, me.userId, b.mode === 'path' ? 'mixed' : b.mode, b.mode === 'topic' ? [b.topicId] : b.mode === 'mixed' ? b.topicIds : [...new Set(rows.map((r) => r.topic_id))],
+         rows.length, idem ?? null, t, examId, subject, section]);
       if (s) await q.query(`INSERT INTO practice_items (session_id, position, question_id, version, stands_for) SELECT $1, p, qid, v, sf FROM unnest($2::int[], $3::uuid[], $4::int[], $5::uuid[]) AS x(p, qid, v, sf)`,
         [id, rows.map((_, i) => i + 1), rows.map((r) => r.question_id), rows.map((r) => r.version), rows.map((r) => r.stands_for ?? null)]);
       return s;
@@ -143,6 +155,26 @@ export function practice(app: FastifyInstance, deps: { db: Db; now: () => Date; 
       return reply.status(200).send(await view(old));
     }
     return reply.status(201).send(await view(s));
+  });
+
+  /** The chapters of a path in their order, with their questions and how many of them this learner has answered. */
+  const sizes = new Map<string, { at: number; chapters: any[] }>();
+  app.get('/api/v2/practice/paths/:path', async (req) => {
+    const me = user(req); const { path } = z.object({ path: PathName }).parse(req.params);
+    let known = sizes.get(path);
+    if (!known || now().getTime() - known.at > 300_000) {                        // the counts change only when questions are loaded or withdrawn
+      const { rows } = await db.query<any>(`SELECT c.code, c.subject_code, c.number, c.name, c.name_bn, c.about, count(v.question_id)::int questions, count(v.question_id) FILTER (WHERE p.basic)::int basic
+        FROM path_chapters c LEFT JOIN path_questions p USING (path, code) LEFT JOIN question_versions v ON v.question_id = p.question_id AND v.is_current
+        WHERE c.path = $1 GROUP BY c.path, c.code ORDER BY c.position`, [path]);
+      if (!rows.length) throw notFound('practice path');
+      known = { at: now().getTime(), chapters: rows }; if (sizes.size > 50) sizes.clear(); sizes.set(path, known);
+    }
+    const { rows: mine } = await db.query<any>(`SELECT p.code, count(DISTINCT i.question_id)::int done FROM practice_sessions s JOIN practice_items i ON i.session_id = s.id
+        JOIN path_questions p ON p.path = $2 AND p.question_id = i.question_id
+      WHERE s.user_id = $1 AND (i.chosen IS NOT NULL OR s.answers[i.position] > 0) GROUP BY p.code`, [me.userId, path]);
+    const done = new Map(mine.map((r) => [r.code, r.done]));
+    return { path, chapters: known.chapters.map((c) => ({ code: c.code, subjectCode: c.subject_code, number: c.number, name: c.name, nameBn: c.name_bn, about: c.about,
+      questions: c.questions, basic: c.basic, done: done.get(c.code) ?? 0 })) };
   });
 
   /** Every question practice may give on these topics, in random order. */
@@ -168,21 +200,23 @@ export function practice(app: FastifyInstance, deps: { db: Db; now: () => Date; 
   /** The paper of an exam that has closed, for practice. Questions come in their corrected version; one that was withdrawn, or
    *  sits in another exam that is still open, is left out. An exam that drew a paper per learner gives back the learner's own,
    *  or draws one for somebody who missed it. */
-  async function closedPaper(idOrSlug: string, userId: string, t: Date) {
-    const { rows: [e] } = await db.query<any>(`SELECT exam_id, version, closes_at, dynamic_sections FROM exam_projection
-      WHERE (exam_id::text = $1 OR slug = $1) AND status <> 'cancelled'`, [idOrSlug]);
+  async function closedPaper(idOrSlug: string, userId: string, t: Date, section: number | null) {
+    const { rows: [e] } = await db.query<any>(`SELECT exam_id, version, closes_at, dynamic_sections, paper->'sections'->($2::int - 1) part FROM exam_projection
+      WHERE (exam_id::text = $1 OR slug = $1) AND status <> 'cancelled'`, [idOrSlug, section]);
     if (!e) throw notFound('exam');
+    const part = typeof e.part === 'string' ? JSON.parse(e.part) : e.part;
+    if (section && !part) throw notFound('section');
     if (new Date(e.closes_at) > t) throw conflict('exam_still_open', 'this exam is still open; its paper can be practised after it closes');
-    const current = `SELECT b.question_id, b.version, b.topic_id FROM question_versions b JOIN`;
+    const current = `SELECT b.question_id, b.version, b.topic_id, b.subject_code FROM question_versions b JOIN`;
     if (!e.dynamic_sections) {
       return { examId: e.exam_id as string, rows: (await db.query<any>(`${current} exam_items i ON i.question_id = b.question_id AND i.exam_id = $2 AND i.exam_version = $3
-        WHERE b.is_current AND ${NOT_RESERVED} ORDER BY i.position LIMIT ${LONGEST}`, [t, e.exam_id, e.version])).rows };
+        WHERE b.is_current AND ${NOT_RESERVED} AND ($4::int IS NULL OR i.position BETWEEN $4 AND $5::int) ORDER BY i.position LIMIT ${LONGEST}`, [t, e.exam_id, e.version, part?.from ?? null, part?.to ?? null])).rows };
     }
     const own = (await db.query<any>(`${current} attempt_papers i ON i.question_id = b.question_id WHERE b.is_current AND ${NOT_RESERVED}
       AND i.attempt_id = (SELECT id FROM attempts WHERE user_id = $2 AND exam_id = $3 ORDER BY is_ranked DESC, started_at DESC LIMIT 1) ORDER BY i.position`, [t, userId, e.exam_id])).rows;
     if (own.length) return { examId: e.exam_id as string, rows: own };
     const drawn = await deps.draw(typeof e.dynamic_sections === 'string' ? JSON.parse(e.dynamic_sections) : e.dynamic_sections);
-    return { examId: e.exam_id as string, rows: (await db.query<any>(`SELECT b.question_id, b.version, b.topic_id FROM question_versions b
+    return { examId: e.exam_id as string, rows: (await db.query<any>(`SELECT b.question_id, b.version, b.topic_id, b.subject_code FROM question_versions b
       JOIN unnest($1::uuid[], $2::int[]) WITH ORDINALITY AS d(qid, v, p) ON b.question_id = d.qid AND b.version = d.v ORDER BY d.p`,
       [drawn.map((d) => d.questionId), drawn.map((d) => d.version)])).rows };
   }
@@ -203,9 +237,10 @@ export function practice(app: FastifyInstance, deps: { db: Db; now: () => Date; 
     const { id, position } = z.object({ id: z.string().uuid(), position: z.coerce.number().int().min(1).max(LONGEST) }).parse(req.params);
     const b = z.object({ chosen: z.number().int().min(1).max(6), ms: z.number().int().min(0).max(3_600_000) }).parse(req.body);
     return db.tx(async (q) => {
-      const { rows: [s] } = await q.query<any>(`SELECT user_id, status FROM practice_sessions WHERE id = $1 FOR UPDATE`, [id]);
+      const { rows: [s] } = await q.query<any>(`SELECT user_id, status, mode FROM practice_sessions WHERE id = $1 FOR UPDATE`, [id]);
       if (!s || s.user_id !== me.userId) throw notFound('practice session');
       if (s.status === 'graded') throw conflict('session_closed', 'this session is already submitted');
+      if (s.mode === 'mock') throw conflict('real_exam', 'a real exam gives no answers before it is handed in');
       const { rows: [r] } = await q.query<any>(`SELECT i.position, i.chosen, v.question_id, v.correct_option, v.explanation, jsonb_array_length(v.options) n_options
         FROM practice_items i JOIN question_versions v ON v.question_id = i.question_id AND v.version = i.version
         WHERE i.session_id = $1 AND i.position = $2`, [id, position]);
@@ -223,6 +258,7 @@ export function practice(app: FastifyInstance, deps: { db: Db; now: () => Date; 
     const s = await db.tx(async (q) => {
       const { rows: [s] } = await q.query<any>(`SELECT * FROM practice_sessions WHERE id = $1 FOR UPDATE`, [id]);
       if (!s || s.user_id !== me.userId) throw notFound('practice session');
+      if (s.mode === 'mock' && s.status !== 'graded') throw conflict('real_exam', 'hand in a real exam where it was started');
       if (s.status === 'graded') return s;                                     // resubmit returns the stored result
       if (a.answers.length !== s.item_count || a.answerMs.length !== s.item_count)
         throw new AppError(400, 'invalid_answers', `expected ${s.item_count} answers`);
@@ -248,6 +284,7 @@ export function practice(app: FastifyInstance, deps: { db: Db; now: () => Date; 
     const me = user(req); const { id } = z.object({ id: z.string().uuid() }).parse(req.params);
     const { rows: [s] } = await db.query<any>(`SELECT * FROM practice_sessions WHERE id = $1`, [id]);
     if (!s || s.user_id !== me.userId) throw notFound('practice session');
+    if (s.mode === 'mock' && s.status !== 'graded') throw conflict('real_exam', 'this real exam is still running');
     return view(s);
   });
 

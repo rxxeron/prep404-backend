@@ -1,4 +1,4 @@
-// Migration 0058: the answer a book printed beside a question leaves the text, and one that contradicts the marked answer goes to a teacher.
+// Migration 0067: the answer a book printed beside a question leaves the text, and one that contradicts the marked answer goes to a teacher.
 import { test, before } from 'node:test';
 import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
@@ -33,7 +33,7 @@ const BANK: [stem: string, options: string[], key: number][] = [
 ];
 before(async () => {
   lite = new PGlite({ extensions: { btree_gist } });
-  for (const f of readdirSync(dir).sort()) if (f < '0058') await lite.exec(readFileSync(new URL(f, dir), 'utf8'));
+  for (const f of readdirSync(dir).sort()) if (f < '0067') await lite.exec(readFileSync(new URL(f, dir), 'utf8'));
   for (const s of ['content', 'assessment']) dbs[s] = pgliteDb(lite, s);
   createAssessment({ db: dbs.assessment, kv: memoryKv(), bus, verify: async () => { throw new Error('no requests in this test'); } });
   await lite.exec(`INSERT INTO content.subjects (code, name) VALUES ('biology', 'Biology'); INSERT INTO content.chapters (subject_id, code, name) VALUES (1, 'b', 'B'); INSERT INTO content.topics (chapter_id, code, name) VALUES (1, 'b1', 'B1');`);
@@ -48,7 +48,7 @@ before(async () => {
     INSERT INTO content.exam_sections (exam_id, position, title) VALUES ('${uid(50)}', 1, 'Biology');
     INSERT INTO content.exam_items (exam_id, position, section_pos, question_id, version) VALUES ('${uid(50)}', 1, 1, '${uid(4)}', 1);`);
   await pump();
-  await lite.exec(readFileSync(new URL('0058_printed_answers.sql', dir), 'utf8')); await pump();
+  await lite.exec(readFileSync(new URL('0067_printed_answers.sql', dir), 'utf8')); await pump();
 });
 
 test('where the book and the bank agree only the words go', async () => {
