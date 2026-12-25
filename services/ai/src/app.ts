@@ -15,7 +15,7 @@ import { HINT_REQUEST, dropHint, findHint, hintKey, isWhole, keepHint } from './
 import { asking, type Asked, type Progress } from './ask.ts';
 import { fleetInPostgres } from './adapters/fleet.ts';
 import { Jobs, within } from './jobs.ts';
-import { lengthLimit, partsToTranslate, readTranslation, translationKey, translationTurns, type Lang, type QuestionText } from './translate.ts';
+import { lengthLimit, partsToTranslate, readTranslation, textKey, translationKey, translationTurns, type Lang, type QuestionText } from './translate.ts';
 import type { ChatTurn, Llm, LlmContext } from './ports.ts';
 import {
   NO_REPEAT_WINDOW_DAYS,
@@ -917,6 +917,11 @@ export function createAi(deps: { db: Db; bus: Bus; verify: Verifier; kv?: Pick<K
     if (deps.kv && await examRunning(deps.kv, me.userId, now()).catch(() => false)) throw conflict('exam_running', 'Translation rests while your ranked exam is running.');
     const q: QuestionText = { stem: b.stem, options: b.options };
     if (!partsToTranslate(q, b.to).length) return { to: b.to, ...q };
+    if (b.to === 'bn') {                                                         // it was written in Bangla: that text, and not a translation of a translation
+      const { rows: [was] } = await db.query<any>(`SELECT stem, options FROM original_texts WHERE key = $1`, [textKey(q)]);
+      const options = was && (typeof was.options === 'string' ? JSON.parse(was.options) : was.options);
+      if (was && options.length === q.options.length) return { to: b.to, stem: was.stem, options, original: true };
+    }
     const key = translationKey(q, b.to);
     const { rows: [kept] } = await db.query<any>(`SELECT stem, options FROM translations WHERE key = $1`, [key]);
     if (kept) return { to: b.to, stem: kept.stem, options: typeof kept.options === 'string' ? JSON.parse(kept.options) : kept.options };

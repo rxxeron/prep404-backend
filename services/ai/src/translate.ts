@@ -18,6 +18,10 @@ const hasWords = (t: string, to: Lang) => (to === 'en' ? BANGLA.test(plain(t)) :
 /** The same question asked twice has the same key, whoever asks. */
 export const translationKey = (q: QuestionText, to: Lang) => createHash('sha256').update(JSON.stringify([to, q.stem, q.options])).digest('hex');
 
+/** A question by its letters and digits only: the app may have tidied the marks around its formulas. Finds the original of a question
+ *  that is shown in English (ai.original_texts). */
+export const textKey = (q: QuestionText) => createHash('sha256').update([q.stem, ...q.options].map((t) => t.normalize('NFKC').toLowerCase().replace(/[^\p{L}\p{M}\p{N}]+/gu, '')).join('|')).digest('hex');
+
 const LONG = 24;
 const token = (n: number) => `$E_{${101 + n}}$`;
 /** The parts that need the model, in order. It writes about five word pieces a second and copies a long formula letter by letter, so

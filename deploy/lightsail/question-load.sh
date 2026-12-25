@@ -3,6 +3,7 @@
 #   trial <batch> <keep-papers yes|no>              loads the set from stdin (gzipped NDJSON), prints the counts, then rolls back
 #   apply <batch> <keep-papers yes|no> <expected>   backs up the question tables first, then does the same and commits
 #   undo  <batch>                                   puts the bank back as it was
+#   english-trial, english-apply, english-undo       shows questions in English and keeps their own text (0062_english_questions.sql)
 #   path-trial, path-apply                          puts a practice path in place (0061_practice_paths.sql); here the batch is the path's name
 #   papers-trial, papers-apply, papers-undo         the same for whole past papers (0060_past_papers.sql); here the third word says whether
 #                                                   closed exams without any question left are kept on the lists
@@ -21,6 +22,8 @@ set +a
 sql() { docker compose -f docker-compose.yml -f docker-compose.prod.yml exec -T -e PGPASSWORD="${POSTGRES_PASSWORD}" postgres \
   psql -X -q -v ON_ERROR_STOP=1 -U postgres -d prep404 "$@"; }
 
+dc_restart() { docker compose -f docker-compose.yml -f docker-compose.prod.yml restart assessment battle; }   # they keep questions in memory
+
 load() { # COPY in CSV mode with control characters as quote and delimiter takes each JSON line as it is
   local set="$1" end="$2" want="$3"
   cat <<SQL
@@ -34,7 +37,8 @@ SQL
   gunzip -c "$set"
   cat <<SQL
 \\.
-$(if [[ "$mode" == path-* ]]; then echo "SELECT * FROM assessment.path_load_apply('$batch', $want);"
+$(if [[ "$mode" == english-* ]]; then echo "SELECT * FROM assessment.english_load_apply('$batch', $want);"
+  elif [[ "$mode" == path-* ]]; then echo "SELECT * FROM assessment.path_load_apply('$batch', $want);"
   elif [[ "$mode" == papers-* ]]; then echo "SELECT * FROM content.papers_load_apply('$batch', $([[ "$keep" == yes ]] && echo false || echo true), $want);"
   else echo "SELECT * FROM content.question_load_apply('$batch', $([[ "$keep" == yes ]] && echo true || echo false), $want);"
     echo "SELECT content.question_load_sources('$batch') AS \"sources added to questions that were here\";"; fi)
@@ -45,7 +49,7 @@ SQL
 }
 
 case "$mode" in
-  trial | apply | papers-trial | papers-apply | path-trial | path-apply)
+  trial | apply | papers-trial | papers-apply | path-trial | path-apply | english-trial | english-apply)
     set=$(mktemp)
     trap 'rm -f "$set"' EXIT
     cat > "$set"
@@ -60,12 +64,13 @@ case "$mode" in
       load "$set" COMMIT "'$expected'" | sql
       sql -c "ANALYZE content.questions, content.question_options, content.question_versions, assessment.question_versions, battle.question_versions" </dev/null
       # the plan counts the topics of past papers, and learns about new ones when the exam service starts
-      if [[ "$mode" == papers-apply || "$mode" == path-apply ]]; then docker compose -f docker-compose.yml -f docker-compose.prod.yml restart assessment; fi
+      if [[ "$mode" == papers-apply || "$mode" == path-apply || "$mode" == english-apply ]]; then dc_restart; fi
       echo "applied batch $batch"
     else
       load "$set" ROLLBACK NULL | sql
       echo "trial run of batch $batch: everything rolled back, nothing changed"
     fi ;;
+  english-undo) sql -1 -c "SELECT * FROM assessment.english_load_undo('$batch')" </dev/null; dc_restart ;;
   papers-undo) sql -1 -c "SELECT * FROM content.papers_load_undo('$batch')" </dev/null ;;
   undo) sql -1 -c "SELECT * FROM content.question_load_undo('$batch')" </dev/null ;;
   *) echo "unknown mode $mode"; exit 1 ;;
