@@ -68,6 +68,17 @@ test('a question with another number of options is left alone, and one in Englis
   await assert.rejects(load([line(1)], `SELECT * FROM assessment.english_load_apply('e1')`), /already used/);
 });
 
+test('explanations are shown in English, and undo brings the original back', async () => {
+  const why = async () => (await lite.query<any>(`SELECT explanation FROM assessment.question_versions`)).rows[0].explanation;
+  await lite.exec(`UPDATE assessment.question_versions SET explanation = 'গতিশক্তি $v^2$ এর সমানুপাতিক।'`);
+  const lines = [{ id: uid(1), explanation: 'The kinetic energy is proportional to $v^2$.' }, { id: uid(9), explanation: 'Not here.' }, { id: uid(1), explanation: ' ' }];
+  await assert.rejects(load(lines, `SELECT * FROM assessment.explanation_load_apply('x1', '3/3')`), /run a new trial/);
+  const r = await load(lines, `SELECT * FROM assessment.explanation_load_apply('x1', '3/1')`);
+  assert.deepEqual([r['explained in English, physics'], r['left out'], await why()], [1, 2, 'The kinetic energy is proportional to $v^2$.']);
+  await load([], `SELECT * FROM assessment.explanation_load_undo('x1')`);
+  assert.equal(await why(), 'গতিশক্তি $v^2$ এর সমানুপাতিক।');
+});
+
 test('undo brings every question back in its own language', async () => {
   const r = await load([], `SELECT * FROM assessment.english_load_undo('e1')`);
   assert.equal(r['back in their own language'], 1);
