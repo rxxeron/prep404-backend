@@ -1,0 +1,46 @@
+name: Delete all exams
+
+# Manual only. Deletes every exam with its results and pauses the exam schedules. The whole database is saved on the server first.
+on:
+  workflow_dispatch:
+    inputs:
+      mode:
+        description: trial rolls everything back; apply needs the counts the trial printed
+        type: choice
+        options: [trial, apply]
+        default: trial
+      expected:
+        description: "apply only: exams/results/practised papers of the trial, e.g. 98/12/3"
+        default: ""
+
+permissions:
+  contents: read
+
+# same group as the main deploy, so a deploy cannot restart Postgres in the middle
+concurrency:
+  group: "backend-refs/heads/main"
+  cancel-in-progress: false
+
+jobs:
+  delete:
+    name: ${{ inputs.mode }}
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    env:
+      MODE: ${{ inputs.mode }}
+      EXPECTED: ${{ inputs.expected }}
+      REMOTE: ${{ secrets.LIGHTSAIL_USER || 'ubuntu' }}@${{ secrets.LIGHTSAIL_HOST || '3.107.118.29' }}
+    steps:
+      - name: Check the inputs
+        run: |
+          [ "$MODE" = trial ] || [[ "$EXPECTED" =~ ^[0-9]+/[0-9]+/[0-9]+$ ]] || { echo "apply needs the counts the trial printed"; exit 1; }
+          [ "$MODE" = apply ] || [ -z "$EXPECTED" ] || { echo "a trial takes no counts"; exit 1; }
+      - name: Set up SSH
+        env:
+          SSH_KEY: ${{ secrets.LIGHTSAIL_SSH_KEY }}
+          SSH_KNOWN_HOSTS: ${{ secrets.LIGHTSAIL_KNOWN_HOSTS }}
+        run: |
+          install -m 700 -d ~/.ssh
+          (umask 077; printf '%s\n' "$SSH_KEY" > ~/.ssh/id_deploy; printf '%s\n' "$SSH_KNOWN_HOSTS" > ~/.ssh/known_hosts)
+      - name: Run on the server
+        run: ssh -i ~/.ssh/id_deploy -o BatchMode=yes -o StrictHostKeyChecking=yes -o ServerAliveInterval=30 "$REMOTE" "sudo bash ~/prep404-backend/deploy/lightsail/delete-exams.sh $MODE $EXPECTED" < /dev/null
