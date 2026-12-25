@@ -3,6 +3,7 @@
 #   trial <batch> <keep-papers yes|no>              loads the set from stdin (gzipped NDJSON), prints the counts, then rolls back
 #   apply <batch> <keep-papers yes|no> <expected>   backs up the question tables first, then does the same and commits
 #   undo  <batch>                                   puts the bank back as it was
+#   path-trial, path-apply                          puts a practice path in place (0061_practice_paths.sql); here the batch is the path's name
 #   papers-trial, papers-apply, papers-undo         the same for whole past papers (0060_past_papers.sql); here the third word says whether
 #                                                   closed exams without any question left are kept on the lists
 # Nothing is deleted: the old questions are hidden (db/migrations/0057_question_load.sql).
@@ -12,7 +13,7 @@ cd "$(dirname "$0")/../.."
 mode="${1:?mode}"; batch="${2:?batch}"; keep="${3:-yes}"; expected="${4:-}"
 [[ "$batch" =~ ^[a-z0-9-]{3,40}$ ]] || { echo "bad batch name"; exit 1; }
 [[ "$keep" == yes || "$keep" == no ]] || { echo "keep-papers must be yes or no"; exit 1; }
-[[ -z "$expected" || "$expected" =~ ^[0-9]+/[0-9]+/[0-9]+$ ]] || { echo "bad expected counts"; exit 1; }
+[[ -z "$expected" || "$expected" =~ ^[0-9]+(/[0-9]+){1,2}$ ]] || { echo "bad expected counts"; exit 1; }
 set -a
 # shellcheck source=/dev/null
 source .env
@@ -33,7 +34,8 @@ SQL
   gunzip -c "$set"
   cat <<SQL
 \\.
-$(if [[ "$mode" == papers-* ]]; then echo "SELECT * FROM content.papers_load_apply('$batch', $([[ "$keep" == yes ]] && echo false || echo true), $want);"
+$(if [[ "$mode" == path-* ]]; then echo "SELECT * FROM assessment.path_load_apply('$batch', $want);"
+  elif [[ "$mode" == papers-* ]]; then echo "SELECT * FROM content.papers_load_apply('$batch', $([[ "$keep" == yes ]] && echo false || echo true), $want);"
   else echo "SELECT * FROM content.question_load_apply('$batch', $([[ "$keep" == yes ]] && echo true || echo false), $want);"
     echo "SELECT content.question_load_sources('$batch') AS \"sources added to questions that were here\";"; fi)
 SET CONSTRAINTS ALL IMMEDIATE;
@@ -43,7 +45,7 @@ SQL
 }
 
 case "$mode" in
-  trial | apply | papers-trial | papers-apply)
+  trial | apply | papers-trial | papers-apply | path-trial | path-apply)
     set=$(mktemp)
     trap 'rm -f "$set"' EXIT
     cat > "$set"
@@ -58,7 +60,7 @@ case "$mode" in
       load "$set" COMMIT "'$expected'" | sql
       sql -c "ANALYZE content.questions, content.question_options, content.question_versions, assessment.question_versions, battle.question_versions" </dev/null
       # the plan counts the topics of past papers, and learns about new ones when the exam service starts
-      if [[ "$mode" == papers-apply ]]; then docker compose -f docker-compose.yml -f docker-compose.prod.yml restart assessment; fi
+      if [[ "$mode" == papers-apply || "$mode" == path-apply ]]; then docker compose -f docker-compose.yml -f docker-compose.prod.yml restart assessment; fi
       echo "applied batch $batch"
     else
       load "$set" ROLLBACK NULL | sql
