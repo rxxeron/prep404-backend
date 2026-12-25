@@ -5,7 +5,7 @@ import type { Db, Queryable } from '../../../packages/platform/src/db.ts';
 import type { KV } from '../../../packages/platform/src/kv.ts';
 import { emit, audit, consumeOnce, type Bus, type EventEnvelope } from '../../../packages/platform/src/events.ts';
 import { buildApp, user, requirePermission, notFound, conflict, AppError, type Verifier } from '../../../packages/platform/src/http.ts';
-import { ExamPublished, ExamCancelled, AttemptGraded, UserRegistered, ProfileChanged, UserDeleted, QuestionsShown, Topics } from '../../../packages/platform/src/contracts.ts';
+import { ExamPublished, ExamCancelled, AttemptGraded, UserRegistered, ProfileChanged, UserDeleted, QuestionsShown, MistakesGrouped, MistakesWritten, Topics } from '../../../packages/platform/src/contracts.ts';
 import { publicName } from '../../../packages/platform/src/names.ts';
 import { examHandedIn, examStarted } from '../../../packages/platform/src/exam-running.ts';
 import { grade, type PaperKey } from './grading.ts';
@@ -100,6 +100,16 @@ export function createAssessment(deps: { db: Db; kv: KV; bus: Bus; verify: Verif
     // caches are dropped only after the transaction commits, so a refill can never read the state from before it
     const after: (() => void | Promise<void>)[] = [];
     await consumeOnce(db, e, async (env, q) => {
+      if (env.topic === Topics.mistakesGrouped) {
+        // the AI service has no questions of its own; one that belongs to a text can't be understood without it
+        const p = MistakesGrouped.parse(env.payload);
+        const { rows } = await q.query<any>(`SELECT v.question_id, v.version, v.stem, v.options, v.correct_option, v.subject_code, x.chosen FROM unnest($1::uuid[], $2::int[], $3::int[]) WITH ORDINALITY x(id, version, chosen, n)
+          JOIN question_versions v ON v.question_id = x.id AND v.version = x.version WHERE v.passage_id IS NULL AND x.chosen <> v.correct_option ORDER BY x.n`, [p.items.map((i) => i.questionId), p.items.map((i) => i.version), p.items.map((i) => i.chosen)]);
+        if (!rows.length) return;
+        const optionsOf = (o: any) => [...(typeof o === 'string' ? JSON.parse(o) : o)].sort((a, b) => a.pos - b.pos).map((x) => x.body);
+        return emit(q, Topics.mistakesWritten, p.userId, MistakesWritten.parse({ userId: p.userId, topicId: p.topicId, subjectCode: rows[0].subject_code, at: p.at,
+          items: rows.map((r) => ({ questionId: r.question_id, version: r.version, stem: r.stem, options: optionsOf(r.options), correct: r.correct_option, chosen: r.chosen })) }));
+      }
       if (env.topic === Topics.examPublished) {
         const p = ExamPublished.parse(env.payload);
         const { rows: [cancelled] } = await q.query(`SELECT 1 FROM exam_cancellations WHERE exam_id = $1 AND version >= $2`, [p.examId, p.version]);
@@ -176,7 +186,7 @@ export function createAssessment(deps: { db: Db; kv: KV; bus: Bus; verify: Verif
     for (const f of after) await f();
   }
   bus.subscribe('assessment', [Topics.examPublished, Topics.examCancelled, Topics.questionApproved, Topics.questionWithdrawn,
-    Topics.userRegistered, Topics.profileChanged, Topics.userDeleted, Topics.blueprintPublished, Topics.examRuleSaved, Topics.questionsShown, Topics.passageSaved, Topics.milestoneMapApproved, Topics.milestoneState, CONFIG_TOPIC], onEvent);
+    Topics.userRegistered, Topics.profileChanged, Topics.userDeleted, Topics.blueprintPublished, Topics.examRuleSaved, Topics.questionsShown, Topics.passageSaved, Topics.milestoneMapApproved, Topics.milestoneState, Topics.mistakesGrouped, CONFIG_TOPIC], onEvent);
 
   // ---------- grading (worker + sync fallback share this) ----------
   async function gradeAttempt(attemptId: string, fallback?: { answers: number[]; answerMs: number[]; idem?: string; hash?: Buffer }) {
