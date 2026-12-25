@@ -32,6 +32,7 @@ SQL
   cat <<SQL
 \\.
 SELECT * FROM content.question_load_apply('$batch', $([[ "$keep" == yes ]] && echo true || echo false), $want);
+SELECT content.question_load_sources('$batch') AS "sources added to questions that were here";
 SET CONSTRAINTS ALL IMMEDIATE;
 SELECT status, count(*) FROM content.questions GROUP BY 1 ORDER BY 1;
 $end;

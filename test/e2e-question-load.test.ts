@@ -119,3 +119,13 @@ test('loading again after an undo shows the same questions once more, and withou
   assert.deepEqual([next.kept, next.added ?? 0], [3, 0]);
   assert.equal((await rows(`SELECT trust FROM assessment.question_versions WHERE stem = 'a new question' AND is_current`))[0].trust, 2);
 });
+
+test('a question that was here already gets the universities, sessions and boards of the set, once', async () => {
+  const old = await rows(`SELECT question_id id, stem FROM assessment.question_versions WHERE is_current ORDER BY stem LIMIT 1`);
+  const l = { ...NEW().find((x) => x.stem === old[0].stem)!, sources: [{ i: 'DU', y: 2018, r: 'DU admission test 2018-19' }, { i: 'HSC_DHAKA', y: 2019, r: 'HSC Dhaka Board 2019' }, { i: 'HSC_DHAKA', y: 2019, r: 'again' }, { i: 'GENERAL', y: 0, r: 'Practice book' }] };
+  await set([l]); await report(`SELECT * FROM content.question_load_apply('src', false)`);
+  const has = async () => (await rows(`SELECT institution_code || ' ' || exam_year s FROM content.question_sources WHERE question_id = $1 AND exam_year > 0 ORDER BY 1`, [old[0].id])).map((r) => r.s);
+  assert.equal(Number((await rows(`SELECT content.question_load_sources('src') n`))[0].n), 2);
+  assert.deepEqual(await has(), ['DU 2018', 'HSC_DHAKA 2019']);
+  assert.equal(Number((await rows(`SELECT content.question_load_sources('src') n`))[0].n), 0);
+});
