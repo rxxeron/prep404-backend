@@ -5,12 +5,12 @@ import { PassageSaved } from '../../../packages/platform/src/contracts.ts';
 export function passageTexts(db: Db, most = 2_000) {
   const known = new Map<string, string>();
   return {
-    /** Adds `passage` to each question that has one. A text that did not arrive yet is left out, never invented. */
-    async attach<T extends { passageId?: string | null }>(items: T[]): Promise<(T & { passage?: string })[]> {
+    /** `q`: the caller's connection; inside a transaction a second one is never waited for. Adds `passage` to each question that has one. A text that did not arrive yet is left out, never invented. */
+    async attach<T extends { passageId?: string | null }>(items: T[], q: Queryable = db): Promise<(T & { passage?: string })[]> {
       if (known.size > most) known.clear();
       const missing = [...new Set(items.map((i) => i.passageId).filter((p): p is string => !!p && !known.has(p)))];
       if (missing.length) {
-        const { rows } = await db.query<{ id: string; body: string }>(`SELECT id, body FROM passages WHERE id = ANY($1::uuid[])`, [missing]);
+        const { rows } = await q.query<{ id: string; body: string }>(`SELECT id, body FROM passages WHERE id = ANY($1::uuid[])`, [missing]);
         for (const r of rows) known.set(r.id, r.body);
       }
       return items.map((i) => { const passage = i.passageId ? known.get(i.passageId) : undefined; return passage ? { ...i, passage } : i; });

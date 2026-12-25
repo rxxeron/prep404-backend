@@ -234,9 +234,10 @@ export function practice(app: FastifyInstance, deps: { db: Db; now: () => Date; 
     const { id, position } = z.object({ id: z.string().uuid(), position: z.coerce.number().int().min(1).max(LONGEST) }).parse(req.params);
     const b = z.object({ chosen: z.number().int().min(1).max(6), ms: z.number().int().min(0).max(3_600_000) }).parse(req.body);
     return db.tx(async (q) => {
-      const { rows: [s] } = await q.query<any>(`SELECT user_id, status FROM practice_sessions WHERE id = $1 FOR UPDATE`, [id]);
+      const { rows: [s] } = await q.query<any>(`SELECT user_id, status, mode FROM practice_sessions WHERE id = $1 FOR UPDATE`, [id]);
       if (!s || s.user_id !== me.userId) throw notFound('practice session');
       if (s.status === 'graded') throw conflict('session_closed', 'this session is already submitted');
+      if (s.mode === 'mock') throw conflict('real_exam', 'a real exam gives no answers before it is handed in');
       const { rows: [r] } = await q.query<any>(`SELECT i.position, i.chosen, v.question_id, v.correct_option, v.explanation, jsonb_array_length(v.options) n_options
         FROM practice_items i JOIN question_versions v ON v.question_id = i.question_id AND v.version = i.version
         WHERE i.session_id = $1 AND i.position = $2`, [id, position]);
@@ -254,6 +255,7 @@ export function practice(app: FastifyInstance, deps: { db: Db; now: () => Date; 
     const s = await db.tx(async (q) => {
       const { rows: [s] } = await q.query<any>(`SELECT * FROM practice_sessions WHERE id = $1 FOR UPDATE`, [id]);
       if (!s || s.user_id !== me.userId) throw notFound('practice session');
+      if (s.mode === 'mock' && s.status !== 'graded') throw conflict('real_exam', 'hand in a real exam where it was started');
       if (s.status === 'graded') return s;                                     // resubmit returns the stored result
       if (a.answers.length !== s.item_count || a.answerMs.length !== s.item_count)
         throw new AppError(400, 'invalid_answers', `expected ${s.item_count} answers`);
@@ -279,6 +281,7 @@ export function practice(app: FastifyInstance, deps: { db: Db; now: () => Date; 
     const me = user(req); const { id } = z.object({ id: z.string().uuid() }).parse(req.params);
     const { rows: [s] } = await db.query<any>(`SELECT * FROM practice_sessions WHERE id = $1`, [id]);
     if (!s || s.user_id !== me.userId) throw notFound('practice session');
+    if (s.mode === 'mock' && s.status !== 'graded') throw conflict('real_exam', 'this real exam is still running');
     return view(s);
   });
 
