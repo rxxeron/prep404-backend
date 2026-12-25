@@ -30,3 +30,17 @@ export const keepHint = (db: Queryable, key: string, body: string, model: string
     ON CONFLICT (key) DO UPDATE SET body = EXCLUDED.body, model = EXCLUDED.model, uses = 0, created_at = EXCLUDED.created_at`, [key, body, model, now]);
 /** A learner disliked or reported this reply: the next one to ask gets a new hint. Only while it is still the kept one. */
 export const dropHint = (db: Queryable, key: string, body: string) => db.query(`DELETE FROM saved_hints WHERE key = $1 AND body = $2`, [key, body]);
+
+const bare = (t: string) => t.replace(/\\(?:left|right|,|;|!|quad|displaystyle|text|mathrm)/g, '').replace(/\\dfrac/g, '\\frac').replace(/[\s${}()]/g, '').toLowerCase();
+/** A hint may show a formula, but not one that ends in an option: "lim (1 + 1/n)^n = e" is the answer when e is one. Only the end is
+ *  taken off. A value the question gives itself stays. */
+export function withoutOptions(request: string, reply: string): string {
+  const [asked = '', rest = ''] = request.slice(request.indexOf('Question:')).split(/\nOptions:\n/);
+  const options = new Set(rest.split('\n').map((l) => bare(l.replace(/^\s*\S{1,2}[).]\s*/, ''))).filter(Boolean)); if (!options.size) return reply;
+  const given = bare(asked);
+  return reply.replace(/(\$\$?)([^$]+)\1/g, (whole, mark: string, formula: string) => {
+    const at = Math.max(formula.lastIndexOf('='), formula.lastIndexOf('\\approx')); if (at < 1) return whole;
+    const end = formula.slice(at).replace(/^(?:=|\\approx)/, '');
+    return options.has(bare(end)) && !given.includes(`=${bare(end)}`) ? `${mark}${formula.slice(0, at).trim()}${mark}` : whole;
+  });
+}
