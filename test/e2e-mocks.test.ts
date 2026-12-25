@@ -116,6 +116,14 @@ test('every test in the list can really be held', async () => {
   for (const c of codes) { const t = await token(randomUUID()); const s = await start(c, c === 'ewu-bio-pharm' ? { 5: ['physics', 'chemistry'] } : undefined, t); assert.equal(s.status, 201, `${c}: ${JSON.stringify(s.body)}`); assert.ok(s.body.sections.every((x: any) => x.questions || x.task), c); }
 });
 
+test('the best checked questions come first, and misread ones never', async () => {
+  const { id } = (await rows(`SELECT t.id FROM content.topics t WHERE code = 'algebra'`))[0];
+  await lite.query(`UPDATE assessment.question_versions SET stem = CASE WHEN n % 2 = 0 THEN 'Area? | 02. $\\int a^x dx$' ELSE '$\\forall n$ find x' END FROM (SELECT question_id q, row_number() OVER () n FROM assessment.question_versions WHERE topic_id = $1) x WHERE question_id = q AND n <= 40`, [id]);
+  await lite.query(`UPDATE assessment.question_versions SET trust = 2 WHERE question_id IN (SELECT question_id FROM assessment.question_versions WHERE topic_id = $1 AND stem LIKE 'Q %' ORDER BY question_id LIMIT 15)`, [id]);
+  const m = (await start('bracu-bba')).body; const math = (await rows(`SELECT v.stem, v.trust FROM assessment.practice_items i JOIN assessment.question_versions v USING (question_id, version) WHERE i.session_id = $1 AND v.topic_id = $2`, [m.mockId, id]));
+  assert.equal(math.length, 15); assert.ok(math.every((q) => q.trust === 2)); assert.ok(math.every((q) => q.stem.startsWith('Q ')));
+});
+
 test('marks and clocks, on paper', () => {
   const rule: Rule = { name: 'T', institutionCode: 'X', minutes: null, negativeMark: 0.25, paperLanguage: 'en', sections: [{ name: 'A', kind: 'mcq', subjects: ['p', 'q'], questions: 5, marks: 10, topicIds: [] }, { name: 'B', kind: 'mixed', subjects: ['p'], estimate: 2, topicIds: [] }] };
   const plan = planOf(rule); assert.deepEqual([plan.minutes, plan.timeEstimated, plan.sections[0]!.parts], [11, true, [{ subject: 'p', count: 3 }, { subject: 'q', count: 2 }]]);
