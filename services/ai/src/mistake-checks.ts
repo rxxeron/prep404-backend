@@ -5,8 +5,9 @@ import type { Db, Queryable } from '../../../packages/platform/src/db.ts';
 import { user, requirePermission, notFound } from '../../../packages/platform/src/http.ts';
 import type { MistakesClosed, MistakesWritten } from '../../../packages/platform/src/contracts.ts';
 import type { asking } from './ask.ts';
+import type { ChatTurn } from './ports.ts';
 import { ModelError } from './harness.ts';
-import { ENOUGH, agree, causeTurns, readCause, type Missed, type Read } from './mistakes.ts';
+import { ENOUGH, causeTurns, predictTurns, proven, readCause, readPrediction, type Found, type Missed } from './mistakes.ts';
 
 /** The model costs money by the second. Beyond these a check waits for the next day. */
 const A_DAY = { learner: 6, all: 150 };
@@ -55,20 +56,22 @@ export function mistakeChecks(app: FastifyInstance, deps: { db: Db; model: Retur
       return r;
     });
     if (!c) return false;
-    const items: Missed[] = jsonOf(c.items); const steps: Step[] = jsonOf(c.steps); const began = Date.now(); let tokens = 0; let name = ''; const reads: Read[] = [];
+    const items: Missed[] = jsonOf(c.items); const steps: Step[] = jsonOf(c.steps); const began = Date.now(); let tokens = 0; let name = '';
     const save = (status: string, more: { cause?: string; en?: string; bn?: string; evidence?: string[]; tryAt?: Date } = {}) => db.query(`UPDATE mistake_checks SET status = $2, cause = $3, en = $4, bn = $5, evidence = $6, steps = $7,
         model = nullif($8, ''), tokens = tokens + $9, ms = $10, try_at = coalesce($11, try_at), finished_at = CASE WHEN $2 = 'waiting' THEN NULL ELSE $12::timestamptz END WHERE id = $1 AND status = 'working'`,
       [c.id, status, more.cause ?? null, more.en ?? null, more.bn ?? null, more.evidence ?? [], JSON.stringify(steps), name, tokens, Date.now() - began, more.tryAt ?? null, now()]);
     try {
-      for (let i = 0; i < 2; i++) {
-        const out = await model.ask(causeTurns(items), { persona: 'generate_variants', socraticHintOnly: false, subject: c.subject_code, maxTokens: LONGEST, temperature: i ? 0.4 : 0.05 }, { kind: 'mistakes', userId: c.user_id, limitMs: LIMIT_MS });
-        tokens += (out.inputTokens ?? 0) + (out.outputTokens ?? 0); name = out.adapter ?? out.model;
-        const read = readCause(out.text, items); reads.push(read);
-        steps.push(step(i ? 'asked_again' : 'asked', { ms: out.latencyMs, model: name, said: 'cause' in read ? read.cause : 'unsure' in read ? 'unsure' : 'refused', ...('problem' in read ? { problem: read.problem } : {}) }));
-        if (!('cause' in read)) break;                                            // no second question about nothing
+      const ask = async (turns: ChatTurn[], maxTokens: number) => {
+        const out = await model.ask(turns, { persona: 'generate_variants', socraticHintOnly: false, subject: c.subject_code, maxTokens, temperature: 0.05 }, { kind: 'mistakes', userId: c.user_id, limitMs: LIMIT_MS });
+        tokens += (out.inputTokens ?? 0) + (out.outputTokens ?? 0); name = out.adapter ?? out.model; return out;
+      };
+      const out = await ask(causeTurns(items), LONGEST); const read = readCause(out.text, items); let found: Found | null = null;
+      steps.push(step('asked', { ms: out.latencyMs, model: name, said: 'cause' in read ? read.cause : 'unsure' in read ? 'unsure' : 'refused', ...('problem' in read ? { problem: read.problem } : {}) }));
+      if ('cause' in read) {
+        const test = await ask(predictTurns(items, read), 150); const hits = readPrediction(test.text, items); found = proven(read, hits);
+        steps.push(step('predicted', { ms: test.latencyMs, model: name, right: hits?.length ?? 0, of: items.length }));
       }
-      const found = reads.length === 2 ? agree(reads[0]!, reads[1]!) : null;
-      steps.push(step(found ? 'agreed' : 'not_shown'));
+      steps.push(step(found ? 'proven' : 'not_shown'));
       if (found) await save('found', { cause: found.cause, en: found.en, bn: found.bn, evidence: found.questions.map((n) => items[n - 1]!.questionId) }); else await save('unsure');
     } catch (e) {
       if (!(e instanceof ModelError)) app.log.error({ err: e }, 'mistake check failed');
