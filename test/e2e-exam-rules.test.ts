@@ -58,4 +58,8 @@ test('staff can add or correct a test; what does not add up is refused', async (
   const ok = await put('aiub-cis', rule); assert.equal(ok.status, 200, JSON.stringify(ok.body)); assert.deepEqual([ok.body.marks, ok.body.confirmed], [100, true]);
   assert.equal((await put('aiub-cis', { ...rule, openPoints: ['The time is not certain.'] })).body.confirmed, false);
   assert.deepEqual((await get('/api/v2/catalog/admission-exams?programs=AIUB_cis')).unknown, []);
+  const call = async (method: 'GET' | 'DELETE', path: string, t: string) => { const r = await content.app.inject({ method, url: `/api/v2/management/admission-exams${path}`, headers: { authorization: `Bearer ${t}` } }); return { status: r.statusCode, body: JSON.parse(r.body) }; };
+  assert.equal((await call('GET', '', learner)).status, 403); assert.equal((await call('GET', '', admin)).body.exams.length, 38);
+  assert.equal((await call('DELETE', '/aiub-cis', learner)).status, 403); assert.equal((await call('DELETE', '/aiub-cis', admin)).status, 200);
+  assert.equal((await call('DELETE', '/aiub-cis', admin)).status, 404); assert.deepEqual((await get('/api/v2/catalog/admission-exams?programs=AIUB_cis')).unknown, ['AIUB_cis']);
 });

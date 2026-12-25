@@ -5,7 +5,7 @@ import { z } from 'zod';
 import type { FastifyInstance } from 'fastify';
 import type { Db } from '../../../packages/platform/src/db.ts';
 import { audit } from '../../../packages/platform/src/events.ts';
-import { requirePermission, AppError } from '../../../packages/platform/src/http.ts';
+import { requirePermission, notFound, AppError } from '../../../packages/platform/src/http.ts';
 
 const Section = z.object({
   name: z.string().trim().min(2).max(80),
@@ -58,6 +58,22 @@ export function examRules(app: FastifyInstance, deps: { db: Db }) {
     const exams = rows.map(view); if (!programs) return { exams, unknown: [] };
     const of = (p: string) => exams.find((e) => e.programs.some((x) => x.toLowerCase() === p.toLowerCase()));
     return { exams: [...new Set(programs.map(of).filter((e) => e !== undefined))], unknown: programs.filter((p) => !of(p)) };
+  });
+
+  /** For the staff portal: always what is saved now. */
+  app.get('/api/v2/management/admission-exams', async (req, reply) => {
+    requirePermission(req, ['blueprints', 'exams'], 'content_lead', 'admin'); reply.header('cache-control', 'no-store');
+    return { exams: (await db.query<any>(`SELECT ${COLUMNS} FROM exam_rules ORDER BY institution_code, name`)).rows.map(view) };
+  });
+
+  /** Its programs then have no test until another one takes them. The audit log keeps what it was. */
+  app.delete('/api/v2/management/admission-exams/:code', async (req) => {
+    const me = requirePermission(req, 'blueprints', 'content_lead', 'admin'); const { code } = req.params as { code: string };
+    return db.tx(async (q) => {
+      const { rows: [gone] } = await q.query<any>(`DELETE FROM exam_rules WHERE code = $1 RETURNING ${COLUMNS}`, [code]); if (!gone) throw notFound('admission test');
+      await audit(q, 'content', me.userId, 'exam_rule.delete', 'exam_rule', code, { before: view(gone) });
+      return { deleted: true };
+    });
   });
 
   /** Corrects a test, or adds one. A program sits one test only, so it is refused while another test still has it. */
