@@ -42,6 +42,7 @@ $(if [[ "$mode" == explanations-* ]]; then echo "SELECT * FROM assessment.explan
   elif [[ "$mode" == english-* ]]; then echo "SELECT * FROM assessment.english_load_apply('$batch', $want);"
   elif [[ "$mode" == path-* ]]; then echo "SELECT * FROM assessment.path_load_apply('$batch', $want);"
   elif [[ "$mode" == papers-* ]]; then echo "SELECT * FROM content.papers_load_apply('$batch', $([[ "$keep" == yes ]] && echo false || echo true), $want);"
+    echo "SELECT * FROM content.papers_load_sections();"
   else echo "SELECT * FROM content.question_load_apply('$batch', $([[ "$keep" == yes ]] && echo true || echo false), $want);"
     echo "SELECT content.question_load_sources('$batch') AS \"sources added to questions that were here\";"; fi)
 SET CONSTRAINTS ALL IMMEDIATE;
