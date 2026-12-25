@@ -106,6 +106,13 @@ test('a learner has six checks a day, the next waits for tomorrow; a deleted acc
   await dbs.progress!.tx((q) => emit(q, 'mistakes.written', myId, { userId: myId, topicId: T, subjectCode: 'physics', at: at.toISOString(), items })); await pump(); assert.equal((await rows(`SELECT count(*)::int n FROM ai.mistake_checks WHERE user_id = $1`, [myId]))[0].n, 0);
 });
 
+test('the bigger model does the checks when there is one, and the tutor keeps its own', async () => {
+  let thought = 0; const big = createAi({ db: dbs.ai!, bus: memoryBus(), verify, now: () => at, retryAfterMs: 0, llm: async () => { throw new Error('no fleet'); }, modal: { baseUrl: 'http://m', llm: async () => { throw new Error('the tutor was asked'); } },
+    thinker: { baseUrl: 'http://big', llm: async (_n, turns) => { thought++; return { text: turns.at(-1)!.content.startsWith('A teacher says') ? LEADS(...predicted) : GOOD(), model: 'big' }; } } });
+  await practise([[0, wrong(0)], [1, wrong(1)], [2, wrong(2)]]); predicted = await choices(); assert.equal(await big.mistakes.work(), true); assert.equal(thought, 2); assert.equal((await mine())[0].status, 'found');
+  await big.app.close();
+});
+
 test('reading the reply, on paper', () => {
   const items: Missed[] = [1, 2, 3].map((n) => ({ questionId: String(n), version: 1, stem: `s${n}`, options: ['a', 'b'], correct: 1, chosen: 2 }));
   const r = readCause('Here:\n```json\n{"cause":"formula","questions":[2,1,2],"en":"You use $\\frac{u^2}{g}$ and forget the 2 below.","bn":"তুমি সূত্রের নিচের ২ ভুলে যাও।"}\n```', items); assert.ok('cause' in r); assert.deepEqual(r.questions, [1, 2]); assert.match(r.en, /\\frac/);
