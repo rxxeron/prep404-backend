@@ -13,6 +13,7 @@ import { NOT_HELD } from './pools.ts';
 import type { passageTexts } from './passages.ts';
 import { familiesFor, markFresh, seenFamilies } from './seen.ts';
 
+const PathName = z.string().regex(/^[a-z0-9-]{3,40}$/);
 const StartIn = z.discriminatedUnion('mode', [
   z.object({ mode: z.literal('topic'), topicId: z.number().int(), size: z.number().int().min(1).max(50).default(10),
     difficulty: z.enum(['easy', 'medium', 'hard']).optional() }),
@@ -23,6 +24,8 @@ const StartIn = z.discriminatedUnion('mode', [
   z.object({ mode: z.literal('vault'), questionIds: z.array(z.string().uuid()).min(1).max(50), newQuestions: z.boolean().optional() }),
   // paper: every question of a closed exam, in its order (exam id or slug), or only those of one subject
   z.object({ mode: z.literal('paper'), examId: z.string().regex(/^[a-z0-9-]{3,80}$/), subjectCode: z.string().regex(/^[a-z_]{2,40}$/).optional() }),
+  // path: one chapter of a syllabus of its own, such as the private universities' (GET /api/v2/practice/paths/:path)
+  z.object({ mode: z.literal('path'), path: PathName, chapter: z.string().regex(/^[a-z0-9-]{2,40}$/), size: z.number().int().min(1).max(50).default(10) }),
 ]);
 const LONGEST = 300;                                        // questions in one session: a whole paper
 const SubmitIn = z.object({ answers: z.array(z.number().int().min(0).max(6)).max(LONGEST), answerMs: z.array(z.number().int().min(0).max(3_600_000)).max(LONGEST) });
@@ -120,6 +123,13 @@ export function practice(app: FastifyInstance, deps: { db: Db; now: () => Date; 
         WHERE b.question_id = ANY($2::uuid[]) AND b.is_current AND ${NOT_RESERVED}`, [t, b.questionIds]));
       const order = new Map(b.questionIds.map((id, i) => [id, i])); rows.sort((x, y) => order.get(x.question_id)! - order.get(y.question_id)!);
       if (b.newQuestions ?? b.questionIds.length > 1) rows = await newOnesFor(rows, me.userId, t);
+    } else if (b.mode === 'path') {
+      // never shown ones first, and among those the ones at the level of the path, then trusted answers
+      const { rows: all } = await db.query<any>(`SELECT b.question_id, b.version, b.topic_id, p.basic, b.trust = 0 plain, coalesce(f.family_id, b.question_id) family
+        FROM path_questions p JOIN question_versions b ON b.question_id = p.question_id AND b.is_current LEFT JOIN question_families f ON f.question_id = b.question_id
+        WHERE p.path = $2 AND p.code = $3 AND ${NOT_RESERVED} AND ${NOT_HELD} ORDER BY random()`, [t, b.path, b.chapter]);
+      const seen = await seenFamilies(db, me.userId); const when = (r: any) => seen.get(r.family)?.last.getTime() ?? 0; const taken = new Set<string>();
+      rows = all.sort((x, y) => when(x) - when(y) || Number(y.basic) - Number(x.basic) || Number(x.plain) - Number(y.plain)).filter((r) => !taken.has(r.family) && taken.add(r.family)).slice(0, b.size);
     } else {
       const topics = b.mode === 'topic' ? [b.topicId] : b.topicIds;
       // questions known to be about the topic; first ones never shown to this learner in any mode, trusted before others. When those run
@@ -133,7 +143,7 @@ export function practice(app: FastifyInstance, deps: { db: Db; now: () => Date; 
     const s = await db.tx(async (q) => {
       const { rows: [s] } = await q.query<any>(`INSERT INTO practice_sessions (id, user_id, mode, topic_ids, item_count, idempotency_key, started_at, exam_id, subject_code)
         VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9) ON CONFLICT (user_id, idempotency_key) WHERE idempotency_key IS NOT NULL DO NOTHING RETURNING *`,
-        [id, me.userId, b.mode, b.mode === 'topic' ? [b.topicId] : b.mode === 'mixed' ? b.topicIds : [...new Set(rows.map((r) => r.topic_id))],
+        [id, me.userId, b.mode === 'path' ? 'mixed' : b.mode, b.mode === 'topic' ? [b.topicId] : b.mode === 'mixed' ? b.topicIds : [...new Set(rows.map((r) => r.topic_id))],
          rows.length, idem ?? null, t, examId, subject]);
       if (s) await q.query(`INSERT INTO practice_items (session_id, position, question_id, version, stands_for) SELECT $1, p, qid, v, sf FROM unnest($2::int[], $3::uuid[], $4::int[], $5::uuid[]) AS x(p, qid, v, sf)`,
         [id, rows.map((_, i) => i + 1), rows.map((r) => r.question_id), rows.map((r) => r.version), rows.map((r) => r.stands_for ?? null)]);
@@ -144,6 +154,26 @@ export function practice(app: FastifyInstance, deps: { db: Db; now: () => Date; 
       return reply.status(200).send(await view(old));
     }
     return reply.status(201).send(await view(s));
+  });
+
+  /** The chapters of a path in their order, with their questions and how many of them this learner has answered. */
+  const sizes = new Map<string, { at: number; chapters: any[] }>();
+  app.get('/api/v2/practice/paths/:path', async (req) => {
+    const me = user(req); const { path } = z.object({ path: PathName }).parse(req.params);
+    let known = sizes.get(path);
+    if (!known || now().getTime() - known.at > 300_000) {                        // the counts change only when questions are loaded or withdrawn
+      const { rows } = await db.query<any>(`SELECT c.code, c.subject_code, c.number, c.name, c.name_bn, c.about, count(v.question_id)::int questions, count(v.question_id) FILTER (WHERE p.basic)::int basic
+        FROM path_chapters c LEFT JOIN path_questions p USING (path, code) LEFT JOIN question_versions v ON v.question_id = p.question_id AND v.is_current
+        WHERE c.path = $1 GROUP BY c.path, c.code ORDER BY c.position`, [path]);
+      if (!rows.length) throw notFound('practice path');
+      known = { at: now().getTime(), chapters: rows }; if (sizes.size > 50) sizes.clear(); sizes.set(path, known);
+    }
+    const { rows: mine } = await db.query<any>(`SELECT p.code, count(DISTINCT i.question_id)::int done FROM practice_sessions s JOIN practice_items i ON i.session_id = s.id
+        JOIN path_questions p ON p.path = $2 AND p.question_id = i.question_id
+      WHERE s.user_id = $1 AND (i.chosen IS NOT NULL OR s.answers[i.position] > 0) GROUP BY p.code`, [me.userId, path]);
+    const done = new Map(mine.map((r) => [r.code, r.done]));
+    return { path, chapters: known.chapters.map((c) => ({ code: c.code, subjectCode: c.subject_code, number: c.number, name: c.name, nameBn: c.name_bn, about: c.about,
+      questions: c.questions, basic: c.basic, done: done.get(c.code) ?? 0 })) };
   });
 
   /** Every question practice may give on these topics, in random order. */
