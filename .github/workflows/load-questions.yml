@@ -8,7 +8,7 @@ on:
       mode:
         description: trial rolls everything back; apply needs the counts the trial printed; papers-* loads whole past papers, path-* a practice path (batch = its name), english-* the English texts
         type: choice
-        options: [trial, apply, undo, papers-trial, papers-apply, papers-undo, path-trial, path-apply, english-trial, english-apply, english-undo]
+        options: [trial, apply, undo, papers-trial, papers-apply, papers-undo, path-trial, path-apply, english-trial, english-apply, english-undo, explanations-trial, explanations-apply, explanations-undo]
         default: trial
       batch:
         description: batch name (a-z, 0-9 and -)
