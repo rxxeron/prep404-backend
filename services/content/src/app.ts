@@ -9,6 +9,7 @@ import { emit, audit } from '../../../packages/platform/src/events.ts';
 import { buildApp, requirePermission, notFound, conflict, AppError, type Verifier } from '../../../packages/platform/src/http.ts';
 import { ExamPublished, QuestionApproved, QuestionWithdrawn, BlueprintPublished, Topics } from '../../../packages/platform/src/contracts.ts';
 import { catalog } from './catalog.ts';
+import { examRules } from './exam-rules.ts';
 import { contentAdmin } from './admin.ts';
 import { schedules } from './schedules.ts';
 import { questionSets } from './question-sets.ts';
@@ -92,6 +93,7 @@ async function emitApproved(t: Queryable, id: string) {
 export function createContent(deps: { db: Db; verify: Verifier; now?: () => Date }) {
   const { db } = deps; const app = buildApp('content', deps.verify);
   catalog(app, { db }); contentAdmin(app, { db });
+  examRules(app, { db });
 
   app.post('/api/v2/management/questions', async (req, reply) => {
     const me = requirePermission(req, 'questions', 'content_lead', 'question_setter'); const q = QuestionIn.parse(req.body);
