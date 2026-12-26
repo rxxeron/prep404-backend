@@ -5,9 +5,17 @@
 	header {
 		Strict-Transport-Security "max-age=31536000; includeSubDomains; preload"
 		X-Content-Type-Options "nosniff"
+		X-Robots-Tag "noindex, nofollow"
 		Referrer-Policy "strict-origin-when-cross-origin"
 		Permissions-Policy "camera=(), microphone=(), geolocation=()"
 		-Server
+	}
+	# Drop automated vulnerability scanners at the TLS edge before they reach Nginx or logs.
+	@scanner {
+		path /.env* /.git* /wp-* /wordpress* /xmlrpc.php /phpmyadmin* /actuator* /graphql /swagger* /openapi* /appsettings.json /docker-compose.yml /package.json /config.json /config.js /env.js /env-config.js /runtime-config.js /firebase-config.json /settings.json /build-manifest.json /asset-manifest.json /webpack-manifest.json /mix-manifest.json /ngsw.json /.vite/* /.well-known/openid-configuration *.php *.asp *.aspx *.jsp *.cgi *.bak *.sql
+	}
+	handle @scanner {
+		abort
 	}
 	handle /_obs_auth/check {
 		respond 404
