@@ -141,15 +141,15 @@ type Part = z.infer<typeof PaperPart>;
 /** Word for word the condition of the index questions_drawable. */
 const DRAWABLE = `q.status = 'approved' AND q.approved_version IS NOT NULL AND q.kind = 'mcq' AND q.passage_id IS NULL`;
 
-/** Draws the questions of every part, shared evenly over its topics. No question comes twice, as a topic is in one part only. Left out: questions of another exam that is still
- *  open, questions that need a text of their own, and ones misread from a book (the next question stuck on, or a formula full of false signs). */
+/** Draws the questions of every part, shared evenly over its topics. No question comes twice, as a topic is in one part only. Left out: questions of another exam that is not
+ *  over yet (a draft too: both could be published later), questions that need a text of their own, and ones misread from a book (the next question stuck on, or a formula full of false signs). */
 export async function drawParts(q: Queryable, parts: Part[], level: z.infer<typeof Level>): Promise<{ title: string; wanted: number; ids: string[] }[]> {
   const out = [];
   for (const p of parts) {
     // in every topic it starts at a random id and reads on, round to where it began: an index gives those rows without reading the topic
     const from = (part: 0 | 1) => `(SELECT ${part} half, q.id FROM questions q WHERE q.topic_id = s.topic AND ${DRAWABLE} AND q.id ${part ? '<' : '>='} s.start
             AND ($2 = 'mixed' OR q.difficulty::text = $2) AND q.stem !~ '\\|\\s*[0O০]?[0-9০-৯]{1,3}\\s*[.)।]' AND q.stem !~ '∀|\\\\forall'
-            AND NOT EXISTS (SELECT 1 FROM exam_items ei JOIN exams e ON e.id = ei.exam_id WHERE ei.question_id = q.id AND e.status IN ('scheduled', 'live') AND e.closes_at > now())
+            AND NOT EXISTS (SELECT 1 FROM exam_items ei JOIN exams e ON e.id = ei.exam_id WHERE ei.question_id = q.id AND e.status IN ('draft', 'scheduled', 'live') AND e.closes_at > now())
           ORDER BY q.id LIMIT $3)`;
     const { rows } = await q.query<{ id: string }>(`WITH s AS MATERIALIZED (SELECT topic, gen_random_uuid() AS start FROM unnest($1::int[]) topic)
       SELECT id FROM (SELECT c.id, row_number() OVER (PARTITION BY s.topic ORDER BY c.half, c.id) turn FROM s CROSS JOIN LATERAL (${from(0)} UNION ALL ${from(1)}) c) y

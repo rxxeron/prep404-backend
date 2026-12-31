@@ -98,6 +98,7 @@ test('a paper of parts takes the asked number from each, spread over its topics,
   assert.deepEqual(rows.map((r) => r.position), Array.from({ length: 24 }, (_, i) => i + 1)); assert.equal(new Set(rows.map((r) => r.id)).size, 24);
   assert.deepEqual([rows.filter((r) => r.title === 'Vectors' && r.topic_id === ids.cross).length, rows.filter((r) => r.title === 'Heat').length], [3, 10]);
   assert.ok(rows.every((r) => !r.passage_id && !r.stem.startsWith('Misread')));
+  assert.equal((await call('POST', '/exams/check', 'lead', exam('second-draft', { parts: [{ title: 'Heat', topicIds: [ids.heat], count: 10 }] }))).body.parts[0].found, 0, 'a draft keeps its questions');
   const pub = await call('POST', `/exams/${made.body.id}/publish`, 'lead'); assert.equal(pub.status, 200, JSON.stringify(pub.body)); assert.equal(pub.body.items, 24);
 });
 
