@@ -54,7 +54,7 @@ before(async () => {
     INSERT INTO content.exam_categories VALUES ('daily_live', 'Daily Live', 'home_hero', true, 1, 0);`);
   for (let i = 0; i < 4; i++) qs.push((await call(content.app, 'POST', '/api/v2/management/questions', lead, mcq(`Newton ${i}`))).body.id);
   qs.push((await call(content.app, 'POST', '/api/v2/management/questions', lead, mcq('Cell 100%_done', 2))).body.id);
-  for (const id of qs.slice(0, 4)) await call(content.app, 'POST', `/api/v2/management/questions/${id}/review`, lead, { decision: 'approve', version: 1 });
+  for (const id of qs.slice(0, 4)) await call(content.app, 'POST', `/api/v2/management/questions/${id}/review`, await token(randomUUID(), 'content_lead'), { decision: 'approve', version: 1 });
   await call(identity.app, 'PUT', '/api/v2/me/profile', l1, { displayName: 'Mitu', phone: '+8801712345678' });
   await call(identity.app, 'PUT', '/api/v2/me/profile', l2, { displayName: 'Rafi' });
   await pump();

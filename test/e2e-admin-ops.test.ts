@@ -63,7 +63,7 @@ before(async () => {
     INSERT INTO content.exam_categories VALUES ('daily_live', 'Daily Live', 'home_hero', true, 1, 0);
     INSERT INTO ai.fleet_nodes (id, base_url, priority) VALUES ('n1', 'https://n1.example', 100);`);
   for (let i = 0; i < 6; i++) qs.push((await call(content.app, 'POST', '/api/v2/management/questions', lead, mcq(`Q${i}`))).body.id);
-  for (const id of qs) await call(content.app, 'POST', `/api/v2/management/questions/${id}/review`, lead, { decision: 'approve', version: 1 });
+  for (const id of qs) await call(content.app, 'POST', `/api/v2/management/questions/${id}/review`, await token(randomUUID(), 'content_lead'), { decision: 'approve', version: 1 });
   await call(identity.app, 'PUT', '/api/v2/me/profile', l1, { displayName: '=HYPERLINK("x")', phone: '+8801712345678' });
   await call(identity.app, 'PUT', '/api/v2/me/profile', l2, { displayName: 'Rafi' });
   await pump();

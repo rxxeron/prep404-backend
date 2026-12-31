@@ -93,7 +93,7 @@ before(async () => {
       ],
     });
     assert.equal(q.status, 201);
-    await call(content.app, 'POST', `/api/v2/management/questions/${q.body.id}/review`, leadTok, { decision: 'approve', version: 1 });
+    await call(content.app, 'POST', `/api/v2/management/questions/${q.body.id}/review`, superTok, { decision: 'approve', version: 1 });
   }
   await relayOnce(dbs.content, bus);
 });

@@ -56,7 +56,7 @@ before(async () => {
     INSERT INTO content.exam_categories VALUES ('daily_live', 'Daily', 'home_hero', true, 3, 0), ('model_test', 'Model tests', 'home_hero', true, 3, 0);`);
   for (let i = 0; i < 12; i++) {
     const q = await call(w.content.app, 'POST', '/api/v2/management/questions', lead, { stem: `Q-${i}`, topicId: i < 6 ? 1 : 2, explanation: 'why', options: [1, 2, 3, 4].map((o) => ({ body: `${i}/${o}`, isCorrect: o === 3 })) });
-    ids.push(q.body.id); await call(w.content.app, 'POST', `/api/v2/management/questions/${q.body.id}/review`, lead, { decision: 'approve', version: 1 });
+    ids.push(q.body.id); await call(w.content.app, 'POST', `/api/v2/management/questions/${q.body.id}/review`, await token(randomUUID(), 'content_lead'), { decision: 'approve', version: 1 });
   }
   test30 = await publish({ slug: 'model-test', categorySlug: 'model_test', questionIds: ids.slice(0, 4) }, 30 * 24);
 });

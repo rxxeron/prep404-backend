@@ -76,7 +76,7 @@ test('content: author, review and publish an exam; assessment receives the paper
     durationSec: 1800, questionIds: qids, negativeMark: 0.25 });   // stated: a missing value no longer means 0.25
   assert.equal(ex.status, 201); examId = ex.body.id;
   assert.equal((await call(content.app, 'POST', `/api/v2/management/exams/${examId}/publish`, staffTok)).status, 409, 'unreviewed items block publish');
-  for (const id of qids) assert.equal((await call(content.app, 'POST', `/api/v2/management/questions/${id}/review`, staffTok, { decision: 'approve', version: 1 })).status, 200);
+  for (const id of qids) assert.equal((await call(content.app, 'POST', `/api/v2/management/questions/${id}/review`, await token(randomUUID(), 'reviewer'), { decision: 'approve', version: 1 })).status, 200);
   const pub = await call(content.app, 'POST', `/api/v2/management/exams/${examId}/publish`, staffTok);
   assert.equal(pub.status, 200); assert.equal(pub.body.items, 4);
   await pump();

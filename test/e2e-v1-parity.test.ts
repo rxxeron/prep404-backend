@@ -62,7 +62,7 @@ before(async () => {
     INSERT INTO ai.fleet_nodes (id, base_url, priority) VALUES ('n1', 'https://n1.example', 100);`);
   for (let i = 0; i < 4; i++) {
     const id = (await call(content.app, 'POST', '/api/v2/management/questions', lead, mcq(`Newton ${i}`))).body.id;
-    await call(content.app, 'POST', `/api/v2/management/questions/${id}/review`, lead, { decision: 'approve', version: 1 });
+    await call(content.app, 'POST', `/api/v2/management/questions/${id}/review`, await token(randomUUID(), 'content_lead'), { decision: 'approve', version: 1 });
   }
   await call(content.app, 'PUT', '/api/v2/management/blueprints/phy-two', lead, { name: 'Physics two', sections: [{ subjectCode: 'physics', count: 2 }] });
   await call(content.app, 'PUT', '/api/v2/management/blueprints/bio-five', lead, { name: 'Bio five', sections: [{ subjectCode: 'biology', count: 5 }] });

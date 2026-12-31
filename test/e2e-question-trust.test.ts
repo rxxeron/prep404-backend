@@ -68,7 +68,7 @@ before(async () => {
   for (const f of files.filter((f) => f >= '0034')) await run(f);
   for (const s of ['content', 'assessment']) dbs[s] = pgliteDb(lite, s);
   content = createContent({ db: dbs.content, verify }); assessment = createAssessment({ db: dbs.assessment, kv: memoryKv(), bus, verify });
-  [lead, second] = await Promise.all([token(randomUUID(), 'content_lead'), token(randomUUID(), 'content_lead')]);
+  [lead, second] = await Promise.all([token(randomUUID(), 'super_admin'), token(randomUUID(), 'content_lead')]);
 });
 
 test('the import: only clean questions with an answer from the source are trusted', async () => {
@@ -94,7 +94,7 @@ const author = async (tok: string, n: string) => (await call(content.app, 'POST'
   options: [1, 2, 3, 4].map((o) => ({ body: `${n}/${o}`, isCorrect: o === 3 })) })).body.id as string;
 const approve = async (tok: string, id: string) => { assert.equal((await call(content.app, 'POST', `/api/v2/management/questions/${id}/review`, tok, { decision: 'approve', version: 1 })).status, 200); await pump(); };
 
-test('a question approved by someone else counts more than one its author approved', async () => {
+test('a question approved by someone else counts more than one its author, a super admin, approved', async () => {
   const [mine, checked] = [await author(lead, 'mine'), await author(lead, 'checked')];
   await approve(lead, mine); await approve(second, checked);
   assert.deepEqual([(await row(mine)).trust, (await row(checked)).trust], [1, 2]);

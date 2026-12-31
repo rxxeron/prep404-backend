@@ -57,7 +57,7 @@ before(async () => {
 async function publishedMark(slug: string, extra: Record<string, unknown>) {
   // each exam gets its own question: an open fixed exam reserves its questions
   const q = (await call(content.app, 'POST', '/api/v2/management/questions', lead, mcq(slug))).body.id;
-  await call(content.app, 'POST', `/api/v2/management/questions/${q}/review`, lead, { decision: 'approve', version: 1 });
+  await call(content.app, 'POST', `/api/v2/management/questions/${q}/review`, await token(randomUUID(), 'content_lead'), { decision: 'approve', version: 1 });
   const qids = [q];
   const ex = await call(content.app, 'POST', '/api/v2/management/exams', lead,
     { slug, title: slug, categorySlug: 'model_test', ...window(), durationSec: 600, questionIds: qids, ...extra });

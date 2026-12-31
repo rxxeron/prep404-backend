@@ -63,7 +63,7 @@ before(async () => {
   for (let i = 0; i < 3; i++) {
     const res = await call('POST', '/api/v2/management/questions', setter, mcq(`Approved Q${i}`));
     approvedQs.push(res.body.id);
-    await call('POST', `/api/v2/management/questions/${res.body.id}/review`, lead, { decision: 'approve', version: 1 });
+    await call('POST', `/api/v2/management/questions/${res.body.id}/review`, await token(randomUUID(), 'content_lead'), { decision: 'approve', version: 1 });
   }
   draftQ = (await call('POST', '/api/v2/management/questions', setter, mcq('Draft Q'))).body.id;
 });

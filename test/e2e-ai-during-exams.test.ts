@@ -50,7 +50,7 @@ before(async () => {
   const lead = await token(randomUUID(), 'content_lead'); const ids: string[] = [];
   for (let i = 0; i < 2; i++) {
     const q = await call(content.app, 'POST', '/api/v2/management/questions', lead, { stem: `Q-${i}`, topicId: 1, explanation: 'why', options: [1, 2, 3, 4].map((o) => ({ body: `${i}/${o}`, isCorrect: o === 3 })) });
-    ids.push(q.body.id); await call(content.app, 'POST', `/api/v2/management/questions/${q.body.id}/review`, lead, { decision: 'approve', version: 1 });
+    ids.push(q.body.id); await call(content.app, 'POST', `/api/v2/management/questions/${q.body.id}/review`, await token(randomUUID(), 'content_lead'), { decision: 'approve', version: 1 });
   }
   examId = (await call(content.app, 'POST', '/api/v2/management/exams', lead, { slug: 'daily', title: 'Daily', categorySlug: 'daily_live', durationSec: 600,
     opensAt: new Date(Date.now() - 60_000).toISOString(), closesAt: new Date(Date.now() + 7_200_000).toISOString(), questionIds: ids })).body.id;

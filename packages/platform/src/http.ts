@@ -4,7 +4,7 @@ import { createRemoteJWKSet, jwtVerify, type JWTPayload } from 'jose';
 import { ZodError, type ZodTypeAny, type z } from 'zod';
 import { randomUUID } from 'node:crypto';
 import { initSentry, captureUnhandled } from './sentry.ts';
-import { normalizeAccess, type PortalAccess } from './access.ts';
+import { normalizeAccess, type PortalAccess, tabAllows } from './access.ts';
 import { featureOf, isOff, OFF_MESSAGE } from './switches.ts';
 
 export class AppError extends Error {
@@ -228,6 +228,7 @@ export function requirePermission(req: FastifyRequest, permissions: StaffPermiss
   const p = user(req);
   if (!p.staffRole) throw forbidden('staff role required');
   if (p.staffRole === 'super_admin') return p;
+  if (!tabAllows(p.access, req.method, req.routeOptions?.url)) throw forbidden('this needs a tab you have not been given; ask a super admin');
   const required = Array.isArray(permissions) ? permissions : [permissions];
   if (p.hasExplicitPermissions) {
     const granted = p.staffPermissions ?? [];
