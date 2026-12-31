@@ -90,15 +90,21 @@ test('a paper of parts takes the asked number from each, spread over its topics,
   await questions(ids.dot!, 12); await questions(ids.cross!, 3); await questions(ids.heat!, 10);
   await questions(ids.heat!, 4, { passage: true, stem: 'With a text' }); await questions(ids.heat!, 4, { stem: 'Misread | 02. next question' });
   const heat = (await tree())[0].chapters[1].topics.find((t: any) => t.id === ids.heat); assert.deepEqual([heat.questions, heat.drawable], [18, 14]);
-  const parts = [{ title: 'Vectors', topicIds: [ids.dot, ids.cross], count: 8 }, { title: 'Vectors again', topicIds: [ids.dot], count: 6 }, { title: 'Heat', topicIds: [ids.heat], count: 10 }];
+  const parts = [{ title: 'Vectors', topicIds: [ids.dot, ids.cross, ids.dot], count: 14 }, { title: 'Heat', topicIds: [ids.heat], count: 10 }];
   const body = exam('by-chapter', { parts }); const check = await call('POST', '/exams/check', 'lead', { ...body, title: undefined });
-  assert.equal(check.status, 200, JSON.stringify(check.body)); assert.deepEqual([check.body.slugFree, check.body.clash, check.body.parts.map((p: any) => p.found)], [true, null, [8, 6, 10]]);
+  assert.equal(check.status, 200, JSON.stringify(check.body)); assert.deepEqual([check.body.slugFree, check.body.clash, check.body.parts.map((p: any) => p.found)], [true, null, [14, 10]]);
   const made = await call('POST', '/exams', 'lead', body); assert.equal(made.status, 201, JSON.stringify(made.body));
   const { rows } = await lite.query<any>(`SELECT i.position, s.title, q.topic_id, q.passage_id, q.stem, q.id FROM content.exam_items i JOIN content.exam_sections s ON s.exam_id = i.exam_id AND s.position = i.section_pos JOIN content.questions q ON q.id = i.question_id WHERE i.exam_id = $1 ORDER BY i.position`, [made.body.id]);
   assert.deepEqual(rows.map((r) => r.position), Array.from({ length: 24 }, (_, i) => i + 1)); assert.equal(new Set(rows.map((r) => r.id)).size, 24);
   assert.deepEqual([rows.filter((r) => r.title === 'Vectors' && r.topic_id === ids.cross).length, rows.filter((r) => r.title === 'Heat').length], [3, 10]);
   assert.ok(rows.every((r) => !r.passage_id && !r.stem.startsWith('Misread')));
   const pub = await call('POST', `/exams/${made.body.id}/publish`, 'lead'); assert.equal(pub.status, 200, JSON.stringify(pub.body)); assert.equal(pub.body.items, 24);
+});
+
+test('a topic stands in one part only, and an id that cannot exist is refused', async () => {
+  for (const parts of [[{ title: 'A', topicIds: [ids.dot, ids.cross], count: 1 }, { title: 'B', topicIds: [ids.dot], count: 1 }], [{ title: 'A', topicIds: [2_147_483_648], count: 1 }]])
+    for (const path of ['/exams/check', '/exams']) assert.equal((await call('POST', path, 'lead', exam('refused', { parts }))).status, 400);
+  assert.equal((await call('PUT', '/curriculum/topics/999999', 'lead', { name: 'Nowhere' })).status, 404); assert.equal((await call('PUT', '/curriculum/subjects/999999', 'lead', { name: 'Nowhere' })).status, 404);
 });
 
 test('questions of an open exam are not used again, and too few are named before and at saving', async () => {

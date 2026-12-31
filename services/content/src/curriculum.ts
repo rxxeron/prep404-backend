@@ -43,7 +43,7 @@ export function curriculum(app: FastifyInstance, deps: { db: Db }) {
 
   /** The parent row is locked first, so two people adding the same name at once cannot both succeed. */
   async function lockParent(t: Queryable, table: 'subjects' | 'chapters', id: number) {
-    const { rows } = await t.query(`SELECT 1 FROM ${table} WHERE id = $1 FOR UPDATE`, [id]);
+    const { rows } = await t.query(`SELECT 1 FROM ${table} WHERE id = $1::int FOR UPDATE`, [id]);
     if (!rows.length) throw notFound(table === 'subjects' ? 'subject' : 'chapter');
   }
   async function refuseTwin(t: Queryable, what: string, sql: string, args: unknown[]) {
@@ -107,7 +107,13 @@ export function curriculum(app: FastifyInstance, deps: { db: Db }) {
     const me = requirePermission(req, 'questions', ...WRITERS); const { id } = Id.parse(req.params); const k = KINDS[table];
     const b = k.body.parse(req.body) as { name: string; nameBn?: string | null; paper?: 1 | 2 | null; chapterNumber?: number | null };
     return db.tx(async (t) => {
-      const { rows: [old] } = await t.query<any>(`SELECT * FROM ${table} WHERE id = $1 FOR UPDATE`, [id]); if (!old) throw notFound(k.what);
+      // the same lock as adding takes, parent before child, so two renames cannot end in one name
+      if (table === 'subjects') await t.query(`LOCK TABLE subjects IN SHARE ROW EXCLUSIVE MODE`);
+      else {
+        const { rows: [at] } = await t.query<{ parent: number }>(`SELECT ${k.parent} parent FROM ${table} WHERE id = $1::int`, [id]); if (!at) throw notFound(k.what);
+        await lockParent(t, table === 'chapters' ? 'subjects' : 'chapters', at.parent);
+      }
+      const { rows: [old] } = await t.query<any>(`SELECT * FROM ${table} WHERE id = $1::int FOR UPDATE`, [id]); if (!old) throw notFound(k.what);
       const paper = b.paper === undefined ? old.paper : b.paper;
       await refuseTwin(t, k.what, `SELECT name FROM ${table} WHERE id <> $1 AND ${SAME('name', '$2')}${k.parent ? ` AND ${k.parent} = $3` : ''}${table === 'chapters' ? ' AND paper IS NOT DISTINCT FROM $4::smallint' : ''}`,
         [id, b.name, ...(k.parent ? [old[k.parent]] : []), ...(table === 'chapters' ? [paper ?? null] : [])]);
@@ -126,27 +132,29 @@ export function curriculum(app: FastifyInstance, deps: { db: Db }) {
 
 // ---------- papers made of parts ----------
 /** One part of a paper: so many questions from these topics. A chapter test has one part per chapter, a model test one per subject. */
-export const PaperPart = z.object({ title: z.string().trim().min(1).max(120), topicIds: z.array(z.number().int().positive()).min(1).max(400), count: z.number().int().min(1).max(300) });
-export const PaperParts = z.array(PaperPart).min(1).max(60).refine((p) => p.reduce((n, x) => n + x.count, 0) <= 300, 'a paper has at most 300 questions');
+export const PaperPart = z.object({ title: z.string().trim().min(1).max(120), topicIds: z.array(ParentId).min(1).max(400), count: z.number().int().min(1).max(300) });
+export const PaperParts = z.array(PaperPart).min(1).max(60).refine((p) => p.reduce((n, x) => n + x.count, 0) <= 300, 'a paper has at most 300 questions')
+  // parts that share a topic could take each other's questions, and then the check and the saving would not agree
+  .refine((p) => { const all = p.flatMap((x) => [...new Set(x.topicIds)]); return new Set(all).size === all.length; }, 'a topic can be in one part only');
 export const Level = z.enum(['mixed', 'easy', 'medium', 'hard']).default('mixed');
 type Part = z.infer<typeof PaperPart>;
 /** Word for word the condition of the index questions_drawable. */
 const DRAWABLE = `q.status = 'approved' AND q.approved_version IS NOT NULL AND q.kind = 'mcq' AND q.passage_id IS NULL`;
 
-/** Draws the questions of every part, shared evenly over its topics, no question twice. Left out: questions of another exam that is still
+/** Draws the questions of every part, shared evenly over its topics. No question comes twice, as a topic is in one part only. Left out: questions of another exam that is still
  *  open, questions that need a text of their own, and ones misread from a book (the next question stuck on, or a formula full of false signs). */
 export async function drawParts(q: Queryable, parts: Part[], level: z.infer<typeof Level>): Promise<{ title: string; wanted: number; ids: string[] }[]> {
-  const used: string[] = []; const out = [];
+  const out = [];
   for (const p of parts) {
     // in every topic it starts at a random id and reads on, round to where it began: an index gives those rows without reading the topic
     const from = (part: 0 | 1) => `(SELECT ${part} half, q.id FROM questions q WHERE q.topic_id = s.topic AND ${DRAWABLE} AND q.id ${part ? '<' : '>='} s.start
-            AND ($2 = 'mixed' OR q.difficulty::text = $2) AND NOT (q.id = ANY($4::uuid[])) AND q.stem !~ '\\|\\s*[0O০]?[0-9০-৯]{1,3}\\s*[.)।]' AND q.stem !~ '∀|\\\\forall'
+            AND ($2 = 'mixed' OR q.difficulty::text = $2) AND q.stem !~ '\\|\\s*[0O০]?[0-9০-৯]{1,3}\\s*[.)।]' AND q.stem !~ '∀|\\\\forall'
             AND NOT EXISTS (SELECT 1 FROM exam_items ei JOIN exams e ON e.id = ei.exam_id WHERE ei.question_id = q.id AND e.status IN ('scheduled', 'live') AND e.closes_at > now())
           ORDER BY q.id LIMIT $3)`;
     const { rows } = await q.query<{ id: string }>(`WITH s AS MATERIALIZED (SELECT topic, gen_random_uuid() AS start FROM unnest($1::int[]) topic)
       SELECT id FROM (SELECT c.id, row_number() OVER (PARTITION BY s.topic ORDER BY c.half, c.id) turn FROM s CROSS JOIN LATERAL (${from(0)} UNION ALL ${from(1)}) c) y
-      ORDER BY turn, random() LIMIT $3`, [[...new Set(p.topicIds)], level, p.count, used]);
-    const ids = rows.map((r) => r.id); used.push(...ids); out.push({ title: p.title, wanted: p.count, ids });
+      ORDER BY turn, random() LIMIT $3`, [[...new Set(p.topicIds)], level, p.count]);
+    out.push({ title: p.title, wanted: p.count, ids: rows.map((r) => r.id) });
   }
   return out;
 }
