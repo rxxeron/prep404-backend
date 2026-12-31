@@ -13,7 +13,7 @@ export const PORTAL_TABS = {
     billing: 'billing', audit: 'audit', logs: 'audit', health: 'audit', incidents: 'audit', settings: 'audit',
   },
   staff: {
-    classes: 'classrooms', setter: 'questions', blueprints: 'blueprints', questionSets: 'questions', exams: 'exams', cohorts: 'billing', stats: 'stats',
+    classes: 'classrooms', setter: 'questions', curriculum: 'questions', blueprints: 'blueprints', questionSets: 'questions', exams: 'exams', cohorts: 'billing', stats: 'stats',
   },
   /** The mentor queue's own check reads these directly (community), so they need no module. */
   mentor: { open: null, mine: null, answered: null, closed: null, all: null },
