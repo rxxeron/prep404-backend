@@ -311,9 +311,10 @@ export function createContent(deps: { db: Db; verify: Verifier; now?: () => Date
       note: z.string().max(2_000).optional() }).parse(req.body);
     const status = b.decision === 'approve' ? 'approved' : b.decision === 'reject' ? 'rejected' : 'draft';
     return db.tx(async (t) => {
-      const { rows: [cur] } = await t.query<any>(`SELECT version, status FROM questions WHERE id = $1 FOR UPDATE`, [id]);
+      const { rows: [cur] } = await t.query<any>(`SELECT version, status, created_by FROM questions WHERE id = $1 FOR UPDATE`, [id]);
       if (!cur || !['draft', 'in_review'].includes(cur.status)) throw notFound('reviewable question');
       if (cur.version !== b.version) throw conflict('version_changed', `the question is now at version ${cur.version}; reload it before reviewing`);
+      if (b.decision === 'approve' && cur.created_by === me.userId && me.staffRole !== 'super_admin') throw new AppError(403, 'own_question', 'you wrote this question, so someone else has to approve it');
       await t.query(`UPDATE questions SET status = $2 WHERE id = $1`, [id, status]);
       await t.query(`INSERT INTO question_reviews (question_id, version, reviewer_id, decision, note) SELECT $1, version, $2, $3, $4 FROM questions WHERE id = $1`,
         [id, me.userId, b.decision, b.note ?? null]);

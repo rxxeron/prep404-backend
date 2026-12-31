@@ -50,7 +50,7 @@ before(async () => {
     INSERT INTO content.exam_categories VALUES ('members_mock', 'Members Mock', 'home_hero', false, 1, 1);
     INSERT INTO billing.plans VALUES ('pro_monthly', 'Pro', 29900, 30, '{}', true);`);
   for (let i = 0; i < 7; i++) qs.push((await call(content.app, 'POST', '/api/v2/management/questions', lead, mcq(`Q${i} ${i < 5 ? 'vector' : 'heat'} 50%_off`, i < 5 ? 1 : 2, i === 0 ? 'hard' : 'medium'))).body.id);
-  for (const id of qs) await call(content.app, 'POST', `/api/v2/management/questions/${id}/review`, lead, { decision: 'approve', version: 1 });
+  for (const id of qs) await call(content.app, 'POST', `/api/v2/management/questions/${id}/review`, await token(randomUUID(), { staffRole: 'content_lead' }), { decision: 'approve', version: 1 });
   await pump();
 });
 

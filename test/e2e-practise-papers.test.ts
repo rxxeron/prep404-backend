@@ -42,7 +42,7 @@ before(async () => {
     INSERT INTO content.exam_categories VALUES ('daily_live', 'Daily', 'home_hero', true, 3, 0), ('uni_exam', 'Past papers', 'home_hero', true, 3, 0), ('model_test', 'Model tests', 'home_hero', true, 3, 0);`);
   for (let i = 0; i < 70; i++) {
     const q = await call(content.app, 'POST', '/api/v2/management/questions', lead, { stem: `Q-${i}`, topicId: 1, explanation: `why ${i}`, options: [1, 2, 3, 4].map((o) => ({ body: `${i}/${o}`, isCorrect: o === 3 })) });
-    ids.push(q.body.id); await call(content.app, 'POST', `/api/v2/management/questions/${q.body.id}/review`, lead, { decision: 'approve', version: 1 });
+    ids.push(q.body.id); await call(content.app, 'POST', `/api/v2/management/questions/${q.body.id}/review`, await token(randomUUID(), 'content_lead'), { decision: 'approve', version: 1 });
   }
   const exam = async (body: object, hours: number) => {
     const e = await call(content.app, 'POST', '/api/v2/management/exams', lead, { title: 'T', durationSec: 600, opensAt: new Date(Date.now() - 60_000).toISOString(), closesAt: new Date(Date.now() + hours * 3_600_000).toISOString(), ...body });

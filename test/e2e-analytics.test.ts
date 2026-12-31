@@ -74,7 +74,7 @@ test('my submission analytics: rank among ranked candidates, percent, percentile
   const qs: string[] = [];
   for (let i = 0; i < 4; i++) qs.push((await call(content.app, 'POST', '/api/v2/management/questions', lead, { stem: `Q${i}`, topicId: 1, explanation: 'x',
     options: [1, 2, 3, 4].map((o) => ({ body: `${i}/${o}`, isCorrect: o === 1 })) })).body.id);
-  for (const id of qs) await call(content.app, 'POST', `/api/v2/management/questions/${id}/review`, lead, { decision: 'approve', version: 1 });
+  for (const id of qs) await call(content.app, 'POST', `/api/v2/management/questions/${id}/review`, await token(randomUUID(), 'content_lead'), { decision: 'approve', version: 1 });
   const ex = await call(content.app, 'POST', '/api/v2/management/exams', lead, { slug: 'an-1', title: 'Analytics 1', categorySlug: 'daily_live', negativeMark: 0,
     opensAt: new Date(Date.now() - 60_000).toISOString(), closesAt: new Date(Date.now() + 3_600_000).toISOString(), durationSec: 600, questionIds: qs });
   await call(content.app, 'POST', `/api/v2/management/exams/${ex.body.id}/publish`, lead); await pump();

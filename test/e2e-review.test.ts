@@ -51,7 +51,7 @@ before(async () => {
     const r = await call(content.app, 'POST', '/api/v2/management/questions', lead, { stem: `R${i} resultant ${i}`, topicId: 1, explanation: `because R${i}`,
       options: [1, 2, 3, 4].map((o) => ({ body: `R${i}/${o}`, isCorrect: o === key })) });
     qs.push({ id: r.body.id, key });
-    await call(content.app, 'POST', `/api/v2/management/questions/${r.body.id}/review`, lead, { decision: 'approve', version: 1 });
+    await call(content.app, 'POST', `/api/v2/management/questions/${r.body.id}/review`, await token(randomUUID(), 'content_lead'), { decision: 'approve', version: 1 });
   }
   await pump();
 });

@@ -54,7 +54,7 @@ before(async () => {
 });
 
 test('approving a question copies it to the practice bank; unapproved ones never reach it', async () => {
-  for (const q of [...dot, ...cross]) await call(content.app, 'POST', `/api/v2/management/questions/${q.id}/review`, lead, { decision: 'approve', version: 1 });
+  for (const q of [...dot, ...cross]) await call(content.app, 'POST', `/api/v2/management/questions/${q.id}/review`, await token(randomUUID(), 'content_lead'), { decision: 'approve', version: 1 });
   await call(content.app, 'POST', '/api/v2/management/questions', lead, mcq('Unreviewed', 1, 1));
   await pump();
   assert.equal((await q1(`SELECT count(*)::int n FROM assessment.question_versions WHERE is_current`)).n, 6);
@@ -156,7 +156,7 @@ test('editing an approved question withdraws it; an open session keeps the key i
   const r = await call(assessment.app, 'POST', `/api/v2/practice/sessions/${s.body.sessionId}/submit`, bob, { answers: [target.key], answerMs: [2000] });
   assert.equal(r.body.correct, 1, 'graded against the key frozen at start');
   assert.equal((await call(assessment.app, 'POST', '/api/v2/practice/sessions', bob, { mode: 'vault', questionIds: [target.id] })).body.error, 'no_questions');
-  await call(content.app, 'POST', `/api/v2/management/questions/${target.id}/review`, lead, { decision: 'approve', version: 2 });
+  await call(content.app, 'POST', `/api/v2/management/questions/${target.id}/review`, await token(randomUUID(), 'content_lead'), { decision: 'approve', version: 2 });
   await pump();
   const back = await q1(`SELECT is_current, correct_option, version FROM assessment.question_versions WHERE question_id = $1 AND is_current`, [target.id]);
   assert.deepEqual([back.is_current, back.correct_option, back.version], [true, newKey, 2], 're-approval restores it with the new key');
@@ -184,7 +184,7 @@ test('hints (v1 doubt solver): authored levels, one at a time, never for a quest
   const r = await call(content.app, 'POST', '/api/v2/management/questions', lead, { ...mcq('H0 hinted question', 3, 1), hints: ['Think about angles.', 'cos 90 is 0.', 'So the answer is option 3.'] });
   await call(content.app, 'POST', '/api/v2/management/questions', lead, { ...mcq('H1 too many hints', 1, 1), hints: ['1', '2', '3', '4', '5', '6'] })
     .then((x) => assert.equal(x.status, 400, 'at most 5 levels'));
-  await call(content.app, 'POST', `/api/v2/management/questions/${r.body.id}/review`, lead, { decision: 'approve', version: 1 });
+  await call(content.app, 'POST', `/api/v2/management/questions/${r.body.id}/review`, await token(randomUUID(), 'content_lead'), { decision: 'approve', version: 1 });
   await pump();
   assert.equal((await call(assessment.app, 'POST', `/api/v2/questions/${r.body.id}/hint`, undefined, { level: 1 })).status, 401);
   const h1 = await call(assessment.app, 'POST', `/api/v2/questions/${r.body.id}/hint`, alice, { level: 1 });

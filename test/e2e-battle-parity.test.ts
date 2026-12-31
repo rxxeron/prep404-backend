@@ -54,7 +54,7 @@ before(async () => {
   const ids: string[] = [];
   for (const [subj, topic, n] of [['PHY', 1, 10], ['CHE', 2, 10], ['BIO', 3, 4]] as const)
     for (let i = 0; i < n; i++) ids.push((await call(content.app, 'POST', '/api/v2/management/questions', lead, mcq(`${subj}-${i}`, topic))).body.id);
-  for (const id of ids) await call(content.app, 'POST', `/api/v2/management/questions/${id}/review`, lead, { decision: 'approve', version: 1 });
+  for (const id of ids) await call(content.app, 'POST', `/api/v2/management/questions/${id}/review`, await token(randomUUID(), 'content_lead'), { decision: 'approve', version: 1 });
   reserved.push(...ids.slice(0, 3));                                          // PHY-0..2 go into a live exam
   const ex = await call(content.app, 'POST', '/api/v2/management/exams', lead, { slug: 'live-now', title: 'Live', categorySlug: 'daily_live',
     opensAt: new Date(Date.now() - 60_000).toISOString(), closesAt: new Date(Date.now() + 3_600_000).toISOString(), durationSec: 600, questionIds: reserved });
