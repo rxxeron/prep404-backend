@@ -12,6 +12,7 @@ import { catalog } from './catalog.ts';
 import { examRules } from './exam-rules.ts';
 import { contentAdmin } from './admin.ts';
 import { schedules } from './schedules.ts';
+import { curriculum, drawParts, Level, PaperParts, refuseShort } from './curriculum.ts';
 import { questionSets } from './question-sets.ts';
 
 const QuestionIn = z.object({
@@ -36,6 +37,7 @@ const ExamIn = z.object({
   blueprintCode: z.string().regex(/^[a-z0-9][a-z0-9_-]{1,62}$/).optional(),     // dynamic paper: drawn per learner
   topicIds: z.array(z.number().int().positive()).min(1).max(100).optional(),    // curated topics paper
   questionCount: z.number().int().min(1).max(300).optional(),
+  parts: PaperParts.optional(), level: Level,                                   // fixed paper drawn now: so many questions from these topics, part by part
 });
 
 const normalise = (s: string) => s.normalize('NFKC').replace(/\s+/g, ' ').trim().toLowerCase();
@@ -92,7 +94,7 @@ async function emitApproved(t: Queryable, id: string) {
 
 export function createContent(deps: { db: Db; verify: Verifier; now?: () => Date }) {
   const { db } = deps; const app = buildApp('content', deps.verify);
-  catalog(app, { db }); contentAdmin(app, { db });
+  catalog(app, { db }); contentAdmin(app, { db }); curriculum(app, { db });
   examRules(app, { db, uuid: keyUuid });
 
   app.post('/api/v2/management/questions', async (req, reply) => {
@@ -323,8 +325,8 @@ export function createContent(deps: { db: Db; verify: Verifier; now?: () => Date
 
   app.post('/api/v2/management/exams', async (req, reply) => {
     const me = requirePermission(req, 'exams', 'content_lead', 'admin'); const e = ExamIn.parse(req.body);
-    const sources = [Boolean(e.questionIds), Boolean(e.blueprintCode), Boolean(e.topicIds)].filter(Boolean).length;
-    if (sources !== 1) throw new AppError(400, 'paper_source', 'give exactly one of questionIds (fixed paper), blueprintCode (dynamic paper), or topicIds (curated topics)');
+    const sources = [Boolean(e.questionIds), Boolean(e.blueprintCode), Boolean(e.topicIds), Boolean(e.parts)].filter(Boolean).length;
+    if (sources !== 1) throw new AppError(400, 'paper_source', 'give exactly one of questionIds (fixed paper), blueprintCode (dynamic paper), topicIds (curated topics) or parts');
     if (new Date(e.closesAt) <= new Date(e.opensAt)) throw new AppError(400, 'invalid_window', 'closesAt must be after opensAt');
     const id = await db.tx(async (t) => {
       let pickedIds = e.questionIds ?? [];
@@ -340,17 +342,40 @@ export function createContent(deps: { db: Db; verify: Verifier; now?: () => Date
         }
         pickedIds = pool.map((r) => r.id);
       }
+      const drawn = e.parts ? await drawParts(t, e.parts, e.level) : null;
+      if (drawn) refuseShort(drawn);
       const { rows } = await t.query<{ id: string }>(
         `INSERT INTO exams (slug, title, category_slug, institution_code, unit_code, opens_at, closes_at, duration_sec,
            marks_per_correct, negative_mark, shuffle_options, created_by, is_public, blueprint_code, curated_topic_ids)
          VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15) RETURNING id`,
         [e.slug, e.title, e.categorySlug, e.institutionCode ?? null, e.unitCode ?? null, e.opensAt, e.closesAt, e.durationSec,
-         e.marksPerCorrect, e.negativeMark ?? null, e.shuffleOptions, me.userId, e.isPublic, e.blueprintCode ?? null, e.topicIds ?? []]);
+         e.marksPerCorrect, e.negativeMark ?? null, e.shuffleOptions, me.userId, e.isPublic, e.blueprintCode ?? null, e.topicIds ?? [...new Set(e.parts?.flatMap((p) => p.topicIds) ?? [])]]);
+      if (drawn) {
+        let at = 0;
+        for (const [i, d] of drawn.entries()) {
+          await t.query(`INSERT INTO exam_sections VALUES ($1, $2, $3)`, [rows[0].id, i + 1, d.title]);
+          await t.query(`INSERT INTO exam_items (exam_id, position, section_pos, question_id) SELECT $1, $2::int + x.n, $3, x.id FROM unnest($4::uuid[]) WITH ORDINALITY x(id, n)`, [rows[0].id, at, i + 1, d.ids]);
+          at += d.ids.length;
+        }
+        return rows[0].id;
+      }
       await t.query(`INSERT INTO exam_sections VALUES ($1, 1, 'All')`, [rows[0].id]);
       for (const [i, qid] of pickedIds.entries()) await t.query(`INSERT INTO exam_items (exam_id, position, section_pos, question_id) VALUES ($1, $2, 1, $3)`, [rows[0].id, i + 1, qid]);
       return rows[0].id;
     });
     return reply.status(201).send({ id, status: 'draft' });
+  });
+
+  /** What would stand in the way of an exam, before it is made: a taken address, another exam at that time, and too few questions in a part. */
+  app.post('/api/v2/management/exams/check', async (req) => {
+    requirePermission(req, 'exams', 'content_lead', 'admin');
+    const b = z.object({ slug: z.string().max(80), categorySlug: z.string().max(60), institutionCode: z.string().max(12).nullish(), opensAt: z.string().datetime({ offset: true }), closesAt: z.string().datetime({ offset: true }),
+      parts: PaperParts.optional(), level: Level }).refine((x) => new Date(x.closesAt) > new Date(x.opensAt), 'closesAt must be after opensAt').parse(req.body);
+    const { rows: taken } = await db.query(`SELECT 1 FROM exams WHERE slug = $1`, [b.slug]);
+    const { rows: [clash] } = await db.query<any>(`SELECT title, opens_at "opensAt", closes_at "closesAt" FROM exams WHERE status IN ('scheduled', 'live') AND category_slug = $1 AND coalesce(institution_code, '') = $2
+      AND tstzrange(opens_at, closes_at) && tstzrange($3::timestamptz, $4::timestamptz) ORDER BY opens_at LIMIT 1`, [b.categorySlug, b.institutionCode ?? '', b.opensAt, b.closesAt]);
+    const drawn = b.parts ? await drawParts(db, b.parts, b.level) : [];
+    return { slugFree: !taken.length, clash: clash ?? null, parts: drawn.map((d) => ({ title: d.title, wanted: d.wanted, found: d.ids.length })) };
   });
 
   /** Bump the version and (re)emit exam.published. Assessment and battle keep only the newest version. */
