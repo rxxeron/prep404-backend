@@ -30,23 +30,44 @@ const literal = (s: string) => `%${s.replace(/[\\%_]/g, (c) => `\\${c}`)}%`;
 
 export function contentAdmin(app: FastifyInstance, deps: { db: Db }) {
   const { db } = deps;
+  let statsCache: { at: number; value: Record<string, unknown> } | null = null;
+  const STATS_TTL_MS = 30_000;
 
   /** Headline numbers for the admin home: the bank, the calendar and each subject's live questions. */
   app.get('/api/v2/management/content-stats', async (req) => {
     requirePermission(req, ['stats', 'questions', 'blueprints', 'exams'], 'content_lead', 'admin', 'question_setter', 'reviewer', 'support', 'analyst');
-    const at = new Date();
-    const { rows: [t] } = await db.query<any>(`SELECT count(*)::int total_questions,
-        count(*) FILTER (WHERE approved_version IS NOT NULL AND status <> 'retired')::int live_questions,
-        count(*) FILTER (WHERE status = 'in_review')::int in_review,
-        (SELECT count(*)::int FROM exams WHERE status IN ('scheduled', 'live') AND closes_at > $1) active_exams,
-        (SELECT count(*)::int FROM exams WHERE status = 'draft') draft_exams
-      FROM questions`, [at]);
-    const { rows: subjects } = await db.query(`SELECT s.code, s.name, count(q.id) FILTER (WHERE q.approved_version IS NOT NULL AND q.status <> 'retired')::int live,
-        count(q.id)::int total FROM subjects s LEFT JOIN chapters c ON c.subject_id = s.id LEFT JOIN topics tp ON tp.chapter_id = c.id
-        LEFT JOIN questions q ON q.topic_id = tp.id GROUP BY s.id ORDER BY s.name`);
-    const { rows: recentExams } = await db.query(`SELECT id, slug, title, category_slug, status, opens_at, closes_at FROM exams
-      ORDER BY opens_at DESC NULLS LAST LIMIT 8`);
-    return { ...t, subjects, recentExams };
+    const nowMs = Date.now();
+    if (statsCache && nowMs - statsCache.at < STATS_TTL_MS) return statsCache.value;
+    const at = new Date(nowMs);
+    const [{ rows: [t] }, { rows: subjects }, { rows: recentExams }] = await Promise.all([
+      db.query<any>(`SELECT count(*)::int total_questions,
+          count(*) FILTER (WHERE approved_version IS NOT NULL AND status <> 'retired')::int live_questions,
+          count(*) FILTER (WHERE status = 'in_review')::int in_review,
+          (SELECT count(*)::int FROM exams WHERE status IN ('scheduled', 'live') AND closes_at > $1) active_exams,
+          (SELECT count(*)::int FROM exams WHERE status = 'draft') draft_exams
+        FROM questions`, [at]),
+      db.query(`WITH q_by_topic AS (
+          SELECT topic_id,
+                 count(*) FILTER (WHERE approved_version IS NOT NULL AND status <> 'retired')::int AS live,
+                 count(*)::int AS total
+            FROM questions
+           GROUP BY topic_id
+        )
+        SELECT s.code, s.name,
+               coalesce(sum(q.live), 0)::int AS live,
+               coalesce(sum(q.total), 0)::int AS total
+          FROM subjects s
+          LEFT JOIN chapters c ON c.subject_id = s.id
+          LEFT JOIN topics tp ON tp.chapter_id = c.id
+          LEFT JOIN q_by_topic q ON q.topic_id = tp.id
+         GROUP BY s.id
+         ORDER BY s.name`),
+      db.query(`SELECT id, slug, title, category_slug, status, opens_at, closes_at FROM exams
+        ORDER BY opens_at DESC NULLS LAST LIMIT 8`),
+    ]);
+    const value = { ...t, subjects, recentExams };
+    statsCache = { at: nowMs, value };
+    return value;
   });
 
   app.get('/api/v2/management/questions', async (req) => {

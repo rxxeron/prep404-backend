@@ -225,4 +225,31 @@ test('batches, plans registration windows, cohorts self-enrollment, staff benefi
   );
   assert.equal(revRes.status, 200);
   assert.deepEqual(revRes.body.entitlements.features, []);
+
+  // 5. Add an SSC batch, verify /api/v2/catalog/batches returns SSC & HSC, then remove unreferenced vs referenced batches
+  const sscRes = await call(billing.app, 'PUT', '/api/v2/management/billing/batches/SSC_2028', adminTok, {
+    name: 'SSC 2028',
+    targetYear: 2028,
+    kind: 'ssc',
+  });
+  assert.equal(sscRes.status, 200);
+
+  const catRes = await call(billing.app, 'GET', '/api/v2/catalog/batches');
+  assert.equal(catRes.status, 200);
+  const sscEntry = (catRes.body.batches as any[]).find((b) => b.code === 'SSC_2028');
+  assert.ok(sscEntry);
+  assert.equal(sscEntry.exam_level, 'SSC');
+  assert.equal(sscEntry.batch_name, 'SSC 2028');
+
+  // Unreferenced batch -> hard deleted
+  const delSsc = await call(billing.app, 'DELETE', '/api/v2/management/billing/batches/SSC_2028', adminTok);
+  assert.equal(delSsc.status, 200);
+  assert.equal(delSsc.body.deleted, true);
+  assert.equal(delSsc.body.deactivated, false);
+
+  // Referenced batch (ENG_2027 has a plan & cohort) -> safely deactivated instead of FK error
+  const delEng = await call(billing.app, 'DELETE', '/api/v2/management/billing/batches/ENG_2027', adminTok);
+  assert.equal(delEng.status, 200);
+  assert.equal(delEng.body.deleted, false);
+  assert.equal(delEng.body.deactivated, true);
 });

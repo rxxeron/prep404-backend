@@ -257,6 +257,26 @@ export function createBilling(deps: { db: Db; bus: Bus; verify: Verifier; webhoo
     return reply.code(201).send({ ok: true, id: row.id, createdAt: row.created_at });
   });
 
+  app.get('/api/v2/catalog/batches', async (_req, reply) => {
+    reply.header('cache-control', 'public, max-age=60');
+    const { rows } = await db.query<any>(
+      `SELECT code, name, target_year, kind, description, is_active
+         FROM batches
+        WHERE is_active
+        ORDER BY kind ASC, target_year DESC NULLS LAST, name ASC`,
+    );
+    const batches = rows.map((b) => ({
+      code: b.code,
+      label: b.name,
+      batch_name: b.name,
+      year: b.target_year,
+      kind: b.kind,
+      exam_level: b.kind === 'ssc' ? 'SSC' : b.kind === 'hsc' ? 'HSC' : String(b.kind).toUpperCase(),
+      isActive: true,
+    }));
+    return { batches };
+  });
+
   app.get('/api/v2/billing/batches', async (_req, reply) => {
     reply.header('cache-control', 'public, max-age=60');
     const at = now();
@@ -902,7 +922,7 @@ export function createBilling(deps: { db: Db; bus: Bus; verify: Verifier; webhoo
     const b = z.object({
       name: z.string().trim().min(2).max(100),
       targetYear: z.number().int().min(2020).max(2040).optional().nullable(),
-      kind: z.enum(['hsc', 'admission', 'private_university', 'custom']).default('hsc'),
+      kind: z.enum(['ssc', 'hsc', 'admission', 'private_university', 'custom']).default('hsc'),
       description: z.string().trim().max(400).optional().nullable(),
       isActive: z.boolean().default(true),
     }).parse(req.body);
@@ -922,6 +942,28 @@ export function createBilling(deps: { db: Db; bus: Bus; verify: Verifier; webhoo
       );
       await audit(q, 'billing', me.userId, before ? 'batch.update' : 'batch.create', 'batch', null, { before: before ?? null, after: { code, ...b } });
       return { code };
+    });
+  });
+
+  app.delete('/api/v2/management/billing/batches/:code', async (req) => {
+    const me = requirePermission(req, 'billing', 'finance', 'admin', 'super_admin');
+    const code = BatchCode.parse((req.params as any).code);
+    return db.tx(async (q) => {
+      const { rows: [before] } = await q.query<any>(`SELECT * FROM batches WHERE code = $1 FOR UPDATE`, [code]);
+      if (!before) throw notFound('batch');
+      const { rows: [refs] } = await q.query<{ cnt: number }>(
+        `SELECT ((SELECT count(*)::int FROM cohorts WHERE batch_code = $1)
+               + (SELECT count(*)::int FROM plans WHERE batch_code = $1))::int AS cnt`,
+        [code],
+      );
+      if ((refs?.cnt ?? 0) > 0) {
+        await q.query(`UPDATE batches SET is_active = false, updated_at = $2 WHERE code = $1`, [code, now()]);
+        await audit(q, 'billing', me.userId, 'batch.deactivate', 'batch', null, { before, after: { ...before, is_active: false } });
+        return { code, deleted: false, deactivated: true };
+      }
+      await q.query(`DELETE FROM batches WHERE code = $1`, [code]);
+      await audit(q, 'billing', me.userId, 'batch.delete', 'batch', null, { before, after: null });
+      return { code, deleted: true, deactivated: false };
     });
   });
 
